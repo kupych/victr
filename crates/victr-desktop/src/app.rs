@@ -476,8 +476,8 @@ pub struct CrtApp {
     sys_check_msg: String,
     ch_mgr: ChannelManagerUi,
     ui_gamepad: retro::LinuxGamepad,
-    gp_prev_mask: u16,
-    gp_repeat_dir: u16,
+    gp_prev_mask: u32,
+    gp_repeat_dir: u32,
     gp_repeat_next: std::time::Instant,
     gp_chord_fired: bool,
     last_gamepad_activity: Option<std::time::Instant>,
@@ -4833,11 +4833,13 @@ impl CrtApp {
                 {
                     let ring = self.audio.as_ref().map(|a| a.ring.clone());
                     let gamepad_dev = self.retro.cfg.gamepad_device.clone();
+                    let core_opts = self.retro.cfg.core_options.clone();
                     self.retro_player = Some(RetroPlayer::start(
                         core.path,
                         std::path::PathBuf::from(&rom_path),
                         ring,
                         gamepad_dev,
+                        core_opts,
                     ));
                     self.retro.set_last_rom(&rom_path);
                     self.rebuild_lineup();
@@ -7679,7 +7681,7 @@ impl CrtApp {
         if let Some(rp) = &self.retro_player {
             if !self.guide.active && !ctx.egui_wants_keyboard_input() && !self.save_preset_open {
                 let mask = ctx.input(|i| {
-                    let mut m: u16 = 0;
+                    let mut m: u32 = 0;
                     if i.key_down(egui::Key::ArrowUp) { m |= retro::BTN_UP; }
                     if i.key_down(egui::Key::ArrowDown) { m |= retro::BTN_DOWN; }
                     if i.key_down(egui::Key::ArrowLeft) { m |= retro::BTN_LEFT; }
@@ -7690,6 +7692,8 @@ impl CrtApp {
                     if i.key_down(egui::Key::S) { m |= retro::BTN_X; }
                     if i.key_down(egui::Key::Q) { m |= retro::BTN_L; }
                     if i.key_down(egui::Key::W) { m |= retro::BTN_R; }
+                    if i.key_down(egui::Key::OpenBracket) { m |= retro::BTN_L2; }
+                    if i.key_down(egui::Key::CloseBracket) { m |= retro::BTN_R2; }
                     if i.key_down(egui::Key::Enter) { m |= retro::BTN_START; }
                     if i.key_down(egui::Key::Backspace) || i.key_down(egui::Key::Tab) { m |= retro::BTN_SELECT; }
                     m

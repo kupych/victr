@@ -639,7 +639,7 @@ fn run_web_channel(
     // Each entry is `(button_bitmask, key, code, vk, text)` so multiple physical buttons
     // sharing one logical key (e.g. A/X -> Action, B/LB -> Undo on PuzzleScript) never
     // send duplicate keyDown or premature keyUp events.
-    let gp_bindings: &[(u16, &str, &str, i32, Option<&str>)] = if is_puzzlescript_page {
+    let gp_bindings: &[(u32, &str, &str, i32, Option<&str>)] = if is_puzzlescript_page {
         &[
             (retro::BTN_UP, "ArrowUp", "ArrowUp", 38, None),
             (retro::BTN_DOWN, "ArrowDown", "ArrowDown", 40, None),

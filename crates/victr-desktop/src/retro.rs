@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 
 pub const ROM_EXTS: &[&str] = &[
     "nes", "fds", "unif", "sfc", "smc", "fig", "swc", "md", "gen", "smd", "sms", "gg", "sg",
-    "gba", "gb", "gbc", "pce", "p8", "chd", "cue", "iso", "zip",
+    "gba", "gb", "gbc", "pce", "p8", "n64", "z64", "v64", "gcm", "rvz", "wbfs", "ciso",
+    "cdi", "gdi", "pbp", "cso", "zso", "chd", "cue", "iso", "zip",
 ];
 
 fn rom_ext_key(path: &Path) -> String {
@@ -53,6 +54,8 @@ pub fn is_rom_file(path: &Path) -> bool {
         "nes" | "fds" | "unif" | "sfc" | "smc" | "fig" | "swc"
             | "md" | "gen" | "smd" | "sms" | "gg" | "sg"
             | "gba" | "gb" | "gbc" | "pce" | "p8"
+            | "n64" | "z64" | "v64" | "gcm" | "rvz" | "wbfs" | "ciso"
+            | "cdi" | "gdi" | "pbp" | "cso" | "zso" | "chd" | "cue" | "iso"
     )
 }
 
@@ -108,6 +111,9 @@ pub struct RetroConfig {
     /// Selected Linux joystick device (`""` = Auto all real gamepads, or `"js1"` / `"/dev/input/js1"`).
     #[serde(default)]
     pub gamepad_device: String,
+    /// Optional libretro core option overrides (`"pcsx2_renderer": "OpenGL"`, `"pcsx2_bios": "..."`, etc.).
+    #[serde(default)]
+    pub core_options: HashMap<String, String>,
 }
 
 impl Default for RetroConfig {
@@ -120,6 +126,7 @@ impl Default for RetroConfig {
             preferred_cores: HashMap::new(),
             last_rom: String::new(),
             gamepad_device: String::new(),
+            core_options: HashMap::new(),
         }
     }
 }
@@ -235,6 +242,45 @@ pub fn discover_cores(custom_dir: &str) -> Vec<CoreInfo> {
     out
 }
 
+/// Infers a console family from parent directory names (e.g. `/roms/ps2/game.iso`, `/roms/gc/melee.iso`)
+/// so shared disc extensions like `.iso`, `.chd`, and `.cue` route to the right core automatically.
+fn console_hint_from_path(rom_path: &Path) -> Option<&'static str> {
+    let mut cur = rom_path.parent();
+    for _ in 0..3 {
+        let dir = cur?;
+        if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+            let low = name.to_ascii_lowercase();
+            let norm: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if norm == "ps2" || norm == "playstation2" || norm == "pcsx2" || norm == "lrps2" {
+                return Some("ps2");
+            }
+            if norm == "ps1" || norm == "psx" || norm == "playstation" || norm == "playstation1" {
+                return Some("ps1");
+            }
+            if norm == "gc" || norm == "ngc" || norm == "gamecube" || norm == "wii" || norm == "dolphin" {
+                return Some("gc");
+            }
+            if norm == "dc" || norm == "dreamcast" || norm == "naomi" || norm == "flycast" {
+                return Some("dc");
+            }
+            if norm == "n64" || norm == "nintendo64" {
+                return Some("n64");
+            }
+            if norm == "psp" || norm == "ppsspp" {
+                return Some("psp");
+            }
+            if norm == "saturn" || norm == "segasaturn" {
+                return Some("saturn");
+            }
+            if norm == "segacd" || norm == "megacd" {
+                return Some("segacd");
+            }
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 /// Picks the best installed libretro core for a ROM file (respecting optional hint & user overrides).
 pub fn select_core_for_rom<'a>(
     rom_path: &Path,
@@ -254,7 +300,19 @@ pub fn select_core_for_rom<'a>(
     }
 
     let ext = rom_ext_key(rom_path);
+    let folder_hint = console_hint_from_path(rom_path);
 
+    // Check explicit preferred core by console folder hint first (e.g. `"ps2": "lrps2"`), then by extension.
+    if let Some(fh) = folder_hint {
+        if let Some(pref) = preferred.get(fh) {
+            if let Some(found) = cores
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(pref) || c.path.to_string_lossy().contains(pref))
+            {
+                return Some(found);
+            }
+        }
+    }
     if let Some(pref) = preferred.get(&ext) {
         if let Some(found) = cores
             .iter()
@@ -264,17 +322,38 @@ pub fn select_core_for_rom<'a>(
         }
     }
 
-    let candidates: &[&str] = match ext.as_str() {
-        "nes" | "fds" | "unif" => &["mesen", "fceumm", "nestopia", "quicknes"],
-        "sfc" | "smc" | "fig" | "swc" => &["bsnes", "snes9x", "mesen-s", "bsnes_mercury"],
-        "md" | "gen" | "smd" | "sms" | "gg" | "sg" => &["genesis_plus_gx", "picodrive", "blastem"],
-        "gba" => &["mgba", "vba_next", "vbam", "gpsp"],
-        "gb" | "gbc" => &["mgba", "gambatte", "sameboy", "tgbdual"],
-        "pce" => &["mednafen_pce", "mednafen_pce_fast", "mednafen_supergrafx"],
-        "p8" => &["fake08", "retro8"],
-        "chd" | "cue" | "iso" => &["mednafen_psx", "mednafen_psx_hw", "pcsx_rearmed", "swanstation", "genesis_plus_gx"],
-        "zip" => &["mame", "fbneo", "fbalpha", "snes9x", "mesen"],
-        _ => &[],
+    let is_disc = matches!(ext.as_str(), "iso" | "chd" | "cue" | "cso" | "zso" | "pbp");
+    let candidates: &[&str] = if is_disc {
+        match folder_hint {
+            Some("ps2") => &["lrps2", "pcsx2", "play"],
+            Some("ps1") => &["mednafen_psx_hw", "mednafen_psx", "swanstation", "pcsx_rearmed"],
+            Some("gc") => &["dolphin"],
+            Some("dc") => &["flycast"],
+            Some("psp") => &["ppsspp"],
+            Some("saturn") => &["mednafen_saturn", "kronos", "yabause"],
+            Some("segacd") => &["genesis_plus_gx", "picodrive"],
+            _ => match ext.as_str() {
+                "cso" | "zso" => &["lrps2", "pcsx2", "ppsspp"],
+                "pbp" => &["mednafen_psx_hw", "mednafen_psx", "swanstation", "ppsspp"],
+                "iso" => &["lrps2", "pcsx2", "dolphin", "mednafen_psx_hw", "mednafen_psx", "pcsx_rearmed", "swanstation", "ppsspp"],
+                _ => &["mednafen_psx_hw", "mednafen_psx", "pcsx_rearmed", "swanstation", "lrps2", "pcsx2", "flycast", "genesis_plus_gx"],
+            },
+        }
+    } else {
+        match ext.as_str() {
+            "nes" | "fds" | "unif" => &["mesen", "fceumm", "nestopia", "quicknes"],
+            "sfc" | "smc" | "fig" | "swc" => &["bsnes", "snes9x", "mesen-s", "bsnes_mercury"],
+            "md" | "gen" | "smd" | "sms" | "gg" | "sg" => &["genesis_plus_gx", "picodrive", "blastem"],
+            "gba" => &["mgba", "vba_next", "vbam", "gpsp"],
+            "gb" | "gbc" => &["mgba", "gambatte", "sameboy", "tgbdual"],
+            "pce" => &["mednafen_pce", "mednafen_pce_fast", "mednafen_supergrafx"],
+            "p8" => &["fake08", "retro8"],
+            "n64" | "z64" | "v64" => &["mupen64plus_next", "parallel_n64"],
+            "gcm" | "rvz" | "wbfs" | "ciso" => &["dolphin"],
+            "cdi" | "gdi" => &["flycast"],
+            "zip" => &["mame", "fbneo", "fbalpha", "snes9x", "mesen"],
+            _ => &[],
+        }
     };
 
     for want in candidates {
@@ -290,7 +369,20 @@ pub fn select_core_for_rom<'a>(
     None
 }
 
-fn console_label_for_ext(ext: &str) -> &'static str {
+fn console_label_for_path(rom_path: &Path, ext: &str) -> &'static str {
+    if let Some(fh) = console_hint_from_path(rom_path) {
+        return match fh {
+            "ps2" => "PS2",
+            "ps1" => "PS1",
+            "gc" => "GC/WII",
+            "dc" => "DREAMCAST",
+            "n64" => "N64",
+            "psp" => "PSP",
+            "saturn" => "SATURN",
+            "segacd" => "SEGA CD",
+            _ => "DISC",
+        };
+    }
     match ext {
         "nes" | "fds" | "unif" => "NES",
         "sfc" | "smc" | "fig" | "swc" => "SNES",
@@ -302,7 +394,11 @@ fn console_label_for_ext(ext: &str) -> &'static str {
         "gbc" => "GBC",
         "pce" => "PC ENGINE",
         "p8" => "PICO-8",
-        "chd" | "cue" | "iso" => "DISC",
+        "n64" | "z64" | "v64" => "N64",
+        "gcm" | "rvz" | "wbfs" | "ciso" => "GC/WII",
+        "cdi" | "gdi" => "DREAMCAST",
+        "cso" | "zso" => "PS2",
+        "chd" | "cue" | "iso" | "pbp" => "DISC",
         _ => "ARCADE",
     }
 }
@@ -349,7 +445,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
         .filter_map(|p| {
             let core = select_core_for_rom(&p, cores, None, &cfg.preferred_cores)?;
             let ext = rom_ext_key(&p);
-            let sys = console_label_for_ext(&ext);
+            let sys = console_label_for_path(&p, &ext);
             let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("Cartridge");
             let stem = if fname.to_ascii_lowercase().ends_with(".p8.png") && fname.len() > 7 {
                 &fname[..fname.len() - 7]
@@ -480,22 +576,51 @@ pub fn render_standby_frame(ch_num: u16, msg: &str) -> Arc<(usize, usize, Vec<u8
     Arc::new((640, 480, c.rgba))
 }
 
-// ------------------------------------------------------------------ RetroPad Input Bitmask
+// ------------------------------------------------------------------ RetroPad Input Bitmask & Analog State
 
-pub const BTN_B: u16 = 1 << 0;
-pub const BTN_Y: u16 = 1 << 1;
-pub const BTN_SELECT: u16 = 1 << 2;
-pub const BTN_START: u16 = 1 << 3;
-pub const BTN_UP: u16 = 1 << 4;
-pub const BTN_DOWN: u16 = 1 << 5;
-pub const BTN_LEFT: u16 = 1 << 6;
-pub const BTN_RIGHT: u16 = 1 << 7;
-pub const BTN_A: u16 = 1 << 8;
-pub const BTN_X: u16 = 1 << 9;
-pub const BTN_L: u16 = 1 << 10;
-pub const BTN_R: u16 = 1 << 11;
+pub const BTN_B: u32 = 1 << 0;
+pub const BTN_Y: u32 = 1 << 1;
+pub const BTN_SELECT: u32 = 1 << 2;
+pub const BTN_START: u32 = 1 << 3;
+pub const BTN_UP: u32 = 1 << 4;
+pub const BTN_DOWN: u32 = 1 << 5;
+pub const BTN_LEFT: u32 = 1 << 6;
+pub const BTN_RIGHT: u32 = 1 << 7;
+pub const BTN_A: u32 = 1 << 8;
+pub const BTN_X: u32 = 1 << 9;
+pub const BTN_L: u32 = 1 << 10;
+pub const BTN_R: u32 = 1 << 11;
+pub const BTN_L2: u32 = 1 << 12;
+pub const BTN_R2: u32 = 1 << 13;
+pub const BTN_L3: u32 = 1 << 14;
+pub const BTN_R3: u32 = 1 << 15;
 /// Xbox / PlayStation / Home / Guide button (`BTN_MODE`, evdev `0x13c`) for opening the 90s Cable Guide.
-pub const BTN_GUIDE: u16 = 1 << 12;
+/// Placed at bit 16 so bits 0..15 match the exact 16-bit libretro RetroPad mask (including L2/R2/L3/R3).
+pub const BTN_GUIDE: u32 = 1 << 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GamepadState {
+    /// RetroPad buttons bits 0..15 + `BTN_GUIDE` at bit 16 (physical D-pad + buttons + trigger thresholds).
+    pub buttons: u32,
+    /// Left analog stick thresholded to D-pad bits (for UI menus & 2D digital-only cores).
+    pub stick_dpad: u32,
+    /// Left analog stick (-32768..=32767).
+    pub lx: i16,
+    pub ly: i16,
+    /// Right analog stick (-32768..=32767).
+    pub rx: i16,
+    pub ry: i16,
+    /// Analog triggers (0..=32767).
+    pub lt: i16,
+    pub rt: i16,
+}
+
+impl GamepadState {
+    /// Combined digital mask for UI navigation, web channels, and 2D digital-only cores.
+    pub fn ui_mask(self) -> u32 {
+        self.buttons | self.stick_dpad
+    }
+}
 
 // ------------------------------------------------------------------ Native Linux `/dev/input/js*` Gamepad Discovery & Reader
 
@@ -565,29 +690,33 @@ fn is_nintendo_layout(name: &str) -> bool {
 }
 
 /// Replicates Linux `drivers/input/joydev.c` button numbering from `capabilities/key`.
-fn build_joydev_button_map(key_words: &[u64], nintendo_layout: bool) -> Vec<u16> {
+fn build_joydev_button_map(key_words: &[u64], nintendo_layout: bool) -> Vec<u32> {
     if key_words.is_empty() {
         return vec![BTN_B, BTN_A, BTN_Y, BTN_X, BTN_L, BTN_R, BTN_SELECT, BTN_START];
     }
-    let map_code = |code: usize| -> u16 {
+    let map_code = |code: usize| -> u32 {
         match code {
-            0x130 => BTN_B, // BTN_SOUTH
-            0x131 => BTN_A, // BTN_EAST
+            0x130 => BTN_B, // BTN_SOUTH (Cross / Xbox A)
+            0x131 => BTN_A, // BTN_EAST  (Circle / Xbox B)
             0x133 => {
-                if nintendo_layout { BTN_X } else { BTN_Y } // BTN_NORTH (Nintendo X / Xbox X)
+                if nintendo_layout { BTN_X } else { BTN_Y } // BTN_NORTH (Nintendo X / Xbox X / PS Square)
             }
             0x134 => {
-                if nintendo_layout { BTN_Y } else { BTN_X } // BTN_WEST (Nintendo Y / Xbox Y)
+                if nintendo_layout { BTN_Y } else { BTN_X } // BTN_WEST  (Nintendo Y / Xbox Y / PS Triangle)
             }
-            0x136 | 0x138 => BTN_L, // BTN_TL / BTN_TL2
-            0x137 | 0x139 => BTN_R, // BTN_TR / BTN_TR2
-            0x13a => BTN_SELECT,    // BTN_SELECT
-            0x13b => BTN_START,     // BTN_START
-            0x13c => BTN_GUIDE,     // BTN_MODE (Xbox / PS / Home)
-            0x220 => BTN_UP,        // BTN_DPAD_UP
-            0x221 => BTN_DOWN,      // BTN_DPAD_DOWN
-            0x222 => BTN_LEFT,      // BTN_DPAD_LEFT
-            0x223 => BTN_RIGHT,     // BTN_DPAD_RIGHT
+            0x136 => BTN_L,      // BTN_TL  (L1 / LB)
+            0x137 => BTN_R,      // BTN_TR  (R1 / RB)
+            0x138 => BTN_L2,     // BTN_TL2 (L2 / ZL)
+            0x139 => BTN_R2,     // BTN_TR2 (R2 / ZR)
+            0x13a => BTN_SELECT, // BTN_SELECT
+            0x13b => BTN_START,  // BTN_START
+            0x13c => BTN_GUIDE,  // BTN_MODE (Xbox / PS / Home)
+            0x13d => BTN_L3,     // BTN_THUMBL (L3)
+            0x13e => BTN_R3,     // BTN_THUMBR (R3)
+            0x220 => BTN_UP,     // BTN_DPAD_UP
+            0x221 => BTN_DOWN,   // BTN_DPAD_DOWN
+            0x222 => BTN_LEFT,   // BTN_DPAD_LEFT
+            0x223 => BTN_RIGHT,  // BTN_DPAD_RIGHT
             _ => 0,
         }
     };
@@ -665,11 +794,19 @@ struct OpenGamepad {
     id: String,
     name: String,
     file: std::fs::File,
-    btn_map: Vec<u16>,
+    btn_map: Vec<u32>,
     axis_map: Vec<u8>,
-    buttons: u16,
-    stick_bits: u16,
-    hat_bits: u16,
+    has_rx_ry: bool,
+    buttons: u32,
+    trigger_bits: u32,
+    stick_bits: u32,
+    hat_bits: u32,
+    lx: i16,
+    ly: i16,
+    rx: i16,
+    ry: i16,
+    lt: i16,
+    rt: i16,
 }
 
 #[cfg(target_os = "linux")]
@@ -690,19 +827,33 @@ impl OpenGamepad {
             .unwrap_or_default();
         let btn_map = build_joydev_button_map(&key_words, is_nintendo_layout(&info.name));
         let axis_map = build_joydev_axis_map(&abs_words);
+        let has_rx_ry = axis_map.contains(&3) && axis_map.contains(&4);
         Some(Self {
             id: info.id.clone(),
             name: if info.name.is_empty() { info.id.clone() } else { info.name.clone() },
             file,
             btn_map,
             axis_map,
+            has_rx_ry,
             buttons: 0,
+            trigger_bits: 0,
             stick_bits: 0,
             hat_bits: 0,
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            lt: 0,
+            rt: 0,
         })
     }
 
-    fn poll(&mut self) -> Result<u16, ()> {
+    fn apply_deadzone(v: i16) -> i16 {
+        const ANALOG_DEAD: i32 = 2400; // ~7% inner deadzone to eliminate stick drift
+        if (v as i32).abs() < ANALOG_DEAD { 0 } else { v }
+    }
+
+    fn poll(&mut self) -> Result<GamepadState, ()> {
         use std::io::Read;
         let mut ev = [0u8; 8];
         loop {
@@ -719,10 +870,15 @@ impl OpenGamepad {
                             self.buttons &= !bit;
                         }
                     } else if kind == 2 {
-                        const DEAD: i16 = 12000;
+                        const DPAD_DEAD: i16 = 12000;
+                        const TRIG_PRESS: i16 = 6000;
                         let abs_code = self.axis_map.get(number).copied().unwrap_or_else(|| match number {
                             0 => 0,
                             1 => 1,
+                            2 => 2,
+                            3 => 3,
+                            4 => 4,
+                            5 => 5,
                             6 => 16,
                             7 => 17,
                             _ => 255,
@@ -730,37 +886,77 @@ impl OpenGamepad {
                         match abs_code {
                             0 => {
                                 // ABS_X (left stick horizontal)
+                                self.lx = Self::apply_deadzone(value);
                                 self.stick_bits &= !(BTN_LEFT | BTN_RIGHT);
-                                if value < -DEAD {
+                                if value < -DPAD_DEAD {
                                     self.stick_bits |= BTN_LEFT;
-                                } else if value > DEAD {
+                                } else if value > DPAD_DEAD {
                                     self.stick_bits |= BTN_RIGHT;
                                 }
                             }
                             1 => {
                                 // ABS_Y (left stick vertical)
+                                self.ly = Self::apply_deadzone(value);
                                 self.stick_bits &= !(BTN_UP | BTN_DOWN);
-                                if value < -DEAD {
+                                if value < -DPAD_DEAD {
                                     self.stick_bits |= BTN_UP;
-                                } else if value > DEAD {
+                                } else if value > DPAD_DEAD {
                                     self.stick_bits |= BTN_DOWN;
+                                }
+                            }
+                            2 => {
+                                // ABS_Z: Left Trigger (L2) on Xbox / DualShock / DualSense,
+                                // or Right Stick X on legacy pads without ABS_RX/ABS_RY.
+                                if self.has_rx_ry {
+                                    let trig = ((value as i32 + 32767) / 2).clamp(0, 32767) as i16;
+                                    self.lt = if trig < 800 { 0 } else { trig };
+                                    if trig > TRIG_PRESS {
+                                        self.trigger_bits |= BTN_L2;
+                                    } else {
+                                        self.trigger_bits &= !BTN_L2;
+                                    }
+                                } else {
+                                    self.rx = Self::apply_deadzone(value);
+                                }
+                            }
+                            3 => {
+                                // ABS_RX (right stick horizontal)
+                                self.rx = Self::apply_deadzone(value);
+                            }
+                            4 => {
+                                // ABS_RY (right stick vertical)
+                                self.ry = Self::apply_deadzone(value);
+                            }
+                            5 => {
+                                // ABS_RZ: Right Trigger (R2) on Xbox / DualShock / DualSense,
+                                // or Right Stick Y on legacy pads without ABS_RX/ABS_RY.
+                                if self.has_rx_ry {
+                                    let trig = ((value as i32 + 32767) / 2).clamp(0, 32767) as i16;
+                                    self.rt = if trig < 800 { 0 } else { trig };
+                                    if trig > TRIG_PRESS {
+                                        self.trigger_bits |= BTN_R2;
+                                    } else {
+                                        self.trigger_bits &= !BTN_R2;
+                                    }
+                                } else {
+                                    self.ry = Self::apply_deadzone(value);
                                 }
                             }
                             16 => {
                                 // ABS_HAT0X (D-pad horizontal)
                                 self.hat_bits &= !(BTN_LEFT | BTN_RIGHT);
-                                if value < -DEAD {
+                                if value < -DPAD_DEAD {
                                     self.hat_bits |= BTN_LEFT;
-                                } else if value > DEAD {
+                                } else if value > DPAD_DEAD {
                                     self.hat_bits |= BTN_RIGHT;
                                 }
                             }
                             17 => {
                                 // ABS_HAT0Y (D-pad vertical)
                                 self.hat_bits &= !(BTN_UP | BTN_DOWN);
-                                if value < -DEAD {
+                                if value < -DPAD_DEAD {
                                     self.hat_bits |= BTN_UP;
-                                } else if value > DEAD {
+                                } else if value > DPAD_DEAD {
                                     self.hat_bits |= BTN_DOWN;
                                 }
                             }
@@ -773,7 +969,16 @@ impl OpenGamepad {
                 Err(_) => return Err(()),
             }
         }
-        Ok(self.buttons | self.stick_bits | self.hat_bits)
+        Ok(GamepadState {
+            buttons: self.buttons | self.trigger_bits | self.hat_bits,
+            stick_dpad: self.stick_bits,
+            lx: self.lx,
+            ly: self.ly,
+            rx: self.rx,
+            ry: self.ry,
+            lt: self.lt,
+            rt: self.rt,
+        })
     }
 }
 
@@ -861,14 +1066,21 @@ impl LinuxGamepad {
         }
     }
 
-    pub(crate) fn poll_mask(&mut self) -> u16 {
+    pub(crate) fn poll_state(&mut self) -> GamepadState {
         self.refresh_devices();
-        let mut mask = 0u16;
+        let mut out = GamepadState::default();
         let mut i = 0;
         while i < self.devices.len() {
             match self.devices[i].poll() {
-                Ok(m) => {
-                    mask |= m;
+                Ok(st) => {
+                    out.buttons |= st.buttons;
+                    out.stick_dpad |= st.stick_dpad;
+                    if (st.lx as i32).abs() > (out.lx as i32).abs() { out.lx = st.lx; }
+                    if (st.ly as i32).abs() > (out.ly as i32).abs() { out.ly = st.ly; }
+                    if (st.rx as i32).abs() > (out.rx as i32).abs() { out.rx = st.rx; }
+                    if (st.ry as i32).abs() > (out.ry as i32).abs() { out.ry = st.ry; }
+                    out.lt = out.lt.max(st.lt);
+                    out.rt = out.rt.max(st.rt);
                     i += 1;
                 }
                 Err(()) => {
@@ -877,7 +1089,11 @@ impl LinuxGamepad {
                 }
             }
         }
-        mask
+        out
+    }
+
+    pub(crate) fn poll_mask(&mut self) -> u32 {
+        self.poll_state().ui_mask()
     }
 }
 
@@ -890,7 +1106,8 @@ impl LinuxGamepad {
     pub(crate) fn set_selected(&mut self, _selected: String) {}
     pub(crate) fn active_summary(&self) -> String { "Keyboard only".into() }
     pub(crate) fn take_changed_summary(&mut self) -> Option<String> { None }
-    pub(crate) fn poll_mask(&mut self) -> u16 { 0 }
+    pub(crate) fn poll_state(&mut self) -> GamepadState { GamepadState::default() }
+    pub(crate) fn poll_mask(&mut self) -> u32 { 0 }
 }
 
 // ------------------------------------------------------------------ Libretro FFI & Dynamic Loader
@@ -939,6 +1156,214 @@ struct RetroGameInfo {
 #[repr(C)]
 struct RetroLogCallback {
     log: Option<unsafe extern "C" fn(c_uint, *const c_char)>,
+}
+
+const RETRO_NUM_CORE_OPTION_VALUES_MAX: usize = 128;
+
+#[repr(C)]
+struct RetroVariable {
+    key: *const c_char,
+    value: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RetroCoreOptionValue {
+    value: *const c_char,
+    label: *const c_char,
+}
+
+#[repr(C)]
+struct RetroCoreOptionDefinition {
+    key: *const c_char,
+    desc: *const c_char,
+    info: *const c_char,
+    values: [RetroCoreOptionValue; RETRO_NUM_CORE_OPTION_VALUES_MAX],
+    default_value: *const c_char,
+}
+
+#[repr(C)]
+struct RetroCoreOptionsIntl {
+    us: *const RetroCoreOptionDefinition,
+    local: *const RetroCoreOptionDefinition,
+}
+
+#[repr(C)]
+struct RetroCoreOptionV2Category {
+    key: *const c_char,
+    desc: *const c_char,
+    info: *const c_char,
+}
+
+#[repr(C)]
+struct RetroCoreOptionV2Definition {
+    key: *const c_char,
+    desc: *const c_char,
+    desc_categorized: *const c_char,
+    info: *const c_char,
+    info_categorized: *const c_char,
+    category_key: *const c_char,
+    values: [RetroCoreOptionValue; RETRO_NUM_CORE_OPTION_VALUES_MAX],
+    default_value: *const c_char,
+}
+
+#[repr(C)]
+struct RetroCoreOptionsV2 {
+    categories: *const RetroCoreOptionV2Category,
+    definitions: *const RetroCoreOptionV2Definition,
+}
+
+#[repr(C)]
+struct RetroCoreOptionsV2Intl {
+    us: *const RetroCoreOptionsV2,
+    local: *const RetroCoreOptionsV2,
+}
+
+/// Manages libretro core options (V0 `SET_VARIABLES`, V1 `SET_CORE_OPTIONS`, V2 `SET_CORE_OPTIONS_V2`),
+/// applying authentic CRT-friendly defaults (validated against each core's declared allowed values)
+/// and user overrides from `retro.json`.
+struct CoreOptionStore {
+    user_overrides: HashMap<String, String>,
+    crt_defaults: HashMap<String, String>,
+    values: HashMap<String, CString>,
+}
+
+impl CoreOptionStore {
+    fn new(user_overrides: HashMap<String, String>) -> Self {
+        let mut crt_defaults: HashMap<String, String> = HashMap::new();
+        // Authentic CRT defaults for 3D HW cores (only applied if the core declares a matching value):
+        // LRPS2 / PCSX2: OpenGL renderer + 1x native PS2 480i/240p resolution
+        crt_defaults.insert("pcsx2_renderer".into(), "OpenGL".into());
+        crt_defaults.insert("pcsx2_upscale_multiplier".into(), "1".into());
+        // Dolphin: OpenGL renderer + 1x native resolution
+        crt_defaults.insert("dolphin_renderer".into(), "Hardware".into());
+        crt_defaults.insert("dolphin_efb_scale".into(), "x1 (640 x 528)".into());
+        // Flycast: native 640x480 Dreamcast resolution
+        crt_defaults.insert("reicast_internal_resolution".into(), "640x480".into());
+        // Beetle PSX HW: OpenGL HW renderer + 1x native PS1 resolution
+        crt_defaults.insert("beetle_psx_hw_renderer".into(), "hardware_gl".into());
+        crt_defaults.insert("beetle_psx_hw_internal_resolution".into(), "1x(native)".into());
+
+        let mut values = HashMap::new();
+        for (k, v) in &crt_defaults {
+            if let Ok(cs) = CString::new(v.as_str()) {
+                values.insert(k.clone(), cs);
+            }
+        }
+        for (k, v) in &user_overrides {
+            if let Ok(cs) = CString::new(v.as_str()) {
+                values.insert(k.clone(), cs);
+            }
+        }
+        Self {
+            user_overrides,
+            crt_defaults,
+            values,
+        }
+    }
+
+    fn register_option(&mut self, key: &str, default_val: &str, allowed: &[String]) {
+        if key.is_empty() {
+            return;
+        }
+        // Priority: 1) User override from retro.json  2) Validated CRT default  3) Core's default_value
+        let chosen = if let Some(u) = self.user_overrides.get(key) {
+            u.as_str()
+        } else if let Some(d) = self.crt_defaults.get(key) {
+            if allowed.is_empty() || allowed.iter().any(|a| a == d) {
+                d.as_str()
+            } else if !default_val.is_empty() {
+                default_val
+            } else {
+                allowed.first().map(String::as_str).unwrap_or("")
+            }
+        } else if !default_val.is_empty() {
+            default_val
+        } else {
+            allowed.first().map(String::as_str).unwrap_or("")
+        };
+        if !chosen.is_empty() {
+            if let Ok(cs) = CString::new(chosen) {
+                self.values.insert(key.to_string(), cs);
+            }
+        }
+    }
+
+    unsafe fn register_v0(&mut self, mut ptr: *const RetroVariable) {
+        if ptr.is_null() {
+            return;
+        }
+        while !unsafe { (*ptr).key }.is_null() {
+            let key = unsafe { CStr::from_ptr((*ptr).key) }.to_string_lossy().into_owned();
+            let raw_val = if unsafe { (*ptr).value }.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr((*ptr).value) }.to_string_lossy().into_owned()
+            };
+            // Format: "Description; val1|val2|val3"
+            let opts_str = raw_val.split_once(';').map(|(_, r)| r.trim()).unwrap_or("");
+            let allowed: Vec<String> = opts_str
+                .split('|')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let def = allowed.first().map(String::as_str).unwrap_or("");
+            self.register_option(&key, def, &allowed);
+            ptr = unsafe { ptr.add(1) };
+        }
+    }
+
+    unsafe fn register_v1(&mut self, mut ptr: *const RetroCoreOptionDefinition) {
+        if ptr.is_null() {
+            return;
+        }
+        while !unsafe { (*ptr).key }.is_null() {
+            let def_ref = unsafe { &*ptr };
+            let key = unsafe { CStr::from_ptr(def_ref.key) }.to_string_lossy().into_owned();
+            let mut allowed = Vec::new();
+            for v in &def_ref.values {
+                if v.value.is_null() {
+                    break;
+                }
+                allowed.push(unsafe { CStr::from_ptr(v.value) }.to_string_lossy().into_owned());
+            }
+            let def_val = if def_ref.default_value.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(def_ref.default_value) }.to_string_lossy().into_owned()
+            };
+            self.register_option(&key, &def_val, &allowed);
+            ptr = unsafe { ptr.add(1) };
+        }
+    }
+
+    unsafe fn register_v2(&mut self, mut ptr: *const RetroCoreOptionV2Definition) {
+        if ptr.is_null() {
+            return;
+        }
+        while !unsafe { (*ptr).key }.is_null() {
+            let def_ref = unsafe { &*ptr };
+            let key = unsafe { CStr::from_ptr(def_ref.key) }.to_string_lossy().into_owned();
+            let mut allowed = Vec::new();
+            for v in &def_ref.values {
+                if v.value.is_null() {
+                    break;
+                }
+                allowed.push(unsafe { CStr::from_ptr(v.value) }.to_string_lossy().into_owned());
+            }
+            let def_val = if def_ref.default_value.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(def_ref.default_value) }.to_string_lossy().into_owned()
+            };
+            self.register_option(&key, &def_val, &allowed);
+            ptr = unsafe { ptr.add(1) };
+        }
+    }
+
+    fn get_ptr(&self, key: &str) -> Option<*const c_char> {
+        self.values.get(key).map(|cs| cs.as_ptr())
+    }
 }
 
 const RETRO_HW_FRAME_BUFFER_VALID: *const c_void = usize::MAX as *const c_void;
@@ -1971,10 +2396,19 @@ struct CoreRuntime {
     ring: Option<Arc<AudioRing>>,
     audio_session: u64,
     shared: Arc<Mutex<RetroShared>>,
-    input_mask: u16,
-    key_mask: Arc<AtomicU16>,
+    input_mask: u32,
+    stick_dpad: u32,
+    analog_lx: i16,
+    analog_ly: i16,
+    analog_rx: i16,
+    analog_ry: i16,
+    analog_lt: i16,
+    analog_rt: i16,
+    core_uses_analog: bool,
+    key_mask: Arc<AtomicU32>,
     gamepad_paused: Arc<AtomicBool>,
     gamepad: LinuxGamepad,
+    options: CoreOptionStore,
     hw_available: bool,
     hw_req: Option<HwRenderRequest>,
     hw_ctx: Option<hw_gl::HwGlContext>,
@@ -2077,6 +2511,32 @@ unsafe extern "C" fn cb_environment(cmd: c_uint, data: *mut c_void) -> bool {
             });
             true
         }
+        // RETRO_ENVIRONMENT_GET_VARIABLE
+        15 => {
+            if data.is_null() {
+                return false;
+            }
+            let var = unsafe { &mut *(data as *mut RetroVariable) };
+            if var.key.is_null() {
+                var.value = std::ptr::null();
+                return false;
+            }
+            let key = unsafe { CStr::from_ptr(var.key) }.to_string_lossy();
+            if let Some(ptr) = ctx.options.get_ptr(&key) {
+                var.value = ptr;
+                true
+            } else {
+                var.value = std::ptr::null();
+                false
+            }
+        }
+        // RETRO_ENVIRONMENT_SET_VARIABLES
+        16 => {
+            if !data.is_null() {
+                unsafe { ctx.options.register_v0(data as *const RetroVariable) };
+            }
+            true
+        }
         // RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE
         17 => {
             if !data.is_null() {
@@ -2136,12 +2596,55 @@ unsafe extern "C" fn cb_environment(cmd: c_uint, data: *mut c_void) -> bool {
         }
         // RETRO_ENVIRONMENT_GET_INPUT_BITMASKS
         51 => true,
+        // RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION
+        52 => {
+            if !data.is_null() {
+                unsafe { *(data as *mut c_uint) = 2 };
+            }
+            true
+        }
+        // RETRO_ENVIRONMENT_SET_CORE_OPTIONS
+        53 => {
+            if !data.is_null() {
+                unsafe { ctx.options.register_v1(data as *const RetroCoreOptionDefinition) };
+            }
+            true
+        }
+        // RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL
+        54 => {
+            if !data.is_null() {
+                let intl = unsafe { &*(data as *const RetroCoreOptionsIntl) };
+                let defs = if !intl.us.is_null() { intl.us } else { intl.local };
+                unsafe { ctx.options.register_v1(defs) };
+            }
+            true
+        }
         // RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER
         56 => {
             if data.is_null() || !ctx.hw_available {
                 return false;
             }
             unsafe { *(data as *mut c_uint) = RETRO_HW_CONTEXT_OPENGL_CORE };
+            true
+        }
+        // RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2
+        67 => {
+            if !data.is_null() {
+                let v2 = unsafe { &*(data as *const RetroCoreOptionsV2) };
+                unsafe { ctx.options.register_v2(v2.definitions) };
+            }
+            true
+        }
+        // RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL
+        68 => {
+            if !data.is_null() {
+                let intl = unsafe { &*(data as *const RetroCoreOptionsV2Intl) };
+                let v2_ptr = if !intl.us.is_null() { intl.us } else { intl.local };
+                if !v2_ptr.is_null() {
+                    let v2 = unsafe { &*v2_ptr };
+                    unsafe { ctx.options.register_v2(v2.definitions) };
+                }
+            }
             true
         }
         _ => false,
@@ -2295,30 +2798,100 @@ unsafe extern "C" fn cb_input_poll() {
     }
     let ctx = unsafe { &mut *ctx_ptr };
     let kb = ctx.key_mask.load(Ordering::Relaxed);
-    let gp = ctx.gamepad.poll_mask();
+    let gp = ctx.gamepad.poll_state();
     if ctx.gamepad_paused.load(Ordering::Relaxed) {
-        ctx.input_mask = kb;
+        ctx.input_mask = kb & !BTN_GUIDE;
+        ctx.stick_dpad = 0;
+        ctx.analog_lx = 0;
+        ctx.analog_ly = 0;
+        ctx.analog_rx = 0;
+        ctx.analog_ry = 0;
+        ctx.analog_lt = 0;
+        ctx.analog_rt = 0;
     } else {
-        ctx.input_mask = kb | (gp & !BTN_GUIDE);
+        ctx.input_mask = (kb | gp.buttons) & !BTN_GUIDE;
+        ctx.stick_dpad = gp.stick_dpad;
+        ctx.analog_lx = gp.lx;
+        ctx.analog_ly = gp.ly;
+        ctx.analog_rx = gp.rx;
+        ctx.analog_ry = gp.ry;
+        ctx.analog_lt = gp.lt;
+        ctx.analog_rt = gp.rt;
     }
 }
 
-unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, _index: c_uint, id: c_uint) -> i16 {
-    if port != 0 || (device & 0xFF) != 1 {
+unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
+    if port != 0 {
         return 0;
     }
     let ctx_ptr = TLS_CTX.with(|c| *c.borrow());
     if ctx_ptr.is_null() {
         return 0;
     }
-    let ctx = unsafe { &*ctx_ptr };
-    if id == 256 {
-        // RETRO_DEVICE_ID_JOYPAD_MASK
-        ctx.input_mask as i16
-    } else if id < 16 {
-        if (ctx.input_mask & (1u16 << id)) != 0 { 1 } else { 0 }
-    } else {
-        0
+    let ctx = unsafe { &mut *ctx_ptr };
+    let base_dev = device & 0xFF;
+    match base_dev {
+        // RETRO_DEVICE_JOYPAD (1)
+        1 => {
+            // For 2D digital-only cores, mirror left stick onto D-pad for comfort;
+            // once a 3D core queries RETRO_DEVICE_ANALOG, keep stick & D-pad independent!
+            let mask = if ctx.core_uses_analog {
+                ctx.input_mask & 0xFFFF
+            } else {
+                (ctx.input_mask | ctx.stick_dpad) & 0xFFFF
+            };
+            if id == 256 {
+                // RETRO_DEVICE_ID_JOYPAD_MASK
+                mask as u16 as i16
+            } else if id < 16 {
+                if (mask & (1u32 << id)) != 0 { 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+        // RETRO_DEVICE_ANALOG (5) — DualShock 2 / GameCube / N64 / Dreamcast sticks & pressure
+        5 => {
+            ctx.core_uses_analog = true;
+            match index {
+                0 => match id {
+                    0 => ctx.analog_lx,
+                    1 => ctx.analog_ly,
+                    _ => 0,
+                },
+                1 => match id {
+                    0 => ctx.analog_rx,
+                    1 => ctx.analog_ry,
+                    _ => 0,
+                },
+                // RETRO_DEVICE_INDEX_ANALOG_BUTTON (2): analog triggers & pressure-sensitive face buttons
+                2 => match id {
+                    12 => {
+                        if ctx.analog_lt > 0 {
+                            ctx.analog_lt
+                        } else if (ctx.input_mask & BTN_L2) != 0 {
+                            32767
+                        } else {
+                            0
+                        }
+                    }
+                    13 => {
+                        if ctx.analog_rt > 0 {
+                            ctx.analog_rt
+                        } else if (ctx.input_mask & BTN_R2) != 0 {
+                            32767
+                        } else {
+                            0
+                        }
+                    }
+                    b if b < 16 => {
+                        if (ctx.input_mask & (1u32 << b)) != 0 { 32767 } else { 0 }
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -2346,7 +2919,7 @@ enum RetroCmd {
 
 pub struct RetroPlayer {
     pub shared: Arc<Mutex<RetroShared>>,
-    pub key_mask: Arc<AtomicU16>,
+    pub key_mask: Arc<AtomicU32>,
     pub gamepad_paused: Arc<AtomicBool>,
     tx: Sender<RetroCmd>,
     stop: Arc<AtomicBool>,
@@ -2382,7 +2955,7 @@ impl RetroPlayer {
         }));
         Self {
             shared,
-            key_mask: Arc::new(AtomicU16::new(0)),
+            key_mask: Arc::new(AtomicU32::new(0)),
             gamepad_paused: Arc::new(AtomicBool::new(false)),
             tx,
             stop: Arc::new(AtomicBool::new(true)),
@@ -2395,6 +2968,7 @@ impl RetroPlayer {
         rom_path: PathBuf,
         ring: Option<Arc<AudioRing>>,
         gamepad_device: String,
+        core_options: HashMap<String, String>,
     ) -> Self {
         let game_name = rom_path
             .file_stem()
@@ -2417,7 +2991,7 @@ impl RetroPlayer {
             paused: false,
             running: true,
         }));
-        let key_mask = Arc::new(AtomicU16::new(0));
+        let key_mask = Arc::new(AtomicU32::new(0));
         let gamepad_paused = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
@@ -2433,6 +3007,7 @@ impl RetroPlayer {
                 &rom_path,
                 ring,
                 gamepad_device,
+                core_options,
                 &sh_bg,
                 km_bg,
                 gp_paused_bg,
@@ -2497,8 +3072,9 @@ fn run_core_loop(
     rom_path: &Path,
     ring: Option<Arc<AudioRing>>,
     gamepad_device: String,
+    core_options: HashMap<String, String>,
     shared: &Arc<Mutex<RetroShared>>,
-    key_mask: Arc<AtomicU16>,
+    key_mask: Arc<AtomicU32>,
     gamepad_paused: Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
     rx: Receiver<RetroCmd>,
@@ -2545,9 +3121,18 @@ fn run_core_loop(
         audio_session,
         shared: shared.clone(),
         input_mask: 0,
+        stick_dpad: 0,
+        analog_lx: 0,
+        analog_ly: 0,
+        analog_rx: 0,
+        analog_ry: 0,
+        analog_lt: 0,
+        analog_rt: 0,
+        core_uses_analog: false,
         key_mask,
         gamepad_paused,
         gamepad: LinuxGamepad::new(gamepad_device),
+        options: CoreOptionStore::new(core_options),
         hw_available: hw_gl::is_available(),
         hw_req: None,
         hw_ctx: None,
@@ -2616,7 +3201,14 @@ fn run_core_loop(
     }
 
     if let Some(set_port) = f_set_port {
-        unsafe { set_port(0, 1) }; // RETRO_DEVICE_JOYPAD
+        let name_low = core_disp.to_ascii_lowercase();
+        let path_low = core_path.to_string_lossy().to_ascii_lowercase();
+        let wants_analog = ctx.hw_req.is_some()
+            || ["pcsx2", "lrps2", "psx", "swanstation", "dolphin", "flycast", "mupen", "n64", "ppsspp"]
+                .iter()
+                .any(|kw| name_low.contains(kw) || path_low.contains(kw));
+        // RETRO_DEVICE_ANALOG (5) for DualShock 2 / 3D consoles, RETRO_DEVICE_JOYPAD (1) for 2D consoles
+        unsafe { set_port(0, if wants_analog { 5 } else { 1 }) };
     }
 
     let mut av_info = RetroSystemAvInfo::default();
@@ -3046,5 +3638,77 @@ mod tests {
         // Dynamic FBO resize (e.g., PS2 switching 240p -> 480i)
         hw.ensure_fbo(640, 480).expect("FBO resize should succeed");
         assert_eq!((hw.fbo_w, hw.fbo_h), (640, 480));
+    }
+
+    #[test]
+    fn ps2_and_3d_console_routing_and_core_options_work() {
+        let cores = vec![
+            CoreInfo { name: "mednafen_psx_hw".into(), path: PathBuf::from("/usr/lib/libretro/mednafen_psx_hw_libretro.so") },
+            CoreInfo { name: "lrps2".into(), path: PathBuf::from("/usr/lib/libretro/lrps2_libretro.so") },
+            CoreInfo { name: "dolphin".into(), path: PathBuf::from("/usr/lib/libretro/dolphin_libretro.so") },
+            CoreInfo { name: "flycast".into(), path: PathBuf::from("/usr/lib/libretro/flycast_libretro.so") },
+            CoreInfo { name: "mupen64plus_next".into(), path: PathBuf::from("/usr/lib/libretro/mupen64plus_next_libretro.so") },
+        ];
+        let empty = HashMap::new();
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/ps2/Metal Gear Solid 2.iso"), &cores, None, &empty).unwrap().name,
+            "lrps2"
+        );
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/ps2/Silent Hill 2.chd"), &cores, None, &empty).unwrap().name,
+            "lrps2"
+        );
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/ps1/Symphony.chd"), &cores, None, &empty).unwrap().name,
+            "mednafen_psx_hw"
+        );
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/gamecube/Melee.iso"), &cores, None, &empty).unwrap().name,
+            "dolphin"
+        );
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/dreamcast/Crazy Taxi.chd"), &cores, None, &empty).unwrap().name,
+            "flycast"
+        );
+        assert_eq!(
+            select_core_for_rom(Path::new("/roms/Mario64.z64"), &cores, None, &empty).unwrap().name,
+            "mupen64plus_next"
+        );
+        assert_eq!(console_label_for_path(Path::new("/roms/ps2/MGS2.iso"), "iso"), "PS2");
+
+        // CoreOptionStore validates CRT defaults against allowed values and honors retro.json overrides
+        let mut overrides = HashMap::new();
+        overrides.insert("pcsx2_bios".into(), "scph39001.bin".into());
+        let mut store = CoreOptionStore::new(overrides);
+        store.register_option(
+            "pcsx2_renderer",
+            "Auto",
+            &["Auto".into(), "OpenGL".into(), "Vulkan".into(), "Software".into()],
+        );
+        store.register_option(
+            "pcsx2_bios",
+            "default.bin",
+            &["default.bin".into(), "scph39001.bin".into()],
+        );
+        store.register_option(
+            "pcsx2_aspect_ratio",
+            "4:3",
+            &["4:3".into(), "16:9".into()],
+        );
+        let get_str = |k: &str| {
+            let p = store.get_ptr(k).expect("key should exist");
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        };
+        assert_eq!(get_str("pcsx2_renderer"), "OpenGL");
+        assert_eq!(get_str("pcsx2_bios"), "scph39001.bin");
+        assert_eq!(get_str("pcsx2_aspect_ratio"), "4:3");
+
+        // DualShock 2 button bits: L2/R2/L3/R3 live cleanly in bits 12..15, Guide at bit 16
+        assert_eq!(BTN_L2, 1 << 12);
+        assert_eq!(BTN_R2, 1 << 13);
+        assert_eq!(BTN_L3, 1 << 14);
+        assert_eq!(BTN_R3, 1 << 15);
+        assert_eq!(BTN_GUIDE, 1 << 16);
+        assert_eq!(BTN_GUIDE & 0xFFFF, 0);
     }
 }
