@@ -531,17 +531,34 @@ fn run_web_channel(
         g.active_gamepad = gamepad.active_summary();
     }
 
-    // Force exact 4:3 640×480 viewport and start continuous CDP screencast
+    // Force exact 4:3 640×480 viewport, suppress Chromium's raw Gamepad API so pages
+    // like PuzzleScript don't double-fire or fight ViCTR's filtered CDP gamepad bridge,
+    // and start continuous CDP screencast.
     ws.send_text(
         r#"{"id":1,"method":"Emulation.setDeviceMetricsOverride","params":{"width":640,"height":480,"deviceScaleFactor":1,"mobile":false}}"#,
     )?;
     ws.send_text(r#"{"id":2,"method":"Page.enable","params":{}}"#)?;
+    let disable_native_gp_js = r#"(() => {
+        try {
+            const empty = () => [];
+            Object.defineProperty(Navigator.prototype, 'getGamepads', { value: empty, configurable: true });
+            if ('webkitGetGamepads' in Navigator.prototype) {
+                Object.defineProperty(Navigator.prototype, 'webkitGetGamepads', { value: empty, configurable: true });
+            }
+        } catch {}
+    })()"#;
+    let add_script_msg = serde_json::json!({
+        "id": 3,
+        "method": "Page.addScriptToEvaluateOnNewDocument",
+        "params": { "source": disable_native_gp_js }
+    });
+    ws.send_text(&add_script_msg.to_string())?;
     ws.send_text(
-        r#"{"id":3,"method":"Page.startScreencast","params":{"format":"jpeg","quality":88,"maxWidth":640,"maxHeight":480,"everyNthFrame":1}}"#,
+        r#"{"id":4,"method":"Page.startScreencast","params":{"format":"jpeg","quality":88,"maxWidth":640,"maxHeight":480,"everyNthFrame":1}}"#,
     )?;
 
     let mut next_id: u64 = 10;
-    let mut prev_gp_mask: u16 = 0;
+    let mut prev_gp_keys: u16 = 0;
     let mut focused_canvas = false;
 
     let send_cdp_key = |ws: &mut WsConn, next_id: &mut u64, down: bool, key: &str, code: &str, vk: i32, text: Option<&str>| {
@@ -551,6 +568,7 @@ fn run_web_channel(
             "code": code,
             "windowsVirtualKeyCode": vk,
             "nativeVirtualKeyCode": vk,
+            "autoRepeat": false,
         });
         if down {
             if let Some(t) = text.filter(|s| !s.is_empty()) {
@@ -567,12 +585,18 @@ fn run_web_channel(
         let _ = ws.send_text(&msg.to_string());
     };
 
-    let is_pico8_page = target_url.to_ascii_lowercase().contains("lexaloffle.com/bbs/");
+    let target_low = target_url.to_ascii_lowercase();
+    let is_pico8_page = target_low.contains("lexaloffle.com/bbs/");
+    let is_puzzlescript_page = target_low.contains("puzzlescript.net") || target_low.contains("puzzlescript");
     let focus_page = |ws: &mut WsConn, next_id: &mut u64| {
         let expr = if is_pico8_page {
             // Auto-boot the Lexaloffle PICO-8 WASM player and center its 128×128 canvas cleanly
             // at crisp 480×480 pixelated scale on pure black inside our 640×480 CRT frame.
             r#"(() => {
+                try {
+                    const empty = () => [];
+                    Object.defineProperty(Navigator.prototype, 'getGamepads', { value: empty, configurable: true });
+                } catch {}
                 const d = document.getElementById('dormant_label_container') || document.querySelector('.dormant_player');
                 const c = document.getElementById('p8_container');
                 if (d) d.click();
@@ -587,7 +611,17 @@ fn run_web_channel(
                 (document.getElementById('canvas') || document.querySelector('canvas') || document.body)?.focus?.();
             })()"#
         } else {
-            "window.focus(); (document.querySelector('canvas') || document.body)?.focus?.();"
+            r#"(() => {
+                try {
+                    const empty = () => [];
+                    Object.defineProperty(Navigator.prototype, 'getGamepads', { value: empty, configurable: true });
+                    if ('webkitGetGamepads' in Navigator.prototype) {
+                        Object.defineProperty(Navigator.prototype, 'webkitGetGamepads', { value: empty, configurable: true });
+                    }
+                } catch {}
+                window.focus();
+                (document.querySelector('canvas') || document.body)?.focus?.();
+            })()"#
         };
         let msg = serde_json::json!({
             "id": *next_id,
@@ -598,26 +632,45 @@ fn run_web_channel(
         let _ = ws.send_text(&msg.to_string());
     };
 
-    let gp_bindings: &[(u16, &str, &str, i32, Option<&str>)] = &[
-        (retro::BTN_UP, "ArrowUp", "ArrowUp", 38, None),
-        (retro::BTN_DOWN, "ArrowDown", "ArrowDown", 40, None),
-        (retro::BTN_LEFT, "ArrowLeft", "ArrowLeft", 37, None),
-        (retro::BTN_RIGHT, "ArrowRight", "ArrowRight", 39, None),
-        (retro::BTN_A, "x", "KeyX", 88, Some("x")),
-        (retro::BTN_B, "z", "KeyZ", 90, Some("z")),
-        (retro::BTN_X, " ", "Space", 32, Some(" ")),
-        (retro::BTN_Y, "r", "KeyR", 82, Some("r")),
-        (retro::BTN_START, "Enter", "Enter", 13, Some("\r")),
-        (retro::BTN_SELECT, "Escape", "Escape", 27, None),
-        (retro::BTN_L, "z", "KeyZ", 90, Some("z")),
-        (retro::BTN_R, "r", "KeyR", 82, Some("r")),
-    ];
+    // Neutralize Chromium's raw Gamepad API immediately on the initial document too
+    // (before waiting for Page.loadEventFired).
+    focus_page(&mut ws, &mut next_id);
+
+    // Each entry is `(button_bitmask, key, code, vk, text)` so multiple physical buttons
+    // sharing one logical key (e.g. A/X -> Action, B/LB -> Undo on PuzzleScript) never
+    // send duplicate keyDown or premature keyUp events.
+    let gp_bindings: &[(u16, &str, &str, i32, Option<&str>)] = if is_puzzlescript_page {
+        &[
+            (retro::BTN_UP, "ArrowUp", "ArrowUp", 38, None),
+            (retro::BTN_DOWN, "ArrowDown", "ArrowDown", 40, None),
+            (retro::BTN_LEFT, "ArrowLeft", "ArrowLeft", 37, None),
+            (retro::BTN_RIGHT, "ArrowRight", "ArrowRight", 39, None),
+            (retro::BTN_B | retro::BTN_Y, "x", "KeyX", 88, Some("x")),        // A/Cross or X/Square -> Action
+            (retro::BTN_A | retro::BTN_L, "z", "KeyZ", 90, Some("z")),        // B/Circle or LB -> Undo
+            (retro::BTN_X | retro::BTN_R, "r", "KeyR", 82, Some("r")),        // Y/Triangle or RB -> Restart
+            (retro::BTN_START, "Enter", "Enter", 13, Some("\r")),
+            (retro::BTN_SELECT, "Escape", "Escape", 27, None),
+        ]
+    } else {
+        &[
+            (retro::BTN_UP, "ArrowUp", "ArrowUp", 38, None),
+            (retro::BTN_DOWN, "ArrowDown", "ArrowDown", 40, None),
+            (retro::BTN_LEFT, "ArrowLeft", "ArrowLeft", 37, None),
+            (retro::BTN_RIGHT, "ArrowRight", "ArrowRight", 39, None),
+            (retro::BTN_A, "x", "KeyX", 88, Some("x")),                       // B/Circle -> X (PICO-8)
+            (retro::BTN_B | retro::BTN_L, "z", "KeyZ", 90, Some("z")),        // A/Cross or LB -> Z / O (PICO-8)
+            (retro::BTN_X, " ", "Space", 32, Some(" ")),
+            (retro::BTN_Y | retro::BTN_R, "r", "KeyR", 82, Some("r")),
+            (retro::BTN_START, "Enter", "Enter", 13, Some("\r")),
+            (retro::BTN_SELECT, "Escape", "Escape", 27, None),
+        ]
+    };
 
     let drain_inputs = |ws: &mut WsConn,
                         next_id: &mut u64,
                         rx: &Receiver<WebInput>,
                         gamepad: &mut LinuxGamepad,
-                        prev_gp_mask: &mut u16,
+                        prev_gp_keys: &mut u16,
                         shared: &Arc<Mutex<WebShared>>| {
         while let Ok(inp) = rx.try_recv() {
             match inp {
@@ -672,20 +725,27 @@ fn run_web_channel(
         } else {
             raw_gp_mask & !retro::BTN_GUIDE
         };
-        let diff = gp_mask ^ *prev_gp_mask;
+        let mut active_keys: u16 = 0;
+        for (i, &(bits, _, _, _, _)) in gp_bindings.iter().enumerate() {
+            if (gp_mask & bits) != 0 {
+                active_keys |= 1u16 << i;
+            }
+        }
+        let diff = active_keys ^ *prev_gp_keys;
         if diff != 0 {
-            for &(bit, key, code, vk, text) in gp_bindings {
-                if (diff & bit) != 0 {
-                    let down = (gp_mask & bit) != 0;
+            for (i, &(_, key, code, vk, text)) in gp_bindings.iter().enumerate() {
+                let kbit = 1u16 << i;
+                if (diff & kbit) != 0 {
+                    let down = (active_keys & kbit) != 0;
                     send_cdp_key(ws, next_id, down, key, code, vk, text);
                 }
             }
-            *prev_gp_mask = gp_mask;
+            *prev_gp_keys = active_keys;
         }
     };
 
     while !stop.load(Ordering::SeqCst) {
-        drain_inputs(&mut ws, &mut next_id, &rx, &mut gamepad, &mut prev_gp_mask, shared);
+        drain_inputs(&mut ws, &mut next_id, &rx, &mut gamepad, &mut prev_gp_keys, shared);
         match ws.read_text_frame() {
             Ok(Some(msg)) => {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
