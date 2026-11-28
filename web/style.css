@@ -438,6 +438,10 @@ input[type="url"]:focus, input[type="text"]:focus, select:focus {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition: background 0.12s, border-color 0.12s;
 }
 
@@ -568,6 +572,37 @@ input[type="range"] {
   flex-direction: column;
   gap: 4px;
   font-size: 11px;
+}
+
+.cta-card {
+  background: linear-gradient(180deg, rgba(64, 46, 26, 0.32), rgba(26, 23, 19, 0.45));
+  border: 1px solid rgba(240, 190, 106, 0.38);
+  border-radius: 6px;
+  padding: 8px 9px;
+}
+
+.cta-sub {
+  font-size: 11px;
+  line-height: 1.38;
+  color: #ccc3b3;
+}
+
+.cta-btn {
+  background: #23382b;
+  border-color: #6db387;
+  color: var(--green);
+}
+
+.cta-btn:hover {
+  background: #2b4736;
+  border-color: var(--green);
+}
+
+.cta-uri {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+  user-select: text;
 }
 
 .muted {

@@ -6,6 +6,8 @@ import init, { VictrWeb } from "/pkg/victr_web.js";
 
 const WATCH_STORAGE_KEY = "victr_web_watch_state_v1";
 const CUSTOM_CHANNELS_KEY = "victr_web_custom_channels_v1";
+const GITHUB_REPO = "kupych/victr";
+const RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 
 const DEFAULT_LINEUP = [
   {
@@ -1409,7 +1411,77 @@ function wireControls() {
   });
 }
 
+// ---- OS-aware Desktop Download CTA (resolves exact latest GitHub Release asset URI)
+async function detectDesktopTarget() {
+  const ua = navigator.userAgent || "";
+  const plat = (navigator.userAgentData?.platform || navigator.platform || "").toLowerCase();
+  const isMobile = /iphone|ipad|ipod|android|mobile/i.test(ua);
+  if (isMobile) {
+    return { suffix: null, label: "Get ViCTR Desktop", ext: "" };
+  }
+  if (plat.includes("win") || /windows/i.test(ua)) {
+    return { suffix: "windows-x86_64", label: "Download for Windows", ext: ".zip" };
+  }
+  if (plat.includes("mac") || /mac os x|macintosh/i.test(ua)) {
+    let isArm = true;
+    try {
+      if (navigator.userAgentData?.getHighEntropyValues) {
+        const hi = await navigator.userAgentData.getHighEntropyValues(["architecture"]);
+        if (hi.architecture === "x86") isArm = false;
+      } else {
+        // Probe WebGL renderer string on Safari/Firefox macOS for Apple Silicon vs Intel
+        const c = document.createElement("canvas");
+        const gl = c.getContext("webgl2") || c.getContext("webgl");
+        const dbg = gl?.getExtension("WEBGL_debug_renderer_info");
+        const ren = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : "";
+        if (/intel/i.test(ren) && !/apple/i.test(ren)) isArm = false;
+      }
+    } catch {}
+    return isArm
+      ? { suffix: "macos-arm64", label: "Download for macOS (Apple Silicon)", ext: ".tar.gz" }
+      : { suffix: "macos-x86_64", label: "Download for macOS (Intel)", ext: ".tar.gz" };
+  }
+  if (plat.includes("linux") || /linux/i.test(ua)) {
+    return { suffix: "linux-x86_64", label: "Download for Linux", ext: ".tar.gz" };
+  }
+  return { suffix: null, label: "Download ViCTR Desktop", ext: "" };
+}
+
+async function initDesktopCta() {
+  const btn = $("cta-download");
+  const errBtn = $("err-cta-download");
+  const uriEl = $("cta-uri");
+  const target = await detectDesktopTarget();
+  const apply = (href, label, uriNote) => {
+    if (btn) { btn.href = href; btn.textContent = label; }
+    if (errBtn) { errBtn.href = href; errBtn.textContent = label; }
+    if (uriEl) uriEl.textContent = uriNote || "";
+  };
+  apply(RELEASES_LATEST_URL, target.label, RELEASES_LATEST_URL);
+  if (!target.suffix) return;
+  try {
+    const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!resp.ok) return;
+    const rel = await resp.json();
+    const tag = rel.tag_name || "";
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const match = assets.find((a) => typeof a.name === "string" && a.name.includes(target.suffix));
+    if (match?.browser_download_url) {
+      const ver = tag ? ` (${tag})` : "";
+      apply(match.browser_download_url, `${target.label}${ver}`, match.browser_download_url);
+    } else if (rel.html_url) {
+      const ver = tag ? ` (${tag})` : "";
+      apply(rel.html_url, `${target.label}${ver}`, rel.html_url);
+    }
+  } catch {
+    // Keep releases/latest fallback on network/rate-limit error
+  }
+}
+
 async function boot() {
+  initDesktopCta();
   try {
     await init();
     resizeCanvas();

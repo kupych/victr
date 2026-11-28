@@ -35,7 +35,11 @@
     <div class="modal-card">
       <h2>WebGPU or WebGL2 Required</h2>
       <p id="webgpu-error-msg">ViCTR Web runs a full multi-pass CRT physics simulation using WebGPU (with automatic WebGL2 fallback).</p>
-      <p class="muted">Ensure hardware acceleration / WebGL2 is enabled in your browser — or use the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
+      <p class="muted">Ensure hardware acceleration / WebGL2 is enabled in your browser — or grab the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
+      <div class="row wrap" style="margin-top: 12px;">
+        <a id="err-cta-download" class="btn accent" href="https://github.com/kupych/victr/releases/latest" target="_blank" rel="noopener">Download ViCTR Desktop</a>
+        <a class="btn sm" href="https://github.com/kupych/victr/releases" target="_blank" rel="noopener">All Releases</a>
+      </div>
     </div>
   </div>
 
@@ -189,6 +193,17 @@
             <label><input id="chk-speaker" type="checkbox" checked /> TV Speaker</label>
             <label><input id="chk-mono" type="checkbox" /> Mono</label>
           </div>
+        </section>
+
+        <!-- Desktop App CTA -->
+        <section class="group cta-card">
+          <div class="group-title">GET VICTR DESKTOP</div>
+          <div class="cta-sub">Native Vulkan/Metal/DX12 + HDR, mpv, Jellyfin, Plex, retro ROM consoles &amp; web channels.</div>
+          <div class="row wrap">
+            <a id="cta-download" class="btn sm accent cta-btn" href="https://github.com/kupych/victr/releases/latest" target="_blank" rel="noopener">Download ViCTR Desktop</a>
+            <a id="cta-all" class="link-btn" href="https://github.com/kupych/victr/releases/latest" target="_blank" rel="noopener">All platforms</a>
+          </div>
+          <div id="cta-uri" class="cta-uri muted"></div>
         </section>
 
         <footer class="drawer-footer">
