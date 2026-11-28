@@ -1311,29 +1311,7 @@ impl CrtApp {
                 {
                     let _ = settings::save_app_config(&self.app_cfg);
                 }
-                let mut dest = self.app_cfg.startup_dest;
-                ui.horizontal(|ui| {
-                    ui.label("On startup open");
-                    egui::ComboBox::from_id_salt("startup_dest")
-                        .selected_text(dest.label())
-                        .width(178.0)
-                        .show_ui(ui, |ui| {
-                            for d in StartupDestination::ALL {
-                                ui.selectable_value(&mut dest, d, d.label());
-                            }
-                        });
-                });
-                if dest != self.app_cfg.startup_dest {
-                    self.app_cfg.startup_dest = dest;
-                    let _ = settings::save_app_config(&self.app_cfg);
-                }
-                if self.app_cfg.startup_dest == StartupDestination::LastWatched {
-                    let note = match &self.app_cfg.last_watched {
-                        Some(lw) => format!("Last watched: {}", lw.label()),
-                        None => "No last watched item yet — will fall back to Cable Guide.".to_string(),
-                    };
-                    ui.label(RichText::new(note).weak().small());
-                }
+                self.render_startup_destination_picker(ui, "startup_dest_modal");
                 ui.separator();
 
                 let exists = self
@@ -1839,9 +1817,77 @@ impl CrtApp {
             return false;
         }
         match self.app_cfg.startup_dest {
-            StartupDestination::Guide => true,
+            StartupDestination::Guide | StartupDestination::Channel => true,
             StartupDestination::LastWatched => !matches!(self.app_cfg.last_watched, Some(LastWatched::LocalVideo { .. })),
             StartupDestination::DefaultPattern => false,
+        }
+    }
+
+    fn render_startup_destination_picker(&mut self, ui: &mut egui::Ui, id_prefix: &str) {
+        let mut dest = self.app_cfg.startup_dest;
+        let mut ch_num = self.app_cfg.startup_channel.max(1);
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("On startup open");
+            egui::ComboBox::from_id_salt(format!("{id_prefix}_dest"))
+                .selected_text(dest.label())
+                .width(156.0)
+                .show_ui(ui, |ui| {
+                    for d in StartupDestination::ALL {
+                        ui.selectable_value(&mut dest, d, d.label());
+                    }
+                });
+            if dest == StartupDestination::Channel {
+                ui.label("CH");
+                let dv = ui.add(
+                    egui::DragValue::new(&mut ch_num)
+                        .range(1..=999)
+                        .speed(0.25)
+                        .custom_formatter(|n, _| format!("{:02}", n as u16)),
+                );
+                if dv.changed() {
+                    changed = true;
+                }
+                if let Some(cur) = self.current_channel {
+                    if cur != ch_num && ui.small_button(format!("Use CH {:02}", cur)).clicked() {
+                        ch_num = cur;
+                        changed = true;
+                    }
+                }
+            }
+        });
+
+        if dest != self.app_cfg.startup_dest {
+            self.app_cfg.startup_dest = dest;
+            changed = true;
+        }
+        if ch_num != self.app_cfg.startup_channel {
+            self.app_cfg.startup_channel = ch_num;
+            changed = true;
+        }
+        if changed {
+            let _ = settings::save_app_config(&self.app_cfg);
+        }
+
+        match self.app_cfg.startup_dest {
+            StartupDestination::LastWatched => {
+                let note = match &self.app_cfg.last_watched {
+                    Some(lw) => format!("Last watched: {}", lw.label()),
+                    None => "No last watched item yet — will fall back to Cable Guide.".to_string(),
+                };
+                ui.label(RichText::new(note).weak().small());
+            }
+            StartupDestination::Channel => {
+                let target_num = self.app_cfg.startup_channel.max(1);
+                let note = if let Some(ch) = self.channel_by_number(target_num) {
+                    format!("Will tune CH {:02} {} — {}", ch.number, ch.callsign, ch.name)
+                } else {
+                    format!("CH {:02} is not in your current lineup — will fall back to Cable Guide.", target_num)
+                };
+                ui.label(RichText::new(note).weak().small());
+            }
+            _ => {}
         }
     }
 
@@ -1875,6 +1921,28 @@ impl CrtApp {
                     self.osd.show_channel(1, "GUIDE", "", self.s.mono);
                 } else if !still_loading {
                     self.startup_dest_pending = false;
+                }
+            }
+            StartupDestination::Channel => {
+                let ch_num = self.app_cfg.startup_channel.max(1);
+                if ch_num == 1 {
+                    if ready && !still_loading {
+                        self.startup_dest_pending = false;
+                        self.tune_channel(1);
+                    } else if !still_loading {
+                        self.startup_dest_pending = false;
+                    }
+                } else if self.channel_by_number(ch_num).is_some() {
+                    self.startup_dest_pending = false;
+                    self.tune_channel(ch_num);
+                } else if !still_loading {
+                    self.startup_dest_pending = false;
+                    if ready {
+                        self.guide.active = true;
+                        self.sim.switch_channel();
+                        self.reset_trails = true;
+                        self.osd.show_channel(1, "GUIDE", "", self.s.mono);
+                    }
                 }
             }
             StartupDestination::LastWatched => match self.app_cfg.last_watched.clone() {
@@ -3263,6 +3331,8 @@ impl CrtApp {
                 .weak()
                 .small(),
         );
+        ui.add_space(4.0);
+        self.render_startup_destination_picker(ui, "startup_dest_channels");
         self.channel_manager_controls(ui);
 
         // ---- Unified Guide & On-Air controls (shown whenever any source has channels)
@@ -8873,6 +8943,7 @@ impl CrtApp {
                     let hint = if self.splash_waiting_for_sources() {
                         match self.app_cfg.startup_dest {
                             StartupDestination::LastWatched => Some("TUNING LAST WATCHED..."),
+                            StartupDestination::Channel => Some("TUNING STARTUP CHANNEL..."),
                             _ => Some("LOADING GUIDE..."),
                         }
                     } else {

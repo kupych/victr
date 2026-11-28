@@ -994,6 +994,7 @@ pub enum StartupPreset {
 pub enum StartupDestination {
     Guide,
     LastWatched,
+    Channel,
     DefaultPattern,
 }
 
@@ -1007,12 +1008,13 @@ impl StartupDestination {
     pub const ALL: [StartupDestination; 3] = [
         StartupDestination::Guide,
         StartupDestination::LastWatched,
-        StartupDestination::DefaultPattern,
+        StartupDestination::Channel,
     ];
     pub fn label(self) -> &'static str {
         match self {
             StartupDestination::Guide => "90s Cable Guide",
             StartupDestination::LastWatched => "Last watched",
+            StartupDestination::Channel => "Manual channel",
             StartupDestination::DefaultPattern => "Default test pattern",
         }
     }
@@ -1060,6 +1062,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_startup_channel() -> u16 {
+    2
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -1072,6 +1078,9 @@ pub struct AppConfig {
     pub start_fullscreen: bool,
     #[serde(default)]
     pub startup_dest: StartupDestination,
+    /// Channel number to tune on boot when `startup_dest == StartupDestination::Channel`.
+    #[serde(default = "default_startup_channel")]
+    pub startup_channel: u16,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1093,6 +1102,7 @@ impl Default for AppConfig {
             splash_screen: true,
             start_fullscreen: false,
             startup_dest: StartupDestination::Guide,
+            startup_channel: default_startup_channel(),
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1225,6 +1235,7 @@ mod tests {
             splash_screen: true,
             start_fullscreen: true,
             startup_dest: StartupDestination::LastWatched,
+            startup_channel: 36,
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1241,6 +1252,7 @@ mod tests {
         assert!(loaded.splash_screen);
         assert!(loaded.start_fullscreen);
         assert_eq!(loaded.startup_dest, StartupDestination::LastWatched);
+        assert_eq!(loaded.startup_channel, 36);
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1251,7 +1263,8 @@ mod tests {
             cold_power_on: true,
             splash_screen: false,
             start_fullscreen: false,
-            startup_dest: StartupDestination::DefaultPattern,
+            startup_dest: StartupDestination::Channel,
+            startup_channel: 4,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1263,7 +1276,8 @@ mod tests {
         assert!(loaded2.cold_power_on);
         assert!(!loaded2.splash_screen);
         assert!(!loaded2.start_fullscreen);
-        assert_eq!(loaded2.startup_dest, StartupDestination::DefaultPattern);
+        assert_eq!(loaded2.startup_dest, StartupDestination::Channel);
+        assert_eq!(loaded2.startup_channel, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
