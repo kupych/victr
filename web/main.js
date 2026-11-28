@@ -826,6 +826,9 @@ function syncUiFromEngine() {
   $("sl-color").value = String(s.color);
   $("sl-curv").value = String(s.curvature);
   $("sl-snr").value = String(s.signal_db);
+  const isRf = s.input === "rf";
+  $("sl-snr").disabled = !isRf;
+  $("row-snr").classList.toggle("disabled", !isRf);
   $("sl-vol").value = String(s.volume);
   $("btn-power").classList.toggle("active", s.power_on);
   $("btn-crop").classList.toggle("active", s.crop_43);

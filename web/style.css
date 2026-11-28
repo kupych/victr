@@ -533,6 +533,15 @@ input[type="url"]:focus, input[type="text"]:focus, select:focus {
   flex-shrink: 0;
 }
 
+.slider-row.disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.slider-row.disabled input[type="range"] {
+  pointer-events: none;
+}
+
 input[type="range"] {
   flex: 1;
   accent-color: var(--gold);
