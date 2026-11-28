@@ -49,6 +49,7 @@ let audioCtx = null;
 let audioSource = null;
 let audioProc = null;
 let audioUnlocked = false;
+let chaosEnabled = false;
 let toastTimer = null;
 let proxyBase = "";
 let activeFeedUrl = "";
@@ -887,6 +888,7 @@ function syncUiFromEngine() {
   $("chk-vcr").checked = s.vcr;
   $("chk-bezel").checked = s.show_bezel;
   $("chk-chaos").checked = s.chaos;
+  chaosEnabled = Boolean(s.chaos);
   $("chk-speaker").checked = s.tv_speaker;
   $("chk-mono").checked = s.mono;
   $("sl-bright").value = String(s.brightness);
@@ -1262,6 +1264,10 @@ function wireControls() {
       const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
       const ny = (e.clientY - rect.top) / Math.max(1, rect.height);
       handleGuideActionJson(victr.guide_click_json(nx, ny));
+    } else if (!moved && chaosEnabled) {
+      ensureAudioGraph();
+      victr.whack();
+      navigator.vibrate?.(35);
     }
     dragging = false;
   });
