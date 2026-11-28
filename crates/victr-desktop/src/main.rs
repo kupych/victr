@@ -11,6 +11,7 @@ mod capture;
 mod channels_file;
 mod custom_provider;
 mod folders;
+mod idle;
 mod jellyfin;
 mod link;
 mod m3u;

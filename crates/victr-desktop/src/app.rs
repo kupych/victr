@@ -5,6 +5,7 @@ use crate::custom_provider::CustomProviderManager;
 use crate::folders::FoldersManager;
 use crate::gpu::{FrameInput, HdrStatus};
 use crate::guide::{GuideState, GuideView};
+use crate::idle::IdleInhibitor;
 use crate::jellyfin::JellyfinManager;
 use crate::m3u::M3uManager;
 use crate::mpv::{Player, StartOpts};
@@ -291,6 +292,8 @@ pub struct CrtApp {
     gp_repeat_dir: u16,
     gp_repeat_next: std::time::Instant,
     gp_chord_fired: bool,
+    last_gamepad_activity: Option<std::time::Instant>,
+    idle_inhibitor: IdleInhibitor,
     tv_hovered: bool,
     fullscreen: bool,
     pending_fullscreen: Option<bool>,
@@ -329,6 +332,7 @@ impl Drop for CrtApp {
         self.web_player = None;
         self.retro_player = None;
         self.capture_player = None;
+        self.idle_inhibitor.release();
         for h in self.shutdown_flushes.drain(..) {
             let _ = h.join();
         }
@@ -685,6 +689,8 @@ impl CrtApp {
             gp_repeat_dir: 0,
             gp_repeat_next: std::time::Instant::now(),
             gp_chord_fired: false,
+            last_gamepad_activity: None,
+            idle_inhibitor: IdleInhibitor::new(),
             tv_hovered: false,
             fullscreen: false,
             pending_fullscreen: None,
@@ -6129,6 +6135,9 @@ impl CrtApp {
         }
 
         let mask = self.ui_gamepad.poll_mask();
+        if mask != 0 {
+            self.last_gamepad_activity = Some(std::time::Instant::now());
+        }
         let pressed = mask & !self.gp_prev_mask;
         self.gp_prev_mask = mask;
 
@@ -7315,6 +7324,28 @@ impl CrtApp {
         let retro_playing = self.retro_player.as_ref().is_some_and(|rp| rp.shared.lock().unwrap().running);
         let web_playing = self.web_player.as_ref().is_some_and(|wp| wp.shared.lock().unwrap().running);
         self.poll_ui_gamepad(retro_playing, web_playing);
+        // Keep the OS display/idle daemon (hypridle, GNOME, KDE, macOS, Windows) awake while
+        // watching unpaused media, playing a retro/web game, mirroring capture, or actively
+        // using a gamepad (since raw `/dev/input/js*` reads don't reset Wayland idle timers).
+        let video_active = self.player.as_ref().is_some_and(|p| {
+            let sh = p.shared.lock().unwrap();
+            sh.running && !sh.paused && !sh.ended
+        });
+        let retro_active = self.retro_player.as_ref().is_some_and(|rp| {
+            let sh = rp.shared.lock().unwrap();
+            sh.running && !sh.paused
+        });
+        let capture_active = self
+            .capture_player
+            .as_ref()
+            .is_some_and(|cp| cp.shared.lock().unwrap().running);
+        let recent_gamepad = self
+            .last_gamepad_activity
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(90));
+        let want_inhibit = self.screenshot.is_none()
+            && self.sim.power_on
+            && (video_active || retro_active || web_playing || capture_active || recent_gamepad);
+        self.idle_inhibitor.set_active(want_inhibit);
         if let Some(rp) = &self.retro_player {
             if !self.guide.active && !ctx.egui_wants_keyboard_input() && !self.save_preset_open {
                 let mask = ctx.input(|i| {
