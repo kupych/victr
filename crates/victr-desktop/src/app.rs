@@ -8491,7 +8491,15 @@ impl CrtApp {
                     self.sim.advance(real_dt as f64) || self.frames < 2
                 };
                 let mut fi = if new_field {
-                    self.sim.field(&self.s, view, real_dt)
+                    // Authentic 1990s Prevue Cable Guide broadcast: always output 480i while the
+                    // Guide / Item Picker is open so listing text stays crisp even on 240p presets.
+                    if self.guide.active && !self.s.interlaced {
+                        let mut guide_s = self.s.clone();
+                        guide_s.interlaced = true;
+                        self.sim.field(&guide_s, view, real_dt)
+                    } else {
+                        self.sim.field(&self.s, view, real_dt)
+                    }
                 } else {
                     let mut f = self.last_fi.clone();
                     f.new_field = false;

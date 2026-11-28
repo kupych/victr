@@ -1436,7 +1436,15 @@ impl VictrWeb {
         let view_vec = [self.pan[0], self.pan[1], view_h];
         let new_field = self.sim.advance(dt as f64) || self.last_fi.lines.is_empty();
         if new_field {
-            self.last_fi = self.sim.field(&self.s, view_vec, dt);
+            // Always broadcast the 90s Prevue Cable Guide / Item Picker in 480i for legible text
+            // even when the active TV preset uses 240p scanlines.
+            if self.guide.active && !self.s.interlaced {
+                let mut guide_s = self.s.clone();
+                guide_s.interlaced = true;
+                self.last_fi = self.sim.field(&guide_s, view_vec, dt);
+            } else {
+                self.last_fi = self.sim.field(&self.s, view_vec, dt);
+            }
         } else {
             self.last_fi.new_field = false;
             self.last_fi.u.view = view_vec;
