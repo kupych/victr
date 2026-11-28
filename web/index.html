@@ -3,9 +3,13 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ViCTR — Virtual CRT Television Receiver (onvic.tr)</title>
-  <meta name="description" content="Watch any web stream, video, or mirrored tab through a real-time physics-based CRT television simulator in your browser." />
-  <link rel="stylesheet" href="./style.css" />
+  <title>onvic.tr — ViCTR Virtual CRT Television Receiver</title>
+  <meta name="description" content="Watch any direct web stream, playlist, local video, or mirrored tab through a real-time physics-based CRT television simulator in your browser. 100% client-side — no media hosted." />
+  <meta property="og:title" content="onvic.tr — ViCTR Virtual CRT Receiver" />
+  <meta property="og:description" content="Tune any direct web stream, Owncast, PeerTube, M3U, or channels.json feed through a real-time WebGPU CRT television simulator." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='10' width='56' height='44' rx='8' fill='%233d2414' stroke='%23f0be6a' stroke-width='3'/%3E%3Crect x='11' y='17' width='36' height='30' rx='5' fill='%2310261e' stroke='%237ce8ac' stroke-width='2'/%3E%3Ccircle cx='53' cy='25' r='3' fill='%23f0be6a'/%3E%3Ccircle cx='53' cy='35' r='3' fill='%239e9585'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/style.css" />
   <script defer src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
 </head>
 <body>
@@ -15,8 +19,8 @@
   <!-- Drag & Drop Overlay -->
   <div id="drop-overlay" class="hidden">
     <div class="drop-box">
-      <div class="drop-title">DROP VIDEO OR IMAGE ONTO CRT</div>
-      <div class="drop-sub">MP4 · WebM · PNG · JPG · WebP — stays 100% local in your browser</div>
+      <div class="drop-title">DROP VIDEO, IMAGE, OR PLAYLIST ONTO CRT</div>
+      <div class="drop-sub">MP4 · WebM · PNG · JPG · M3U · channels.json — stays 100% local in your browser</div>
     </div>
   </div>
 
@@ -25,7 +29,28 @@
     <div class="modal-card">
       <h2>WebGPU Required</h2>
       <p id="webgpu-error-msg">ViCTR Web runs a full multi-pass CRT physics simulation using WebGPU.</p>
-      <p class="muted">Try Chrome 113+, Edge 113+, Safari 26+, or Firefox with WebGPU enabled — or download the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
+      <p class="muted">Try Chrome 113+, Edge 113+, Safari 26+, or Firefox with WebGPU enabled — or use the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
+    </div>
+  </div>
+
+  <!-- Legal & Non-Hosting Disclaimer Modal -->
+  <div id="legal-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="legal-title">
+    <div class="modal-card legal-card">
+      <div class="modal-hdr">
+        <h2 id="legal-title">Legal &amp; Non-Hosting Notice</h2>
+        <button id="btn-legal-close" class="icon-x" aria-label="Close">&times;</button>
+      </div>
+      <div class="legal-body">
+        <p><strong>No Media Hosting or Streaming:</strong> <code>onvic.tr</code> (ViCTR Web) is a 100% client-side CRT display and signal simulator running locally in your web browser via WebAssembly and WebGPU. <strong>This site does not host, store, cache, re-stream, transcode, proxy, or distribute any video, audio, images, or channel streams.</strong></p>
+        <p><strong>Direct Third-Party &amp; Local Playback:</strong> When you tune a URL, open a shared link (<code>?url=</code>, <code>?add=</code>, <code>?m3u=</code>, <code>?feed=</code>), or drop a file onto the screen, your browser connects directly to that third-party server or reads your local file without media ever passing through <code>onvic.tr</code>.</p>
+        <p><strong>User Responsibility &amp; Copyright:</strong> You are solely responsible for the URLs, playlists, and files you choose to play or share using this player, and for ensuring you have the legal right to access them. All trademarks, broadcasts, and media belong to their respective owners. Inclusion of any example public broadcast link does not imply affiliation or endorsement.</p>
+        <p><strong>Privacy &amp; Local Storage:</strong> <code>onvic.tr</code> uses no tracking or analytics. Any custom channels, watched markers, or favorites you save stay strictly inside your own browser's <code>localStorage</code>.</p>
+        <p class="muted">ViCTR is open-source software (MIT License), provided &ldquo;as is&rdquo; without warranty of any kind.</p>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-clear-storage" class="btn sm danger" title="Clear custom channels, watched history & favorites from this browser">Clear Saved Browser Data</button>
+        <button id="btn-legal-ok" class="btn sm accent">Got It</button>
+      </div>
     </div>
   </div>
 
@@ -34,6 +59,11 @@
     Click for TV Sound
   </div>
   <div id="toast" class="pill hidden"></div>
+
+  <!-- Subtle corner non-hosting / legal badge (hidden in ?embed=1) -->
+  <button id="legal-badge" title="View Legal & Non-Hosting Notice">
+    onvic.tr &middot; Client-side CRT player (no videos hosted) &middot; <span>Legal</span>
+  </button>
 
   <!-- Retro Walnut & Brushed-Metal Right-Edge Pull Tab -->
   <button id="drawer-tab" aria-label="Toggle Quick Menu" title="Open Quick Menu">
@@ -52,20 +82,26 @@
       </header>
 
       <div class="drawer-scroll">
-        <!-- Stream & Share -->
+        <!-- Tune & Add Any Channel -->
         <section class="group">
-          <div class="group-title">TUNE &amp; SHARE</div>
-          <form id="stream-form" class="row">
-            <input id="stream-url" type="url" placeholder="Paste .m3u8, Owncast, PeerTube, .m3u, or feed URL…" autocomplete="off" />
-            <button type="submit" class="btn accent">Tune</button>
+          <div class="group-title">TUNE &amp; ADD CHANNELS</div>
+          <form id="stream-form" class="col">
+            <div class="row">
+              <input id="stream-url" type="url" placeholder="Paste .m3u8, .mp4, Owncast, PeerTube, .m3u, or .json URL…" autocomplete="off" />
+              <button type="submit" class="btn accent" title="Tune this URL immediately">Tune</button>
+            </div>
+            <div class="row">
+              <input id="channel-name" type="text" placeholder="Optional channel name (to save to Guide)" autocomplete="off" />
+              <button id="btn-add-channel" type="button" class="btn sm" title="Add this URL as a channel in your Cable Guide lineup">+ Add Ch</button>
+            </div>
           </form>
           <div class="row wrap">
             <button id="btn-guide" class="btn sm accent" title="Open 90s Prevue Cable Guide (G)">Cable Guide (G)</button>
-            <button id="btn-share" class="btn sm" title="Copy a shareable onvic.tr link with your current stream, feed, preset & 4:3 crop">Copy Share Link</button>
+            <button id="btn-share" class="btn sm" title="Copy a shareable onvic.tr link with your current channel/lineup, preset & 4:3 crop">Copy Share Link</button>
             <button id="btn-mirror" class="btn sm" title="Mirror any browser tab or emulator window onto the CRT">Mirror Tab</button>
-            <label class="btn sm file-btn" title="Open a local video or image file">
+            <label class="btn sm file-btn" title="Open a local video, image, .m3u playlist, or channels.json">
               Open File…
-              <input id="file-input" type="file" accept="video/*,image/*" hidden />
+              <input id="file-input" type="file" accept="video/*,image/*,.m3u,.m3u8,.json" hidden />
             </label>
           </div>
           <div id="active-item-bar" class="row wrap hidden">
@@ -74,11 +110,10 @@
             <button id="btn-fav" class="btn sm" title="Favorite this item to float it to the top (*)">Fav *</button>
             <button id="btn-next" class="btn sm" title="Next unwatched item (N)">Next (N)</button>
           </div>
+          <div id="channel-chips" class="channel-chips"></div>
           <div class="channel-chips">
-            <button class="chip" data-slug="nhk">CH 80 · NHK World</button>
-            <button class="chip" data-slug="dw">CH 81 · DW News</button>
-            <button class="chip" data-slug="demo">Demo Scene</button>
-            <button class="chip" data-slug="bars">Color Bars</button>
+            <button class="chip" data-pattern="demo_scene">Demo Scene</button>
+            <button class="chip" data-pattern="color_bars">Color Bars</button>
           </div>
         </section>
 
@@ -153,6 +188,10 @@
         <footer class="drawer-footer">
           <div id="gpu-badge" class="muted">Initializing WebGPU…</div>
           <div class="muted">Scroll: zoom · Drag: pan · Shift+Z: 4:3 · Ctrl+1: 1:1 · ?: Remote</div>
+          <div class="legal-note">
+            100% client-side CRT player — <strong>onvic.tr does not host, store, or re-stream any media you play.</strong>
+            <button id="btn-legal-open" class="link-btn" type="button">Legal &amp; Disclaimer</button>
+          </div>
         </footer>
       </div>
     </div>
@@ -195,6 +234,6 @@
     <div class="rem-tip">Drop any video/image · Mirror any tab via Quick Menu</div>
   </div>
 
-  <script type="module" src="./main.js"></script>
+  <script type="module" src="/main.js"></script>
 </body>
 </html>

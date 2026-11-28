@@ -1,0 +1,16 @@
+# Example Caddyfile for hosting onvic.tr (ViCTR Web — 100% static client-side site)
+# Copy app/web/* (after running ./app/web/build.sh) into /var/www/onvic.tr
+
+onvic.tr {
+    root * /var/www/onvic.tr
+    encode zstd gzip
+
+    # Support clean shareable paths like onvic.tr/nhk, onvic.tr/guide, or onvic.tr/https://...
+    try_files {path} /index.html
+
+    # Long cache for compiled WASM bundle; revalidate HTML/JS/CSS cleanly
+    @wasm path /pkg/*
+    header @wasm Cache-Control "public, max-age=86400"
+
+    file_server
+}

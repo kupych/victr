@@ -2,9 +2,10 @@
 // Supports direct HLS/MP4/image streams, Owncast & PeerTube auto-resolve,
 // shareable ?m3u= & ?feed=channels.json lineups with 90s Prevue Cable Guide (G),
 // localStorage watched/favorite/last-episode memory, and ?embed=1 mode.
-import init, { VictrWeb } from "./pkg/victr_web.js";
+import init, { VictrWeb } from "/pkg/victr_web.js";
 
 const WATCH_STORAGE_KEY = "victr_web_watch_state_v1";
+const CUSTOM_CHANNELS_KEY = "victr_web_custom_channels_v1";
 
 const DEFAULT_LINEUP = [
   {
@@ -13,9 +14,9 @@ const DEFAULT_LINEUP = [
     name: "NHK World-Japan",
     callsign: "NHK",
     kind: "live",
-    group: "News & Culture",
+    group: "Public Broadcast",
     now_title: "24/7 Live Broadcast",
-    overview: "Free international public broadcast from Japan — news, documentaries, and culture.",
+    overview: "Third-party public broadcast stream from Japan — news, documentaries, and culture.",
     stream_url: "https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8",
   },
   {
@@ -24,9 +25,9 @@ const DEFAULT_LINEUP = [
     name: "DW News",
     callsign: "DW",
     kind: "live",
-    group: "News & Culture",
+    group: "Public Broadcast",
     now_title: "24/7 International News",
-    overview: "Free 24/7 English international news and documentary broadcast from Deutsche Welle.",
+    overview: "Third-party English international news and documentary stream from Deutsche Welle.",
     stream_url: "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8",
   },
 ];
@@ -37,6 +38,7 @@ const canvas = $("crt");
 const video = $("video");
 const drawerTab = $("drawer-tab");
 const remoteEl = $("remote");
+const legalModal = $("legal-modal");
 const soundPill = $("sound-pill");
 const toastEl = $("toast");
 
@@ -51,6 +53,9 @@ let toastTimer = null;
 let proxyBase = "";
 let activeFeedUrl = "";
 let activeM3uUrl = "";
+let baseLineupDefs = [...DEFAULT_LINEUP];
+let customChannels = [];
+let urlAddedChannels = [];
 let lineupDefs = [...DEFAULT_LINEUP];
 
 let currentSource = {
@@ -110,6 +115,173 @@ function loadPersistedWatchState() {
     const raw = localStorage.getItem(WATCH_STORAGE_KEY);
     if (raw) victr.import_watch_state_json(raw);
   } catch {}
+}
+
+function loadCustomChannels() {
+  try {
+    const raw = localStorage.getItem(CUSTOM_CHANNELS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) {
+      customChannels = parsed.filter((c) => c && typeof c.stream_url === "string" && c.stream_url.trim());
+    }
+  } catch {
+    customChannels = [];
+  }
+}
+
+function saveCustomChannels() {
+  try {
+    localStorage.setItem(CUSTOM_CHANNELS_KEY, JSON.stringify(customChannels));
+  } catch {}
+}
+
+function makeCallsign(name, url) {
+  const src = (name || url.replace(/^https?:\/\//i, "").split("/")[0] || "LIVE").replace(/[^A-Za-z0-9]/g, "");
+  return (src.slice(0, 5) || "LIVE").toUpperCase();
+}
+
+function nextFreeChannelNumber(used) {
+  let n = 82;
+  while (used.has(n)) n++;
+  return n;
+}
+
+// Parses `URL`, `Name|URL`, or `ChNum|Name|URL` for ?add=... query params
+function parseChannelSpec(rawSpec) {
+  const raw = (rawSpec || "").trim();
+  if (!raw) return null;
+  const parts = raw.split("|").map((s) => s.trim());
+  let number = 0;
+  let name = "";
+  let url = "";
+  if (parts.length >= 3 && /^\d+$/.test(parts[0])) {
+    number = parseInt(parts[0], 10);
+    name = parts[1];
+    url = parts.slice(2).join("|");
+  } else if (parts.length >= 2 && /^https?:\/\//i.test(parts[1])) {
+    name = parts[0];
+    url = parts.slice(1).join("|");
+  } else {
+    url = raw;
+  }
+  if (!url) return null;
+  if (!name) {
+    try {
+      const u = new URL(url);
+      name = u.hostname.replace(/^www\./, "");
+    } catch {
+      name = url.slice(0, 24);
+    }
+  }
+  return { number: number > 1 ? number : 0, name, url };
+}
+
+function rebuildLineup() {
+  const used = new Set();
+  const merged = [];
+  const pushUnique = (ch, isCustom) => {
+    let num = Number(ch.number) > 1 ? Number(ch.number) : 0;
+    if (!num || used.has(num)) num = nextFreeChannelNumber(used);
+    used.add(num);
+    merged.push({
+      ...ch,
+      number: num,
+      callsign: (ch.callsign || makeCallsign(ch.name, ch.stream_url || "")).toUpperCase().slice(0, 5),
+      _custom: isCustom,
+    });
+  };
+  for (const ch of baseLineupDefs) pushUnique(ch, false);
+  for (const ch of urlAddedChannels) pushUnique(ch, false);
+  for (const ch of customChannels) pushUnique(ch, true);
+  lineupDefs = merged;
+  if (victr) {
+    victr.set_lineup_json(JSON.stringify(lineupDefs));
+  }
+  renderChannelChips();
+}
+
+function addChannelToLineup(rawUrl, rawName = "", desiredNum = 0, opts = {}) {
+  const url = (rawUrl || "").trim();
+  if (!url) return null;
+  let name = (rawName || "").trim();
+  if (!name) {
+    try {
+      name = new URL(url).hostname.replace(/^www\./, "");
+    } catch {
+      name = url.slice(0, 24);
+    }
+  }
+  const chObj = {
+    number: desiredNum > 1 ? desiredNum : 0,
+    id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    callsign: makeCallsign(name, url),
+    kind: "live",
+    group: opts.fromUrl ? "Shared Channels" : "My Channels",
+    now_title: name,
+    overview: `User-added direct stream (${url}). Played directly in your browser.`,
+    stream_url: url,
+  };
+  if (opts.fromUrl) {
+    urlAddedChannels.push(chObj);
+  } else {
+    customChannels.push(chObj);
+    saveCustomChannels();
+  }
+  rebuildLineup();
+  return lineupDefs.find((c) => c.id === chObj.id) || chObj;
+}
+
+function removeCustomChannel(id) {
+  customChannels = customChannels.filter((c) => c.id !== id);
+  saveCustomChannels();
+  rebuildLineup();
+  showToast("Removed channel from Guide");
+}
+
+function renderChannelChips() {
+  const host = $("channel-chips");
+  if (!host) return;
+  host.innerHTML = "";
+  const maxChips = 10;
+  const shown = lineupDefs.slice(0, maxChips);
+  for (const ch of shown) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (currentSource.ch === ch.number ? " active" : "");
+    btn.title = `${ch.name} (${ch.stream_url || "Channel"})`;
+    const lbl = document.createElement("span");
+    lbl.textContent = `CH ${String(ch.number).padStart(2, "0")} · ${ch.name.slice(0, 16)}`;
+    btn.appendChild(lbl);
+    btn.addEventListener("click", () => {
+      ensureAudioGraph();
+      tuneChannelNumber(ch.number);
+    });
+    if (ch._custom) {
+      const del = document.createElement("span");
+      del.className = "chip-del";
+      del.textContent = "×";
+      del.title = "Remove this saved channel";
+      del.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        removeCustomChannel(ch.id);
+      });
+      btn.appendChild(del);
+    }
+    host.appendChild(btn);
+  }
+  if (lineupDefs.length > maxChips) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "chip";
+    more.textContent = `+${lineupDefs.length - maxChips} in Guide (G)`;
+    more.addEventListener("click", () => {
+      ensureAudioGraph();
+      if (!victr.is_guide_active()) victr.toggle_guide();
+      syncUiFromEngine();
+    });
+    host.appendChild(more);
+  }
 }
 
 // ---- WebAudio Analog TV DSP Bridge
@@ -284,8 +456,8 @@ async function loadM3uFeed(url) {
     if (!defs.length) throw new Error("No channels found in M3U playlist");
     activeM3uUrl = url;
     activeFeedUrl = "";
-    lineupDefs = defs;
-    victr.set_lineup_json(JSON.stringify(lineupDefs));
+    baseLineupDefs = defs;
+    rebuildLineup();
     showToast(`Loaded ${defs.length} channels — press G for Guide!`);
     return true;
   } catch (err) {
@@ -304,8 +476,8 @@ async function loadJsonFeed(url) {
     if (!rawList.length) throw new Error("No channels in feed JSON");
     activeFeedUrl = url;
     activeM3uUrl = "";
-    lineupDefs = rawList;
-    victr.set_lineup_json(JSON.stringify(lineupDefs));
+    baseLineupDefs = rawList;
+    rebuildLineup();
     showToast(`Loaded ${rawList.length} channels — press G for Guide!`);
     return true;
   } catch (err) {
@@ -584,8 +756,8 @@ async function loadLocalFile(file) {
     const text = await file.text();
     const defs = parseM3uPlaylist(text);
     if (defs.length) {
-      lineupDefs = defs;
-      victr.set_lineup_json(JSON.stringify(lineupDefs));
+      baseLineupDefs = defs;
+      rebuildLineup();
       if (!victr.is_guide_active()) victr.toggle_guide();
       showToast(`Loaded ${defs.length} channels from ${file.name}`);
       syncUiFromEngine();
@@ -594,8 +766,8 @@ async function loadLocalFile(file) {
     const data = JSON.parse(await file.text());
     const rawList = Array.isArray(data) ? data : Array.isArray(data.channels) ? data.channels : [];
     if (rawList.length) {
-      lineupDefs = rawList;
-      victr.set_lineup_json(JSON.stringify(lineupDefs));
+      baseLineupDefs = rawList;
+      rebuildLineup();
       if (!victr.is_guide_active()) victr.toggle_guide();
       showToast(`Loaded ${rawList.length} channels from ${file.name}`);
       syncUiFromEngine();
@@ -607,20 +779,28 @@ async function loadLocalFile(file) {
 
 function buildShareUrl() {
   const s = JSON.parse(victr.get_settings_json());
-  const out = new URL(window.location.origin + window.location.pathname);
+  const out = new URL(window.location.origin + "/");
   if (activeFeedUrl) {
     out.searchParams.set("feed", activeFeedUrl);
     if (currentSource.ch > 1) out.searchParams.set("ch", String(currentSource.ch));
   } else if (activeM3uUrl) {
     out.searchParams.set("m3u", activeM3uUrl);
     if (currentSource.ch > 1) out.searchParams.set("ch", String(currentSource.ch));
-  } else if (currentSource.type === "url" && currentSource.url) {
-    out.searchParams.set("url", currentSource.url);
-    if (currentSource.title) out.searchParams.set("title", currentSource.title);
-    if (currentSource.ch) out.searchParams.set("ch", String(currentSource.ch));
-    if (currentSource.callsign) out.searchParams.set("tag", currentSource.callsign);
-  } else if (currentSource.type === "pattern") {
-    out.searchParams.set("pattern", currentSource.key);
+  } else {
+    const sharedAdded = [...urlAddedChannels, ...customChannels];
+    if (sharedAdded.length > 1) {
+      for (const ch of sharedAdded) {
+        out.searchParams.append("add", `${ch.name}|${ch.stream_url}`);
+      }
+      if (currentSource.ch > 1) out.searchParams.set("ch", String(currentSource.ch));
+    } else if (currentSource.type === "url" && currentSource.url) {
+      out.searchParams.set("url", currentSource.url);
+      if (currentSource.title) out.searchParams.set("title", currentSource.title);
+      if (currentSource.ch) out.searchParams.set("ch", String(currentSource.ch));
+      if (currentSource.callsign) out.searchParams.set("tag", currentSource.callsign);
+    } else if (currentSource.type === "pattern") {
+      out.searchParams.set("pattern", currentSource.key);
+    }
   }
   out.searchParams.set("preset", String(s.preset_index));
   if (s.crop_43) out.searchParams.set("crop", "1");
@@ -662,6 +842,7 @@ function syncUiFromEngine() {
     $("btn-watched").classList.toggle("active", currentSource.itemPlayed);
     $("btn-fav").classList.toggle("active", currentSource.itemFavorite);
   }
+  renderChannelChips();
 }
 
 async function applyUrlParamsOnBoot() {
@@ -672,7 +853,18 @@ async function applyUrlParamsOnBoot() {
   }
 
   loadPersistedWatchState();
-  victr.set_lineup_json(JSON.stringify(lineupDefs));
+  loadCustomChannels();
+
+  // Support adding any channels directly via repeated ?add=URL or ?add=Name|URL or ?add=Ch|Name|URL
+  const addedFromParams = [];
+  for (const rawSpec of params.getAll("add")) {
+    const spec = parseChannelSpec(rawSpec);
+    if (spec) {
+      const ch = addChannelToLineup(spec.url, spec.name, spec.number, { fromUrl: true });
+      if (ch) addedFromParams.push(ch);
+    }
+  }
+  rebuildLineup();
 
   const presetParam = params.get("preset");
   if (presetParam) victr.set_preset_by_name(presetParam);
@@ -709,16 +901,25 @@ async function applyUrlParamsOnBoot() {
     }
   }
 
-  const slug = window.location.pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
-  const explicitUrl = params.get("url") || params.get("src");
+  const rawPath = window.location.pathname.replace(/^\/+/, "");
+  const slug = rawPath.replace(/\/+$/, "").toLowerCase();
+  const pathUrl = /^https?:\/\//i.test(rawPath) ? rawPath + window.location.search : "";
+  const explicitUrl = params.get("url") || params.get("src") || pathUrl;
+  const wantCh = parseInt(params.get("ch") || "0", 10);
+
   if (explicitUrl) {
+    const targetCh = wantCh > 1 ? wantCh : 80;
     await tuneUrl(explicitUrl, {
-      ch: parseInt(params.get("ch") || "80", 10) || 80,
+      ch: targetCh,
       callsign: params.get("tag") || "LIVE",
       title: params.get("title") || "",
     });
-  } else if (slug === "guide" || params.get("guide") === "1") {
+  } else if (params.get("guide") === "1" || slug === "guide") {
     victr.toggle_guide();
+  } else if (wantCh > 1) {
+    tuneChannelNumber(wantCh);
+  } else if (addedFromParams.length > 0) {
+    tuneChannelNumber(addedFromParams[0].number);
   } else if (slug === "nhk") {
     tuneChannelNumber(80);
   } else if (slug === "dw") {
@@ -761,7 +962,53 @@ function wireControls() {
   $("stream-form").addEventListener("submit", (e) => {
     e.preventDefault();
     ensureAudioGraph();
-    tuneUrl($("stream-url").value);
+    tuneUrl($("stream-url").value, { title: $("channel-name").value.trim() });
+  });
+
+  $("btn-add-channel").addEventListener("click", () => {
+    ensureAudioGraph();
+    const rawUrl = $("stream-url").value.trim();
+    if (!rawUrl) {
+      showToast("Paste a stream URL first");
+      $("stream-url").focus();
+      return;
+    }
+    if (isJsonFeedUrl(rawUrl) || isM3uPlaylistUrl(rawUrl)) {
+      tuneUrl(rawUrl);
+      return;
+    }
+    const ch = addChannelToLineup(rawUrl, $("channel-name").value.trim(), 0, { fromUrl: false });
+    if (ch) {
+      $("channel-name").value = "";
+      showToast(`Saved CH ${String(ch.number).padStart(2, "0")} · ${ch.name} to Guide`);
+      tuneChannelNumber(ch.number);
+    }
+  });
+
+  const openLegal = () => legalModal.classList.remove("hidden");
+  const closeLegal = () => legalModal.classList.add("hidden");
+  $("legal-badge").addEventListener("click", openLegal);
+  $("btn-legal-open").addEventListener("click", openLegal);
+  $("btn-legal-close").addEventListener("click", closeLegal);
+  $("btn-legal-ok").addEventListener("click", closeLegal);
+  legalModal.addEventListener("click", (e) => {
+    if (e.target === legalModal) closeLegal();
+  });
+  $("btn-clear-storage").addEventListener("click", () => {
+    try {
+      localStorage.removeItem(WATCH_STORAGE_KEY);
+      localStorage.removeItem(CUSTOM_CHANNELS_KEY);
+    } catch {}
+    customChannels = [];
+    urlAddedChannels = [];
+    activeFeedUrl = "";
+    activeM3uUrl = "";
+    baseLineupDefs = [...DEFAULT_LINEUP];
+    victr.import_watch_state_json("{}");
+    rebuildLineup();
+    syncUiFromEngine();
+    closeLegal();
+    showToast("Cleared saved channels, watched state & favorites");
   });
 
   $("btn-guide").addEventListener("click", () => {
@@ -788,14 +1035,12 @@ function wireControls() {
   });
   $("btn-next").addEventListener("click", () => stepEpisode(1));
 
-  document.querySelectorAll(".chip").forEach((el) => {
+  document.querySelectorAll("[data-pattern]").forEach((el) => {
     el.addEventListener("click", () => {
       ensureAudioGraph();
-      const s = el.dataset.slug;
-      if (s === "nhk") tuneChannelNumber(80);
-      else if (s === "dw") tuneChannelNumber(81);
-      else if (s === "demo") tunePattern("demo_scene", "Demo Scene");
-      else if (s === "bars") tunePattern("color_bars", "Color Bars");
+      const p = el.dataset.pattern;
+      if (p === "demo_scene") tunePattern("demo_scene", "Demo Scene");
+      else if (p === "color_bars") tunePattern("color_bars", "Color Bars");
     });
   });
 
@@ -980,6 +1225,7 @@ function wireControls() {
     }
 
     if (e.key === "Escape") {
+      if (!legalModal.classList.contains("hidden")) { legalModal.classList.add("hidden"); return; }
       if (!remoteEl.classList.contains("hidden")) { remoteEl.classList.add("hidden"); return; }
       if (victr.guide_close_or_back()) { syncUiFromEngine(); return; }
       document.body.classList.remove("drawer-open");
