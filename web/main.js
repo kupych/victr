@@ -85,7 +85,7 @@ function showWebGpuError(msg) {
   $("webgpu-error").classList.remove("hidden");
 }
 
-let lastLandscape = null;
+let resizePpTimer = null;
 function resizeCanvas() {
   const rect = canvas.getBoundingClientRect();
   const cssW = rect.width > 1 ? rect.width : (window.visualViewport?.width || window.innerWidth);
@@ -98,16 +98,13 @@ function resizeCanvas() {
     canvas.height = h;
     if (victr) {
       victr.resize(w, h);
-      const isLandscape = w > h;
-      if (lastLandscape !== null && lastLandscape !== isLandscape) {
-        // Re-lock 1:1 phosphor triad pitch cleanly after portrait <-> landscape rotation
+      clearTimeout(resizePpTimer);
+      resizePpTimer = setTimeout(() => {
+        if (!victr) return;
         victr.snap_pixel_perfect();
         syncUiFromEngine();
-      }
-      lastLandscape = isLandscape;
+      }, 220);
     }
-  } else if (victr && lastLandscape === null) {
-    lastLandscape = w > h;
   }
 }
 
@@ -1252,6 +1249,11 @@ function wireControls() {
     lastY = e.clientY;
   });
   canvas.addEventListener("pointerup", (e) => {
+    if (!moved && document.body.classList.contains("drawer-open")) {
+      document.body.classList.remove("drawer-open");
+      dragging = false;
+      return;
+    }
     if (!moved && victr.is_splash_active()) {
       victr.skip_splash();
       victr.toggle_guide();
