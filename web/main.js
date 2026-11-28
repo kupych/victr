@@ -937,7 +937,9 @@ async function applyUrlParamsOnBoot() {
   rebuildLineup();
 
   const presetParam = params.get("preset");
-  if (presetParam) victr.set_preset_by_name(presetParam);
+  if (presetParam && presetParam !== "8" && !/slow/i.test(presetParam)) {
+    victr.set_preset_by_name(presetParam);
+  }
 
   const patch = {};
   if (params.has("input")) patch.input = params.get("input");
@@ -1015,6 +1017,7 @@ function wireControls() {
   const presets = JSON.parse(VictrWeb.preset_names_json());
   const selPreset = $("sel-preset");
   presets.forEach((name, idx) => {
+    if (/slow-motion beam/i.test(name)) return;
     const opt = document.createElement("option");
     opt.value = String(idx);
     opt.textContent = name;
