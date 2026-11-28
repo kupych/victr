@@ -898,6 +898,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "guide".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Guide,
         };
         let ch2 = Channel {
@@ -909,6 +910,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "series".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: "s1".into(),
                 overview: "A show about nothing in New York City.".into(),

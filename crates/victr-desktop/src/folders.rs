@@ -405,6 +405,7 @@ fn scan_dir_node(
                 artwork_id: art,
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: key,
                     overview: format!("Local folder · {} episodes", episodes.len()),
@@ -450,6 +451,7 @@ fn scan_dir_node(
                 artwork_id: art.clone(),
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: key,
                     overview: format!("Local folder · {} episodes", episodes.len()),
@@ -506,6 +508,7 @@ fn scan_dir_node(
             artwork_id: first_art,
             channel_type: "movies".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::MovieGenre {
                 genre,
                 movies: loose_movies,

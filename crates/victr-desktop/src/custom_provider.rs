@@ -377,6 +377,7 @@ pub fn parse_custom_provider_json(
             artwork_id: dto.artwork_url.trim().to_string(),
             channel_type: ch_type,
             profile_override: dto.profile.filter(|s| !s.trim().is_empty()),
+            badge: None,
             kind: ch_kind,
         });
     }

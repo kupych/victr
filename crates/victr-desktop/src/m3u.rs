@@ -362,6 +362,7 @@ pub fn parse_m3u_channels(content: &str, source_ref: &str, fallback_label: &str)
             artwork_id: meta.logo_url,
             channel_type: "live".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::LiveStream {
                 stream_url: source_ref.to_string(),
                 group: if meta.group.is_empty() { "Live".into() } else { meta.group },
@@ -465,6 +466,7 @@ pub fn parse_m3u_channels(content: &str, source_ref: &str, fallback_label: &str)
                 artwork_id: logo,
                 channel_type: ch_type,
                 profile_override,
+                badge: None,
                 kind: ChannelKind::LiveStream {
                     stream_url,
                     group,
@@ -588,6 +590,7 @@ pub fn load_all_m3u_channels(cfg: &M3uConfig) -> (Vec<Channel>, Vec<String>) {
             artwork_id: logo,
             channel_type: ch_type,
             profile_override: None,
+            badge: None,
             kind: ChannelKind::LiveStream {
                 stream_url: url,
                 group,

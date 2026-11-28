@@ -87,6 +87,8 @@ pub struct Channel {
     pub channel_type: String,
     /// Optional direct TV profile/preset override on this specific channel.
     pub profile_override: Option<String>,
+    /// Optional pre-broadcast TV network bug ("DOG") shown in the corner while tuned to this channel.
+    pub badge: Option<crate::badge::NetworkBadge>,
     pub kind: ChannelKind,
 }
 
@@ -277,6 +279,7 @@ pub fn merge_channel_lineup(raw: Vec<Channel>) -> Vec<Channel> {
         artwork_id: String::new(),
         channel_type: "guide".into(),
         profile_override: None,
+        badge: None,
         kind: ChannelKind::Guide,
     });
     out.extend(pinned);
@@ -1079,6 +1082,7 @@ mod tests {
                 artwork_id: String::new(),
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: "/tv/batman".into(),
                     overview: String::new(),
@@ -1098,6 +1102,7 @@ mod tests {
                 artwork_id: String::new(),
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: "jf-simpsons".into(),
                     overview: String::new(),
@@ -1117,6 +1122,7 @@ mod tests {
                 artwork_id: String::new(),
                 channel_type: "movies".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::MovieGenre { genre: "Action".into(), movies: vec![mov] },
             },
             Channel {
@@ -1128,6 +1134,7 @@ mod tests {
                 artwork_id: String::new(),
                 channel_type: "weather".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::LiveStream {
                     stream_url: "web://https://4000.weatherstar.dev/?kiosk=true".into(),
                     group: "Weather".into(),
@@ -1144,6 +1151,7 @@ mod tests {
                 artwork_id: String::new(),
                 channel_type: "live".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::LiveStream {
                     stream_url: "http://stream.example/live.m3u8".into(),
                     group: "News".into(),
@@ -1196,6 +1204,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "web".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: "cfg:puzzlescript".into(),
                 overview: String::new(),

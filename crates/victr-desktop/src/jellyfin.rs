@@ -653,6 +653,7 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
             artwork_id: s.id.clone(),
             channel_type: "series".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: s.id,
                 overview: s.overview.unwrap_or_default(),
@@ -679,6 +680,7 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
             artwork_id: art,
             channel_type: "movies".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::MovieGenre { genre, movies },
         });
     }
@@ -1577,6 +1579,7 @@ mod tests {
             artwork_id: "s1".into(),
             channel_type: "series".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: "s1".into(),
                 overview: String::new(),

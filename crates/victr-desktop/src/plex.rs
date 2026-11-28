@@ -470,6 +470,7 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
             artwork_id: art,
             channel_type: "series".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: s.rating_key,
                 overview: s.summary,
@@ -505,6 +506,7 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
             artwork_id: art,
             channel_type: "movies".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::MovieGenre { genre, movies },
         });
     }

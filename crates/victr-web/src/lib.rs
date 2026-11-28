@@ -345,6 +345,7 @@ fn build_channels_from_defs(defs: &[WebChannelDef]) -> Vec<Channel> {
             artwork_id: String::new(),
             channel_type: ch_type,
             profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+            badge: None,
             kind: ch_kind,
         });
     }

@@ -86,7 +86,7 @@ struct Uniforms {
     glass0: vec4<f32>,
     // 35: vignette, exposure, blur_sigma_h, blur_sigma_w
     glass1: vec4<f32>,
-    // 36: glass.rgb, _pad
+    // 36: glass.rgb, badge_on (1.0 when pre-broadcast network bug t1 is active)
     glass2: vec4<f32>,
     // 37: present_mode (0=SDR unorm, 1=SDR srgb, 2=scRGB nits, 3=Metal EDR, 4=HDR10 PQ), paper_white, peak_nits, ui_white
     hdr0: vec4<f32>,
@@ -398,6 +398,12 @@ fn fs_source(in: VsOut) -> @location(0) vec4<f32> {
     else if pat == 5u { c = pat_ramp(uv); }
     else if pat == 6u { c = U.flat_reset.rgb; }
     else { c = pat_image(uv); }
+    // Pre-broadcast TV station network bug ("DOG"): composited before NTSC/RF encoding
+    // so it inherits authentic composite chroma bleed, RF snow, ghosting, scanlines & bloom.
+    if U.glass2.w > 0.5 {
+        let bug = textureSampleLevel(t1, s_linear, uv, 0.0);
+        c = c * (1.0 - bug.a) + bug.rgb;
+    }
     return vec4<f32>(c, 1.0);
 }
 

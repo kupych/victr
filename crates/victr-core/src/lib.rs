@@ -10,6 +10,7 @@
 //! `victr-desktop` and future targets such as `victr-web` (WASM + WebGPU).
 
 pub mod audio_dsp;
+pub mod badge;
 pub mod gpu;
 pub mod guide;
 pub mod osd;

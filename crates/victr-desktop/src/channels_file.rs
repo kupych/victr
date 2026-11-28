@@ -16,6 +16,7 @@ use crate::provider::{
     ArtworkImage, Channel, ChannelKind, MediaItem, default_channel_type, make_callsign,
     pick_next_episode_index,
 };
+use victr_core::badge::NetworkBadge;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -97,6 +98,9 @@ pub struct FileChannelDef {
     /// For `kind: "block"`: if `true`, hides the individual matched source channels from the main lineup.
     #[serde(default)]
     pub hide_sources: bool,
+    /// Optional pre-broadcast TV network corner bug ("DOG") shown on this channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<NetworkBadge>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,6 +146,9 @@ pub struct ChannelOverride {
     pub favorite: Option<bool>,
     #[serde(default)]
     pub hidden: bool,
+    /// Optional pre-broadcast TV network corner bug ("DOG") stamped onto matching channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<NetworkBadge>,
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -294,6 +301,7 @@ pub fn build_inline_channels_with_galleries(
                 artwork_id: def.artwork_url.trim().to_string(),
                 channel_type: ch_type,
                 profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+                badge: def.badge.clone(),
                 kind: ch_kind,
             });
             continue;
@@ -361,6 +369,7 @@ pub fn build_inline_channels_with_galleries(
                 artwork_id: def.artwork_url.trim().to_string(),
                 channel_type: ch_type,
                 profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+                badge: def.badge.clone(),
                 kind: ch_kind,
             });
             continue;
@@ -545,6 +554,7 @@ pub fn build_inline_channels_with_galleries(
             artwork_id: def.artwork_url.trim().to_string(),
             channel_type: ch_type,
             profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+            badge: def.badge.clone(),
             kind: ch_kind,
         });
     }
@@ -805,6 +815,7 @@ pub fn build_block_channels(cfg: &ChannelsFileConfig, source_channels: &[Channel
             artwork_id: primary_art,
             channel_type: ch_type,
             profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+            badge: def.badge.clone(),
             kind: ChannelKind::Block {
                 mode: mode.into(),
                 live_clock: def.live,
@@ -874,6 +885,9 @@ pub fn apply_overrides(channels: &mut Vec<Channel>, cfg: &ChannelsFileConfig) {
                 if !new_prof.trim().is_empty() {
                     ch.profile_override = Some(new_prof.trim().to_string());
                 }
+            }
+            if let Some(ref new_badge) = rule.badge {
+                ch.badge = Some(new_badge.clone());
             }
             if let Some(fav) = rule.favorite {
                 match &mut ch.kind {
@@ -1119,6 +1133,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             mode: String::new(),
             live: true,
             hide_sources: false,
+            badge: None,
         },
         FileChannelDef {
             number: Some(70),
@@ -1143,6 +1158,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             mode: String::new(),
             live: true,
             hide_sources: false,
+            badge: None,
         },
         FileChannelDef {
             number: Some(71),
@@ -1167,6 +1183,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             mode: String::new(),
             live: true,
             hide_sources: false,
+            badge: None,
         },
         FileChannelDef {
             number: Some(80),
@@ -1191,6 +1208,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             mode: String::new(),
             live: true,
             hide_sources: false,
+            badge: None,
         },
         FileChannelDef {
             number: Some(81),
@@ -1215,6 +1233,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             mode: String::new(),
             live: true,
             hide_sources: false,
+            badge: None,
         },
     ]
 }
@@ -1277,7 +1296,8 @@ impl ChannelsFileManager {
             && rule.channel_type.as_deref().map(str::trim).unwrap_or("").is_empty()
             && rule.profile.as_deref().map(str::trim).unwrap_or("").is_empty()
             && rule.favorite.is_none()
-            && !rule.hidden;
+            && !rule.hidden
+            && rule.badge.is_none();
         if let Some(pos) = self.cfg.overrides.iter().position(|r| {
             r.match_text.trim().to_ascii_lowercase() == key_m
                 && r.provider.trim().to_ascii_lowercase() == key_p
@@ -1472,6 +1492,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "series".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::Series {
                 series_id: "jf-simpsons".into(),
                 overview: String::new(),
@@ -1491,6 +1512,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "movies".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::MovieGenre { genre: "Sci-Fi".into(), movies: Vec::new() },
         });
         raw.push(Channel {
@@ -1502,6 +1524,7 @@ mod tests {
             artwork_id: String::new(),
             channel_type: "live".into(),
             profile_override: None,
+            badge: None,
             kind: ChannelKind::LiveStream {
                 stream_url: "http://example/b.m3u8".into(),
                 group: String::new(),
@@ -1582,6 +1605,7 @@ mod tests {
                 artwork_id: "art-simps".into(),
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: "jf-simpsons".into(),
                     overview: String::new(),
@@ -1604,6 +1628,7 @@ mod tests {
                 artwork_id: "art-futur".into(),
                 channel_type: "series".into(),
                 profile_override: None,
+                badge: None,
                 kind: ChannelKind::Series {
                     series_id: "jf-futurama".into(),
                     overview: String::new(),
@@ -1641,6 +1666,59 @@ mod tests {
         assert!(target.is_live_clock);
         let next = blk.next_after("s1").expect("next_after should advance to Futurama");
         assert_eq!(next.item.id, "f1");
+    }
+
+    #[test]
+    fn block_and_override_propagate_network_badges() {
+        let json = r#"{
+            "channels": [
+                {
+                    "number": 22,
+                    "name": "Late Night Block",
+                    "callsign": "AS",
+                    "kind": "block",
+                    "shows": ["The Simpsons"],
+                    "badge": { "text": "as", "style": "brackets", "corner": "bottom_right", "opacity": 0.65 }
+                }
+            ],
+            "overrides": [
+                {
+                    "match": "The Simpsons",
+                    "badge": "FOX"
+                }
+            ]
+        }"#;
+        let cfg: ChannelsFileConfig = serde_json::from_str(json).expect("valid channels.json with badges");
+        let mut sources = vec![Channel {
+            number: 0,
+            provider_id: "folders".into(),
+            source_key: "/tv/simpsons".into(),
+            callsign: "SIMPS".into(),
+            name: "The Simpsons".into(),
+            artwork_id: String::new(),
+            channel_type: "series".into(),
+            profile_override: None,
+            badge: None,
+            kind: ChannelKind::Series {
+                series_id: "/tv/simpsons".into(),
+                overview: String::new(),
+                is_continue: false,
+                is_favorite: false,
+                episodes: vec![],
+                next_up_episode_id: None,
+                loaded_episodes: true,
+            },
+        }];
+        let res = build_block_channels(&cfg, &sources);
+        assert_eq!(res.channels.len(), 1);
+        let blk_badge = res.channels[0].badge.as_ref().expect("block should carry badge");
+        assert_eq!(blk_badge.text, "as");
+        assert_eq!(blk_badge.style, victr_core::badge::BadgeStyle::Brackets);
+
+        apply_overrides(&mut sources, &cfg);
+        let ov_badge = sources[0].badge.as_ref().expect("override should attach badge");
+        assert_eq!(ov_badge.text, "FOX");
+        assert_eq!(ov_badge.style, victr_core::badge::BadgeStyle::Glass);
     }
 
     #[test]

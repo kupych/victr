@@ -21,6 +21,7 @@ use crate::web_channel::{self, WebPlayer};
 use egui::{Color32, RichText, Slider};
 use std::path::PathBuf;
 use std::sync::Arc;
+use victr_core::badge::{self, BadgeCorner, BadgeStyle, NetworkBadge};
 
 /// Output of one UI & simulation frame, consumed by the native wgpu/winit host.
 pub struct FrameOutput {
@@ -97,6 +98,182 @@ impl AddChKind {
 }
 
 #[derive(Clone, Debug)]
+struct BadgeDraft {
+    enabled: bool,
+    use_image: bool,
+    text: String,
+    image: String,
+    style: BadgeStyle,
+    corner: BadgeCorner,
+    opacity: f32,
+    scale: f32,
+    color: String,
+}
+
+impl Default for BadgeDraft {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_image: false,
+            text: String::new(),
+            image: String::new(),
+            style: BadgeStyle::Glass,
+            corner: BadgeCorner::BottomRight,
+            opacity: 0.58,
+            scale: 1.0,
+            color: String::new(),
+        }
+    }
+}
+
+impl BadgeDraft {
+    fn from_opt(badge: Option<&NetworkBadge>) -> Self {
+        match badge {
+            None => Self::default(),
+            Some(b) => Self {
+                enabled: true,
+                use_image: !b.image.trim().is_empty(),
+                text: b.text.clone(),
+                image: b.image.clone(),
+                style: b.style,
+                corner: b.corner,
+                opacity: b.opacity.clamp(0.10, 1.0),
+                scale: b.scale.clamp(0.5, 2.0),
+                color: b.color.clone(),
+            },
+        }
+    }
+
+    fn to_opt(&self) -> Option<NetworkBadge> {
+        if !self.enabled {
+            return None;
+        }
+        Some(NetworkBadge {
+            text: if self.use_image { String::new() } else { self.text.trim().to_string() },
+            image: if self.use_image { self.image.trim().to_string() } else { String::new() },
+            style: self.style,
+            corner: self.corner,
+            opacity: self.opacity.clamp(0.10, 1.0),
+            scale: self.scale.clamp(0.5, 2.0),
+            color: self.color.trim().to_string(),
+        })
+    }
+}
+
+fn render_badge_editor(ui: &mut egui::Ui, id_prefix: &str, draft: &mut BadgeDraft) {
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut draft.enabled, "Corner network badge (TV bug)")
+            .on_hover_text("Broadcast a translucent station watermark in the corner (goes through NTSC/RF & scanlines)");
+    });
+    if !draft.enabled {
+        return;
+    }
+    egui::Frame::group(ui.style())
+        .fill(Color32::from_rgb(30, 28, 25))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Type").small().weak());
+                if ui.selectable_label(!draft.use_image, "Retro Text").clicked() {
+                    draft.use_image = false;
+                }
+                if ui.selectable_label(draft.use_image, "Custom PNG/Image").clicked() {
+                    draft.use_image = true;
+                }
+            });
+            if draft.use_image {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Logo").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.image)
+                            .hint_text("/path/to/logo.png or badges/cn.png")
+                            .desired_width(215.0),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "gif", "bmp"])
+                            .pick_file()
+                        {
+                            draft.image = path.to_string_lossy().to_string();
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Text").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.text)
+                            .hint_text("Callsign")
+                            .desired_width(92.0),
+                    );
+                    ui.label(RichText::new("Style").small());
+                    egui::ComboBox::from_id_salt(format!("{id_prefix}_style"))
+                        .selected_text(draft.style.label())
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for &st in BadgeStyle::ALL {
+                                ui.selectable_value(&mut draft.style, st, st.label());
+                            }
+                        });
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Corner").small());
+                egui::ComboBox::from_id_salt(format!("{id_prefix}_corner"))
+                    .selected_text(draft.corner.label())
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for &c in BadgeCorner::ALL {
+                            ui.selectable_value(&mut draft.corner, c, c.label());
+                        }
+                    });
+                ui.label(RichText::new("Tint").small());
+                let swatches: &[(&str, &str, Color32)] = &[
+                    ("W", "", Color32::from_rgb(242, 245, 248)),
+                    ("Y", "#FACE56", Color32::from_rgb(250, 206, 86)),
+                    ("O", "#FF922E", Color32::from_rgb(255, 146, 46)),
+                    ("C", "#76E0F8", Color32::from_rgb(118, 224, 248)),
+                    ("G", "#7CF2A6", Color32::from_rgb(124, 242, 166)),
+                    ("R", "#F66660", Color32::from_rgb(246, 102, 96)),
+                ];
+                for &(lbl, hex, col) in swatches {
+                    let sel = draft.color.trim().eq_ignore_ascii_case(hex);
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(lbl).small().strong().color(Color32::from_rgb(16, 16, 18)))
+                                .fill(col)
+                                .selected(sel)
+                                .min_size(egui::vec2(18.0, 18.0)),
+                        )
+                        .on_hover_text(if hex.is_empty() { "Classic Broadcast White" } else { hex })
+                        .clicked()
+                    {
+                        draft.color = hex.to_string();
+                    }
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.color)
+                        .hint_text("#hex")
+                        .desired_width(62.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Opacity").small());
+                ui.add(
+                    Slider::new(&mut draft.opacity, 0.15..=1.0)
+                        .custom_formatter(|v, _| format!("{}%", (v * 100.0).round() as i32)),
+                );
+                ui.label(RichText::new("Size").small());
+                ui.add(
+                    Slider::new(&mut draft.scale, 0.55..=1.75)
+                        .fixed_decimals(2)
+                        .suffix("×"),
+                );
+            });
+        });
+}
+
+#[derive(Clone, Debug)]
 struct ChannelManagerUi {
     add_open: bool,
     add_kind: AddChKind,
@@ -106,6 +283,7 @@ struct ChannelManagerUi {
     add_url: String,
     add_path: String,
     add_profile: String,
+    add_badge: BadgeDraft,
     add_block_shows: Vec<String>,
     add_block_custom_show: String,
     add_block_shuffle: bool,
@@ -122,6 +300,7 @@ struct ChannelManagerUi {
     edit_name: String,
     edit_callsign: String,
     edit_profile: String,
+    edit_badge: BadgeDraft,
     edit_url: String,
     edit_path: String,
     edit_hidden: bool,
@@ -138,6 +317,7 @@ impl Default for ChannelManagerUi {
             add_url: String::new(),
             add_path: String::new(),
             add_profile: String::new(),
+            add_badge: BadgeDraft::default(),
             add_block_shows: Vec::new(),
             add_block_custom_show: String::new(),
             add_block_shuffle: false,
@@ -154,6 +334,7 @@ impl Default for ChannelManagerUi {
             edit_name: String::new(),
             edit_callsign: String::new(),
             edit_profile: String::new(),
+            edit_badge: BadgeDraft::default(),
             edit_url: String::new(),
             edit_path: String::new(),
             edit_hidden: false,
@@ -235,6 +416,13 @@ pub struct CrtApp {
     active_watch: Option<ActiveWatch>,
     guide: GuideState,
     osd: TvOsd,
+    badge_cache_key: Option<String>,
+    badge_frame: Option<(u64, Arc<Vec<u8>>)>,
+    badge_version: u64,
+    badge_images: std::collections::HashMap<String, Option<(usize, usize, Vec<u8>)>>,
+    badge_http_tx: std::sync::mpsc::Sender<(String, Option<(usize, usize, Vec<u8>)>)>,
+    badge_http_rx: std::sync::mpsc::Receiver<(String, Option<(usize, usize, Vec<u8>)>)>,
+    badge_http_inflight: std::collections::HashSet<String>,
     splash: SplashState,
     teletext: TeletextRenderer,
     tune_started_at: std::time::Instant,
@@ -536,6 +724,7 @@ impl CrtApp {
         let show_splash = app_cfg.splash_screen && !screenshot_mode && !cli_has_media;
         let startup_dest_pending =
             !screenshot_mode && !cli_has_media && app_cfg.startup_dest != StartupDestination::DefaultPattern;
+        let (badge_http_tx, badge_http_rx) = std::sync::mpsc::channel();
         let mut app = CrtApp {
             s,
             sim,
@@ -635,6 +824,13 @@ impl CrtApp {
             active_watch: None,
             guide: GuideState::new(),
             osd: TvOsd::new(),
+            badge_cache_key: None,
+            badge_frame: None,
+            badge_version: 0,
+            badge_images: std::collections::HashMap::new(),
+            badge_http_tx,
+            badge_http_rx,
+            badge_http_inflight: std::collections::HashSet::new(),
             splash: SplashState::new(show_splash),
             teletext: TeletextRenderer::new(),
             tune_started_at: std::time::Instant::now(),
@@ -1283,6 +1479,8 @@ impl CrtApp {
     }
 
     fn rebuild_lineup(&mut self) {
+        self.badge_images.clear();
+        self.badge_cache_key = None;
         let mut raw = Vec::with_capacity(
             self.jellyfin.channels.len()
                 + self.plex.channels.len()
@@ -1343,6 +1541,109 @@ impl CrtApp {
                 }
             }
         }
+    }
+
+    fn resolve_badge_image_path(raw: &str) -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))
+        } else {
+            None
+        };
+        let candidate = expanded.unwrap_or_else(|| PathBuf::from(trimmed));
+        if candidate.is_absolute() {
+            return candidate.is_file().then_some(candidate);
+        }
+        if let Some(cfg_dir) = channels_file::config_path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+            let direct = cfg_dir.join(&candidate);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let in_badges = cfg_dir.join("badges").join(&candidate);
+            if in_badges.is_file() {
+                return Some(in_badges);
+            }
+        }
+        candidate.is_file().then_some(candidate)
+    }
+
+    fn load_badge_image(&mut self, spec: &str) -> Option<(usize, usize, Vec<u8>)> {
+        let key = spec.trim().to_string();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.badge_images.get(&key) {
+            return cached.clone();
+        }
+        if key.starts_with("http://") || key.starts_with("https://") {
+            if self.badge_http_inflight.insert(key.clone()) {
+                let tx = self.badge_http_tx.clone();
+                let url = key.clone();
+                std::thread::spawn(move || {
+                    let loaded = ureq::AgentBuilder::new()
+                        .timeout(std::time::Duration::from_secs(8))
+                        .build()
+                        .get(&url)
+                        .call()
+                        .ok()
+                        .and_then(|resp| {
+                            let mut bytes = Vec::new();
+                            let mut reader = std::io::Read::take(resp.into_reader(), 8 * 1024 * 1024);
+                            let _ = std::io::Read::read_to_end(&mut reader, &mut bytes);
+                            image::load_from_memory(&bytes).ok()
+                        })
+                        .map(|img| {
+                            let rgba = img.to_rgba8();
+                            (rgba.width() as usize, rgba.height() as usize, rgba.into_raw())
+                        });
+                    let _ = tx.send((url, loaded));
+                });
+            }
+            return None;
+        }
+        let loaded = Self::resolve_badge_image_path(&key)
+            .and_then(|p| image::open(p).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                (rgba.width() as usize, rgba.height() as usize, rgba.into_raw())
+            });
+        self.badge_images.insert(key, loaded.clone());
+        loaded
+    }
+
+    fn current_active_badge(&mut self) -> Option<(u64, Arc<Vec<u8>>)> {
+        while let Ok((url, img_opt)) = self.badge_http_rx.try_recv() {
+            self.badge_http_inflight.remove(&url);
+            self.badge_images.insert(url, img_opt);
+            self.badge_cache_key = None;
+        }
+        let (badge, callsign) = self
+            .current_channel
+            .and_then(|n| self.channel_by_number(n))
+            .and_then(|ch| ch.badge.clone().map(|b| (b, ch.callsign.clone())))?;
+        let img_ref = badge.image.trim();
+        let img_data = if !img_ref.is_empty() {
+            self.load_badge_image(img_ref)
+        } else {
+            None
+        };
+        let key = format!("{}|img={}", badge.cache_key(&callsign), img_data.is_some() as u8);
+        if self.badge_cache_key.as_deref() == Some(key.as_str()) {
+            return self.badge_frame.clone();
+        }
+        let rgba = if let Some((w, h, ref bytes)) = img_data {
+            badge::render_image_badge(&badge, w, h, bytes)
+        } else {
+            badge::render_text_badge(&badge, &callsign)
+        };
+        self.badge_version = self.badge_version.wrapping_add(1).max(1);
+        let entry = (self.badge_version, Arc::new(rgba));
+        self.badge_frame = Some(entry.clone());
+        self.badge_cache_key = Some(key);
+        Some(entry)
     }
 
     fn visible_channels(&self) -> Vec<&Channel> {
@@ -2416,6 +2717,8 @@ impl CrtApp {
                     });
                     self.ch_mgr.add_profile = prof_val;
 
+                    render_badge_editor(ui, "ch_mgr_add_badge", &mut self.ch_mgr.add_badge);
+
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -2461,6 +2764,7 @@ impl CrtApp {
                                             mode: String::new(),
                                             live: true,
                                             hide_sources: false,
+                                            badge: self.ch_mgr.add_badge.to_opt(),
                                         })
                                     }
                                 }
@@ -2505,6 +2809,7 @@ impl CrtApp {
                                             mode: String::new(),
                                             live: true,
                                             hide_sources: false,
+                                            badge: self.ch_mgr.add_badge.to_opt(),
                                         })
                                     }
                                 }
@@ -2546,6 +2851,7 @@ impl CrtApp {
                                             mode: String::new(),
                                             live: true,
                                             hide_sources: false,
+                                            badge: self.ch_mgr.add_badge.to_opt(),
                                         })
                                     }
                                 }
@@ -2577,6 +2883,7 @@ impl CrtApp {
                                             mode: if self.ch_mgr.add_block_shuffle { "shuffle" } else { "alternate" }.into(),
                                             live: self.ch_mgr.add_block_live,
                                             hide_sources: self.ch_mgr.add_block_hide_sources,
+                                            badge: self.ch_mgr.add_badge.to_opt(),
                                         })
                                     }
                                 }
@@ -2595,6 +2902,7 @@ impl CrtApp {
                                         self.ch_mgr.add_url.clear();
                                         self.ch_mgr.add_path.clear();
                                         self.ch_mgr.add_profile.clear();
+                                        self.ch_mgr.add_badge = BadgeDraft::default();
                                         self.ch_mgr.add_block_shows.clear();
                                         self.ch_mgr.add_msg = "Channel added to your lineup!".into();
                                     }
@@ -2671,15 +2979,16 @@ impl CrtApp {
                             let is_editing = self.ch_mgr.edit_key.as_deref() == Some(row_key.as_str());
                             let badge = provider::source_badge(&ch.provider_id);
 
-                            // Find matching inline channels.json index (if this channel comes from channels.json)
-                            let inline_idx = if ch.provider_id == "channels" {
+                            // Find matching inline channels.json index (inline channels & TV Blocks)
+                            let is_block = matches!(ch.kind, ChannelKind::Block { .. });
+                            let inline_idx = if ch.provider_id == "channels" || is_block {
                                 self.channels_file.cfg.channels.iter().enumerate().position(|(idx, def)| {
                                     let expected_id = if def.id.trim().is_empty() {
                                         format!("cfg:{idx}:{}", if def.name.trim().is_empty() { "ch" } else { def.name.trim() })
                                     } else {
                                         format!("cfg:{}", def.id.trim())
                                     };
-                                    let block_id = format!("block:{idx}:{}", def.name.trim());
+                                    let block_id = format!("cfg:block:{idx}:{}", def.name.trim());
                                     ch.source_key == expected_id
                                         || ch.source_key == block_id
                                         || def.name.eq_ignore_ascii_case(&ch.name)
@@ -2699,6 +3008,15 @@ impl CrtApp {
                                 ui.label(RichText::new(format!("{:<5}", ch.callsign)).monospace().small().weak());
                                 ui.label(RichText::new(&ch.name).small());
                                 ui.label(RichText::new(format!("[{badge}]")).small().weak());
+                                if ch.badge.is_some() {
+                                    ui.label(
+                                        RichText::new("[BUG]")
+                                            .small()
+                                            .monospace()
+                                            .color(Color32::from_rgb(245, 206, 106)),
+                                    )
+                                    .on_hover_text("Corner network badge enabled");
+                                }
                                 if let Some(ref prof) = ch.profile_override {
                                     ui.label(
                                         RichText::new(format!("· {prof}"))
@@ -2732,6 +3050,7 @@ impl CrtApp {
                                                 self.ch_mgr.edit_name = def.name.clone();
                                                 self.ch_mgr.edit_callsign = def.callsign.clone();
                                                 self.ch_mgr.edit_profile = def.profile.clone().unwrap_or_default();
+                                                self.ch_mgr.edit_badge = BadgeDraft::from_opt(def.badge.as_ref());
                                                 self.ch_mgr.edit_url = def.stream_url.clone();
                                                 self.ch_mgr.edit_path = def.path.clone();
                                                 self.ch_mgr.edit_hidden = !def.enabled;
@@ -2758,6 +3077,12 @@ impl CrtApp {
                                                     .and_then(|o| o.profile.clone())
                                                     .or_else(|| ch.profile_override.clone())
                                                     .unwrap_or_default();
+                                                self.ch_mgr.edit_badge = BadgeDraft::from_opt(
+                                                    existing_ov
+                                                        .as_ref()
+                                                        .and_then(|o| o.badge.as_ref())
+                                                        .or(ch.badge.as_ref()),
+                                                );
                                                 self.ch_mgr.edit_url.clear();
                                                 self.ch_mgr.edit_path.clear();
                                                 self.ch_mgr.edit_hidden = existing_ov.as_ref().is_some_and(|o| o.hidden);
@@ -2816,6 +3141,10 @@ impl CrtApp {
                                         ui.horizontal(|ui| {
                                             ui.label("TV Look");
                                             self.render_preset_picker(ui, "ch_mgr_edit_preset", &mut edit_prof, 185.0);
+                                        });
+                                        self.ch_mgr.edit_profile = edit_prof;
+                                        render_badge_editor(ui, "ch_mgr_edit_badge", &mut self.ch_mgr.edit_badge);
+                                        ui.horizontal(|ui| {
                                             if ui
                                                 .button(RichText::new("Save").strong().color(Color32::from_rgb(138, 240, 178)))
                                                 .clicked()
@@ -2831,7 +3160,6 @@ impl CrtApp {
                                                 }
                                             }
                                         });
-                                        self.ch_mgr.edit_profile = edit_prof;
                                     });
                             }
                         }
@@ -2894,6 +3222,7 @@ impl CrtApp {
                             }
                             def.callsign = self.ch_mgr.edit_callsign.trim().to_string();
                             def.profile = prof;
+                            def.badge = self.ch_mgr.edit_badge.to_opt();
                             if !self.ch_mgr.edit_url.trim().is_empty() {
                                 def.stream_url = self.ch_mgr.edit_url.trim().to_string();
                             }
@@ -2916,6 +3245,7 @@ impl CrtApp {
                             profile: prof,
                             favorite: None,
                             hidden: self.ch_mgr.edit_hidden,
+                            badge: self.ch_mgr.edit_badge.to_opt(),
                         };
                         let _ = self.channels_file.upsert_override(rule);
                     }
@@ -8534,6 +8864,7 @@ impl CrtApp {
                         }
                     }
                 }
+                fi.badge = None;
                 if self.splash.is_active() {
                     let hint = if self.splash_waiting_for_sources() {
                         match self.app_cfg.startup_dest {
@@ -8653,6 +8984,7 @@ impl CrtApp {
                     fi.u.pattern = Pattern::Image.id();
                 } else {
                     fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
+                    fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
                 }
                 fi.osd = self.osd.render();
                 if new_field {

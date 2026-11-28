@@ -20,6 +20,8 @@ pub struct FrameInput {
     pub image: Option<(u64, std::sync::Arc<(usize, usize, Vec<u8>)>)>,
     /// Optional 640x480 RGBA8 post-decoder CRT TV OSD (green/white channel & volume overlay).
     pub osd: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+    /// Optional 640x480 premultiplied RGBA8 pre-broadcast TV network bug ("DOG"), composited before NTSC/RF encoding.
+    pub badge: Option<(u64, std::sync::Arc<Vec<u8>>)>,
     /// When true, center-crops widescreen input images/videos to fill the 4:3 CRT raster.
     pub crop_43: bool,
     pub clear_burn: bool,
@@ -326,6 +328,9 @@ pub struct Gpu {
     lines_tex: wgpu::Texture,
     osd_tex: wgpu::Texture,
     osd_id: u64,
+    badge_tex: wgpu::Texture,
+    badge_view: wgpu::TextureView,
+    badge_id: u64,
     img_tex: wgpu::Texture,
     img_view: wgpu::TextureView,
     img_id: u64,
@@ -575,6 +580,22 @@ impl Gpu {
         });
         let osd_view = osd_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let badge_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("badge_tex"),
+            size: wgpu::Extent3d {
+                width: crate::badge::BADGE_W as u32,
+                height: crate::badge::BADGE_H as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let badge_view = badge_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let global_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("crt_global_bgl"),
             entries: &[
@@ -799,6 +820,9 @@ impl Gpu {
             lines_tex,
             osd_tex,
             osd_id: 0,
+            badge_tex,
+            badge_view,
+            badge_id: 0,
             img_tex,
             img_view,
             img_id: 0,
@@ -1071,7 +1095,7 @@ impl Gpu {
             phos2: [p[6], p[7], p[8], 0.0],
             glass0: [u.diffuse, u.halation, u.ambient, u.reflect],
             glass1: [u.vignette, u.exposure, u.diffuse_sigma_px, u.halation_sigma_px],
-            glass2: [u.glass[0], u.glass[1], u.glass[2], 0.0],
+            glass2: [u.glass[0], u.glass[1], u.glass[2], if fi.badge.is_some() { 1.0 } else { 0.0 }],
             hdr0: [self.surface_mode.shader_mode(), u.hdr_paper_white, u.hdr_peak_nits, u.hdr_ui_nits],
             crt_rect: crt_rect_px,
             blur_p: [1.0, 0.0, q_px[0], q_px[1]],
@@ -1105,6 +1129,27 @@ impl Gpu {
                     wgpu::Extent3d {
                         width: crate::osd::OSD_W as u32,
                         height: crate::osd::OSD_H as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        // Upload updated pre-broadcast network badge if active & changed.
+        if let Some((id, rgba)) = &fi.badge {
+            if *id != self.badge_id && rgba.len() == crate::badge::BADGE_W * crate::badge::BADGE_H * 4 {
+                self.badge_id = *id;
+                queue.write_texture(
+                    self.badge_tex.as_image_copy(),
+                    rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some((crate::badge::BADGE_W * 4) as u32),
+                        rows_per_image: Some(crate::badge::BADGE_H as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: crate::badge::BADGE_W as u32,
+                        height: crate::badge::BADGE_H as u32,
                         depth_or_array_layers: 1,
                     },
                 );
@@ -1201,7 +1246,8 @@ impl Gpu {
 
             // 1. source
             let src_view = &self.src.as_ref().unwrap().view;
-            let bg = self.make_tex_bg(device, &self.img_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+            let badge_v = if fi.badge.is_some() { &self.badge_view } else { &self.dummy_view };
+            let bg = self.make_tex_bg(device, &self.img_view, badge_v, &self.dummy_view, &self.dummy_view);
             self.run_pass(encoder, src_view, &self.p_source, &bg, 0);
 
             // 2. baseband

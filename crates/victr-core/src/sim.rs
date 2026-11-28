@@ -897,6 +897,7 @@ impl Sim {
             u,
             image: None,
             osd: None,
+            badge: None,
             crop_43: false,
             clear_burn: false,
             burn_now: false,

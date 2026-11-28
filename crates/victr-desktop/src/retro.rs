@@ -427,6 +427,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
         artwork_id: String::new(),
         channel_type: "game".into(),
         profile_override: None,
+        badge: None,
         kind: ChannelKind::Series {
             series_id: "retro:console".into(),
             overview: format!("CH {:02} RF/AV Game Input · Cores: {core_list}", cfg.channel_number.max(2)),
