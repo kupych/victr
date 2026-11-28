@@ -1313,10 +1313,6 @@ function wireControls() {
 }
 
 async function boot() {
-  if (!navigator.gpu) {
-    showWebGpuError("This browser does not expose WebGPU (navigator.gpu is unavailable).");
-    return;
-  }
   try {
     await init();
     resizeCanvas();

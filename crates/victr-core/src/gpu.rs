@@ -491,7 +491,13 @@ impl Gpu {
             wgpu::Backend::Vulkan => "Vulkan",
             wgpu::Backend::Dx12 => "DirectX 12",
             wgpu::Backend::Metal => "Metal",
-            wgpu::Backend::Gl => "OpenGL ES",
+            wgpu::Backend::Gl => {
+                if cfg!(target_arch = "wasm32") {
+                    "WebGL 2"
+                } else {
+                    "OpenGL ES"
+                }
+            }
             wgpu::Backend::BrowserWebGpu => "WebGPU",
             wgpu::Backend::Noop => "Noop",
         }

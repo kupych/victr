@@ -140,7 +140,7 @@ fn hashu(x_in: u32) -> u32 {
 }
 
 fn rnd3(a: u32, b: u32, c: u32) -> f32 {
-    return f32(hashu(a ^ hashu(b + 0x9e3779b9u ^ hashu(c + 0x85ebca6bu)))) * (1.0 / 4294967296.0);
+    return f32(hashu(a ^ hashu((b + 0x9e3779b9u) ^ hashu(c + 0x85ebca6bu)))) * (1.0 / 4294967296.0);
 }
 
 fn gauss3(a: u32, b: u32, c: u32) -> f32 {

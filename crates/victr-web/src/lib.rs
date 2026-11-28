@@ -355,34 +355,71 @@ impl VictrWeb {
         let width = canvas.width().max(1);
         let height = canvas.height().max(1);
 
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::BROWSER_WEBGPU;
-        let instance = wgpu::Instance::new(desc);
-        let surface = instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
-            .map_err(|e| JsValue::from_str(&format!("WebGPU surface error: {e}")))?;
+        async fn try_init_backend(
+            canvas: HtmlCanvasElement,
+            backends: wgpu::Backends,
+        ) -> Result<(wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backends;
+            let instance = wgpu::Instance::new(desc);
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|e| format!("surface error: {e}"))?;
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| format!("adapter unavailable: {e}"))?;
+            let is_gl = adapter.get_info().backend == wgpu::Backend::Gl;
+            let required_limits = if is_gl {
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
+            } else {
+                wgpu::Limits::default()
+            };
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("victr_web_device"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                })
+                .await
+                .map_err(|e| format!("device error: {e}"))?;
+            Ok((surface, adapter, device, queue))
+        }
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| JsValue::from_str(&format!("WebGPU adapter unavailable: {e}")))?;
+        // Prefer WebGPU when the browser exposes it, and automatically fall back to WebGL2
+        // so onvic.tr works out of the box on Linux Chrome/Firefox, Safari, and mobile browsers.
+        let has_webgpu = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w.navigator(), &JsValue::from_str("gpu")).ok())
+            .is_some_and(|v| !v.is_undefined() && !v.is_null());
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("victr_web_device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-            })
-            .await
-            .map_err(|e| JsValue::from_str(&format!("WebGPU device error: {e}")))?;
+        let (surface, adapter, device, queue) = if has_webgpu {
+            match try_init_backend(canvas.clone(), wgpu::Backends::BROWSER_WEBGPU).await {
+                Ok(ok) => ok,
+                Err(gpu_err) => try_init_backend(canvas, wgpu::Backends::GL)
+                    .await
+                    .map_err(|gl_err| {
+                        JsValue::from_str(&format!(
+                            "Neither WebGPU ({gpu_err}) nor WebGL2 ({gl_err}) is available in this browser."
+                        ))
+                    })?,
+            }
+        } else {
+            try_init_backend(canvas, wgpu::Backends::GL)
+                .await
+                .map_err(|gl_err| {
+                    JsValue::from_str(&format!(
+                        "WebGPU is disabled and WebGL2 failed to initialize ({gl_err})."
+                    ))
+                })?
+        };
 
         let s = settings::preset(0);
         let gpu = Gpu::new(&device, &queue, &adapter, &surface, width, height, s.hdr_mode, false);

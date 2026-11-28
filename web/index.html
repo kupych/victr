@@ -24,12 +24,12 @@
     </div>
   </div>
 
-  <!-- WebGPU Fallback / Error Banner -->
+  <!-- WebGPU / WebGL2 Fallback Banner -->
   <div id="webgpu-error" class="modal hidden">
     <div class="modal-card">
-      <h2>WebGPU Required</h2>
-      <p id="webgpu-error-msg">ViCTR Web runs a full multi-pass CRT physics simulation using WebGPU.</p>
-      <p class="muted">Try Chrome 113+, Edge 113+, Safari 26+, or Firefox with WebGPU enabled — or use the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
+      <h2>WebGPU or WebGL2 Required</h2>
+      <p id="webgpu-error-msg">ViCTR Web runs a full multi-pass CRT physics simulation using WebGPU (with automatic WebGL2 fallback).</p>
+      <p class="muted">Ensure hardware acceleration / WebGL2 is enabled in your browser — or use the native desktop app for Vulkan/Metal/DX12 + full mpv/Jellyfin/Plex/libretro support.</p>
     </div>
   </div>
 
