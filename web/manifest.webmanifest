@@ -1,0 +1,20 @@
+{
+  "name": "onvic.tr — ViCTR Virtual CRT",
+  "short_name": "onvic.tr",
+  "description": "Real-time physics-based CRT television simulator in your browser.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "background_color": "#060606",
+  "theme_color": "#060606",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='36' fill='%23181410'/%3E%3Crect x='16' y='32' width='160' height='128' rx='22' fill='%233d2414' stroke='%23f0be6a' stroke-width='8'/%3E%3Crect x='34' y='50' width='104' height='92' rx='14' fill='%2310261e' stroke='%237ce8ac' stroke-width='6'/%3E%3Ccircle cx='156' cy='76' r='9' fill='%23f0be6a'/%3E%3Ccircle cx='156' cy='108' r='9' fill='%239e9585'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

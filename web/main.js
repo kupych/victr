@@ -84,15 +84,83 @@ function showWebGpuError(msg) {
   $("webgpu-error").classList.remove("hidden");
 }
 
+let lastLandscape = null;
 function resizeCanvas() {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = rect.width > 1 ? rect.width : (window.visualViewport?.width || window.innerWidth);
+  const cssH = rect.height > 1 ? rect.height : (window.visualViewport?.height || window.innerHeight);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.max(1, Math.floor(window.innerWidth * dpr));
-  const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+  const w = Math.max(1, Math.round(cssW * dpr));
+  const h = Math.max(1, Math.round(cssH * dpr));
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w;
     canvas.height = h;
+    if (victr) {
+      victr.resize(w, h);
+      const isLandscape = w > h;
+      if (lastLandscape !== null && lastLandscape !== isLandscape) {
+        // Re-lock 1:1 phosphor triad pitch cleanly after portrait <-> landscape rotation
+        victr.snap_pixel_perfect();
+        syncUiFromEngine();
+      }
+      lastLandscape = isLandscape;
+    }
+  } else if (victr && lastLandscape === null) {
+    lastLandscape = w > h;
   }
-  if (victr) victr.resize(w, h);
+}
+
+function isStandalonePwa() {
+  return window.matchMedia?.("(display-mode: fullscreen)")?.matches
+    || window.matchMedia?.("(display-mode: standalone)")?.matches
+    || Boolean(window.navigator.standalone);
+}
+
+function toggleFullscreen() {
+  const doc = document;
+  const el = document.documentElement;
+  const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement;
+  if (fsEl) {
+    (doc.exitFullscreen || doc.webkitExitFullscreen)?.call(doc)?.catch?.(() => {});
+    document.documentElement.classList.remove("mobile-fs");
+    document.body.classList.remove("mobile-fs");
+    $("btn-fs")?.classList.remove("active");
+    return;
+  }
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (req) {
+    try {
+      const p = req.call(el);
+      if (p && typeof p.catch === "function") {
+        p.catch(() => toggleMobileChromeFullscreen());
+      }
+      document.body.classList.remove("drawer-open");
+      return;
+    } catch {}
+  }
+  toggleMobileChromeFullscreen();
+}
+
+function toggleMobileChromeFullscreen() {
+  const on = !document.body.classList.contains("mobile-fs");
+  document.documentElement.classList.toggle("mobile-fs", on);
+  document.body.classList.toggle("mobile-fs", on);
+  $("btn-fs")?.classList.toggle("active", on);
+  if (on) {
+    document.body.classList.remove("drawer-open");
+    remoteEl.classList.add("hidden");
+    // Nudge scroll by 1px so iOS Safari collapses the search bar & bottom tabs
+    setTimeout(() => {
+      window.scrollTo(0, 1);
+      resizeCanvas();
+    }, 60);
+    if (!isStandalonePwa()) {
+      showToast("Tip: on iPhone, Share -> Add to Home Screen gives true 100% fullscreen");
+    }
+  } else {
+    window.scrollTo(0, 0);
+    setTimeout(resizeCanvas, 60);
+  }
 }
 
 function proxiedUrl(rawUrl) {
@@ -1082,10 +1150,7 @@ function wireControls() {
     showToast(`1:1 pixel-perfect phosphors (${inches.toFixed(1)}")`);
   });
   $("btn-reset-view").addEventListener("click", () => victr.reset_view());
-  $("btn-fs").addEventListener("click", () => {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else document.documentElement.requestFullscreen?.();
-  });
+  $("btn-fs").addEventListener("click", toggleFullscreen);
   $("btn-whack").addEventListener("click", () => victr.whack());
 
   selPreset.addEventListener("change", () => {
@@ -1147,8 +1212,7 @@ function wireControls() {
         case "pp": victr.snap_pixel_perfect(); syncUiFromEngine(); break;
         case "degauss": victr.degauss(); break;
         case "fs":
-          if (document.fullscreenElement) document.exitFullscreen();
-          else document.documentElement.requestFullscreen?.();
+          toggleFullscreen();
           break;
         case "share": copyShare(); break;
       }
@@ -1321,8 +1385,7 @@ function wireControls() {
         if (currentSource.type === "url") tuneUrl(currentSource.url, currentSource);
         break;
       case "f": case "F":
-        if (document.fullscreenElement) document.exitFullscreen();
-        else document.documentElement.requestFullscreen?.();
+        toggleFullscreen();
         break;
       case " ":
         e.preventDefault();
@@ -1346,6 +1409,19 @@ async function boot() {
   }
 
   window.addEventListener("resize", resizeCanvas);
+  window.visualViewport?.addEventListener("resize", resizeCanvas);
+  window.addEventListener("orientationchange", () => {
+    resizeCanvas();
+    setTimeout(resizeCanvas, 120);
+    setTimeout(resizeCanvas, 350);
+  });
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => resizeCanvas()).observe(canvas);
+  }
+  document.addEventListener("fullscreenchange", () => {
+    $("btn-fs")?.classList.toggle("active", Boolean(document.fullscreenElement));
+    resizeCanvas();
+  });
   wireControls();
   await applyUrlParamsOnBoot();
 
@@ -1443,6 +1519,7 @@ async function boot() {
   function frame(now) {
     const dt = (now - lastTs) / 1000;
     lastTs = now;
+    resizeCanvas();
     pollBrowserGamepad(now);
     const dialed = victr.poll_digit_commit();
     if (dialed > 0) tuneChannelNumber(dialed);

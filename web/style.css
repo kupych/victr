@@ -20,20 +20,35 @@ html, body {
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: #060606;
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Mobile Safari minimal-chrome fullscreen mode: allows a 1px scroll nudge to collapse URL/tab bars */
+html.mobile-fs, body.mobile-fs {
+  overflow-y: auto;
+  overscroll-behavior: none;
+  min-height: calc(100dvh + 2px);
+}
+
+body.mobile-fs #legal-badge {
+  display: none !important;
 }
 
 #crt {
   position: fixed;
   inset: 0;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
   display: block;
   cursor: grab;
+  touch-action: manipulation;
 }
 
 #crt:active {
@@ -62,8 +77,8 @@ body.embed-mode #legal-badge {
 /* Subtle bottom-left non-hosting legal badge */
 #legal-badge {
   position: fixed;
-  left: 12px;
-  bottom: 10px;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: max(10px, env(safe-area-inset-bottom));
   z-index: 35;
   background: rgba(18, 16, 14, 0.72);
   border: 1px solid rgba(110, 100, 84, 0.45);
@@ -241,7 +256,7 @@ body.embed-mode #legal-badge {
 /* Right-edge pull tab */
 #drawer-tab {
   position: fixed;
-  right: 0;
+  right: env(safe-area-inset-right, 0px);
   top: 50%;
   transform: translateY(-50%);
   width: 24px;
@@ -268,7 +283,7 @@ body.drawer-open #drawer-tab {
 }
 
 body.drawer-open #drawer-tab {
-  right: 320px;
+  right: min(320px, calc(100vw - 28px));
 }
 
 body.drawer-open .tab-chevron {
@@ -286,10 +301,11 @@ body.drawer-open .tab-chevron {
   position: fixed;
   top: 0;
   right: -326px;
-  width: 320px;
-  height: 100vh;
+  width: min(320px, calc(100vw - 28px));
+  height: 100%;
+  height: 100dvh;
   z-index: 45;
-  padding: 4px 6px;
+  padding: 4px calc(6px + env(safe-area-inset-right, 0px)) calc(4px + env(safe-area-inset-bottom, 0px)) 6px;
   background: repeating-linear-gradient(
     90deg,
     #3f2514 0px,
