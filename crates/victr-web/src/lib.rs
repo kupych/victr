@@ -18,6 +18,7 @@ use victr_core::provider::{
 };
 use victr_core::settings::{self, Input, Mask, Pattern, Settings, TapeSpeed};
 use victr_core::sim::Sim;
+use victr_core::splash::{SplashEvent, SplashState};
 use victr_core::teletext::{TeletextInfo, TeletextMode, TeletextRenderer};
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlImageElement, HtmlVideoElement, ImageBitmap};
@@ -201,6 +202,8 @@ pub struct VictrWeb {
     sim: Sim,
     last_fi: FrameInput,
     osd: TvOsd,
+    splash: SplashState,
+    splash_just_finished: bool,
     teletext: TeletextRenderer,
     tt_meta: TeletextMeta,
 
@@ -444,6 +447,8 @@ impl VictrWeb {
             sim,
             last_fi: FrameInput::default(),
             osd: TvOsd::new(),
+            splash: SplashState::new(false),
+            splash_just_finished: false,
             teletext: TeletextRenderer::new(),
             tt_meta: TeletextMeta::default(),
             raw_defs: Vec::new(),
@@ -675,6 +680,8 @@ impl VictrWeb {
         if self.lineup.is_empty() {
             return false;
         }
+        let _ = self.splash.skip();
+        self.splash_just_finished = false;
         self.guide.active = !self.guide.active;
         self.sim.switch_channel();
         self.reset_trails = true;
@@ -1092,6 +1099,8 @@ impl VictrWeb {
 
     pub fn set_pattern(&mut self, key: &str) {
         if let Some(p) = Pattern::from_key(key) {
+            let _ = self.splash.skip();
+            self.splash_just_finished = false;
             self.s.pattern = p;
             if p != Pattern::Video && p != Pattern::Image {
                 self.has_video_media = false;
@@ -1099,6 +1108,37 @@ impl VictrWeb {
             }
             self.reset_trails = true;
         }
+    }
+
+    /// Starts the desktop-identical CRT boot splash (cold warm-up RF static -> VIDEO 1 cobalt blue screen).
+    pub fn start_splash(&mut self) {
+        self.guide.active = false;
+        self.tt_meta.active = false;
+        self.splash = SplashState::new(true);
+        self.splash_just_finished = false;
+        self.sim.warm = 0.0;
+        self.sim.degauss_t = 0.0;
+        self.reset_trails = true;
+    }
+
+    pub fn is_splash_active(&self) -> bool {
+        self.splash.is_active()
+    }
+
+    pub fn skip_splash(&mut self) -> bool {
+        if self.splash.skip() {
+            self.splash_just_finished = false;
+            self.sim.warm = 1.0;
+            self.sim.switch_channel();
+            self.reset_trails = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn take_splash_finished(&mut self) -> bool {
+        std::mem::replace(&mut self.splash_just_finished, false)
     }
 
     pub fn set_crop_43(&mut self, crop: bool) {
@@ -1222,6 +1262,10 @@ impl VictrWeb {
         detail: &str,
     ) {
         let was_active = self.tt_meta.active;
+        if active {
+            let _ = self.splash.skip();
+            self.splash_just_finished = false;
+        }
         self.tt_meta.active = active;
         self.tt_meta.inactive = inactive;
         self.tt_meta.channel_number = ch_num;
@@ -1352,7 +1396,7 @@ impl VictrWeb {
             head_switch: s.head_switch,
             ripple: s.ripple,
             degauss_t: sim.degauss_t,
-            splash_static: 0.0,
+            splash_static: if self.splash.is_static() { 1.0 } else { 0.0 },
             channel_switch_t: sim.channel_switch_t,
             whack_t: sim.whack_t,
             shuttle: 0.0,
@@ -1362,7 +1406,21 @@ impl VictrWeb {
 
     pub fn tick_and_render(&mut self, dt_secs: f32) -> Result<(), JsValue> {
         let dt = dt_secs.clamp(0.001, 0.1);
-        if self.tt_meta.active && !self.guide.active {
+        if self.splash.is_active() {
+            match self.splash.step(dt, false) {
+                SplashEvent::SnappedToBlue => {
+                    self.sim.snap_input();
+                    self.reset_trails = true;
+                }
+                SplashEvent::Finished => {
+                    self.splash_just_finished = true;
+                    self.sim.switch_channel();
+                    self.reset_trails = true;
+                }
+                SplashEvent::None => {}
+            }
+        }
+        if self.tt_meta.active && !self.guide.active && !self.splash.is_active() {
             self.tt_meta.elapsed_secs += dt;
         }
         if let Some(start_mag) = self.degauss_mag_start {
@@ -1385,8 +1443,10 @@ impl VictrWeb {
         }
         self.sync_audio_params();
 
-        // Priority: 1. 90s Prevue Cable Guide (G) -> 2. 1980s Teletext carrier screen -> 3. Live Video / Pattern
-        let override_image = if self.guide.active && !self.lineup.is_empty() {
+        // Priority: 1. Boot Splash -> 2. 90s Prevue Cable Guide (G) -> 3. 1980s Teletext -> 4. Live Video / Pattern
+        let override_image = if self.splash.is_active() {
+            Some(self.splash.render(Some("ONVIC.TR")))
+        } else if self.guide.active && !self.lineup.is_empty() {
             let picker_ch = self
                 .guide
                 .picker_channel()

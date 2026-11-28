@@ -937,7 +937,9 @@ async function applyUrlParamsOnBoot() {
   } else if (params.has("pattern")) {
     tunePattern(params.get("pattern"), params.get("pattern"));
   } else {
-    tuneChannelNumber(80);
+    // No URL channel provided: play the desktop-identical RF static -> VIDEO 1 cobalt blue splash,
+    // then hand off into the 90s Prevue Cable Guide.
+    victr.start_splash();
   }
   syncUiFromEngine();
 }
@@ -1184,6 +1186,13 @@ function wireControls() {
     lastY = e.clientY;
   });
   canvas.addEventListener("pointerup", (e) => {
+    if (!moved && victr.is_splash_active()) {
+      victr.skip_splash();
+      victr.toggle_guide();
+      syncUiFromEngine();
+      dragging = false;
+      return;
+    }
     if (!moved && victr.is_guide_active()) {
       const rect = canvas.getBoundingClientRect();
       const nx = (e.clientX - rect.left) / Math.max(1, rect.width);
@@ -1214,6 +1223,14 @@ function wireControls() {
   window.addEventListener("keydown", (e) => {
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+
+    if (victr.is_splash_active() && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      victr.skip_splash();
+      victr.toggle_guide();
+      syncUiFromEngine();
+      return;
+    }
 
     // Live `/` search typing inside Guide
     if (victr.is_guide_searching()) {
@@ -1442,6 +1459,10 @@ async function boot() {
       victr.tick_and_render(dt);
     } catch (err) {
       console.error("ViCTR frame error:", err);
+    }
+    if (victr.take_splash_finished()) {
+      if (!victr.is_guide_active()) victr.toggle_guide();
+      syncUiFromEngine();
     }
     requestAnimationFrame(frame);
   }
