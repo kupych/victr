@@ -1176,7 +1176,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             kind: "live".into(),
             channel_type: "live".into(),
             profile: None,
-            stream_url: "https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8".into(),
+            stream_url: "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8".into(),
             path: String::new(),
             group: "News & Culture".into(),
             genre: String::new(),

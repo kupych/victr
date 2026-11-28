@@ -17,7 +17,7 @@ const DEFAULT_LINEUP = [
     group: "Public Broadcast",
     now_title: "24/7 Live Broadcast",
     overview: "Third-party public broadcast stream from Japan — news, documentaries, and culture.",
-    stream_url: "https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8",
+    stream_url: "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8",
   },
   {
     number: 81,
@@ -879,6 +879,9 @@ async function applyUrlParamsOnBoot() {
   if (params.get("crop") === "1" || params.get("crop") === "true") {
     victr.set_crop_43(true);
   }
+
+  // Snap to 1:1 pixel-perfect phosphor triad pitch automatically on load
+  victr.snap_pixel_perfect();
 
   // Load multi-channel ?feed= or ?m3u= if provided
   if (params.get("feed")) {
