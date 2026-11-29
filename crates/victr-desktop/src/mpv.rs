@@ -331,6 +331,62 @@ fn publish(sh: &Arc<Mutex<Shared>>, data: Vec<u8>) {
 
 // ------------------------------------------------------------------ dynamic loading
 
+/// Directory where ViCTR stores its self-installed runtime shared libraries (e.g. `libmpv`).
+/// Survives app self-updates and requires no admin/sudo privileges.
+pub fn managed_lib_dir() -> Option<std::path::PathBuf> {
+    victr_core::settings::config_dir().map(|d| d.join("lib"))
+}
+
+fn managed_lib_filenames() -> &'static [&'static str] {
+    #[cfg(target_os = "macos")]
+    {
+        &["libmpv.2.dylib", "libmpv.dylib"]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"]
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        &["libmpv.so.2", "libmpv.so.1", "libmpv.so"]
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        &[]
+    }
+}
+
+/// Ordered candidate library paths checked when loading `libmpv`:
+/// 1. ViCTR's managed runtime folder (`<config_dir>/lib/`)
+/// 2. Sibling `lib/` folder or same directory next to the `victr` executable
+/// 3. Standard OS / Homebrew / `mpv.app` system library locations
+pub fn lib_candidate_paths() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_dir = |dir: &std::path::Path| {
+        for &file in managed_lib_filenames() {
+            let p = dir.join(file);
+            if p.is_file() {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    };
+    if let Some(dir) = managed_lib_dir() {
+        push_dir(&dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(exe_dir) = exe.parent() {
+            push_dir(&exe_dir.join("lib"));
+            push_dir(exe_dir);
+        }
+    }
+    #[cfg(any(unix, windows))]
+    for &sys in dl::NAMES {
+        out.push(sys.to_string());
+    }
+    out
+}
+
 #[cfg(unix)]
 mod dl {
     use super::*;
@@ -338,12 +394,12 @@ mod dl {
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
-    pub fn open(names: &[&str]) -> Option<*mut c_void> {
+    pub fn open(names: &[String]) -> Option<(*mut c_void, String)> {
         for n in names {
-            let c = CString::new(*n).ok()?;
+            let Ok(c) = CString::new(n.as_str()) else { continue };
             let h = unsafe { dlopen(c.as_ptr(), 2 /* RTLD_NOW */) };
             if !h.is_null() {
-                return Some(h);
+                return Some((h, n.clone()));
             }
         }
         None
@@ -372,16 +428,22 @@ mod dl {
 #[cfg(windows)]
 mod dl {
     use super::*;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     unsafe extern "system" {
         fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+        fn LoadLibraryExA(name: *const c_char, file: *mut c_void, flags: u32) -> *mut c_void;
         fn GetProcAddress(h: *mut c_void, name: *const c_char) -> *mut c_void;
     }
-    pub fn open(names: &[&str]) -> Option<*mut c_void> {
+    pub fn open(names: &[String]) -> Option<(*mut c_void, String)> {
         for n in names {
-            let c = CString::new(*n).ok()?;
-            let h = unsafe { LoadLibraryA(c.as_ptr()) };
+            let Ok(c) = CString::new(n.as_str()) else { continue };
+            let h = if n.contains('\\') || n.contains('/') {
+                unsafe { LoadLibraryExA(c.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }
+            } else {
+                unsafe { LoadLibraryA(c.as_ptr()) }
+            };
             if !h.is_null() {
-                return Some(h);
+                return Some((h, n.clone()));
             }
         }
         None
@@ -393,9 +455,22 @@ mod dl {
     pub const NAMES: &[&str] = &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"];
 }
 
+/// Returns the loaded `libmpv` library path/name if a usable `libmpv` can be opened.
+pub fn loaded_lib_source() -> Option<String> {
+    #[cfg(any(unix, windows))]
+    {
+        let cands = lib_candidate_paths();
+        dl::open(&cands).map(|(_, path)| path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
 /// Returns true if a usable `libmpv` shared library can be loaded on this system.
 pub fn has_libmpv() -> bool {
-    dl::open(dl::NAMES).is_some()
+    loaded_lib_source().is_some()
 }
 
 #[repr(C)]
@@ -437,7 +512,8 @@ unsafe impl Send for Lib {}
 impl Lib {
     #[cfg(any(unix, windows))]
     fn load() -> Result<Lib, String> {
-        let h = dl::open(dl::NAMES).ok_or_else(|| "libmpv not found".to_string())?;
+        let cands = lib_candidate_paths();
+        let (h, _) = dl::open(&cands).ok_or_else(|| "libmpv not found".to_string())?;
         macro_rules! f {
             ($n:expr) => {{
                 let p = dl::sym(h, $n);

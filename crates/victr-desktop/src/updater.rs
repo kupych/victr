@@ -269,11 +269,16 @@ fn staged_temp_path(exe: &Path) -> PathBuf {
     exe.with_file_name(format!(".{name}.update.tmp"))
 }
 
-fn http_agent(timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent(&format!("ViCTR/{} (+https://github.com/{})", current_version(), GITHUB_REPO))
         .build()
+}
+
+pub(crate) fn is_app_release_asset(name: &str, suffix: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !lower.starts_with("victr-libmpv-") && lower.ends_with(suffix)
 }
 
 fn fetch_latest_release() -> Result<(String, Option<ReleaseInfo>), String> {
@@ -320,7 +325,7 @@ fn fetch_latest_release() -> Result<(String, Option<ReleaseInfo>), String> {
         let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
         if name.eq_ignore_ascii_case("SHA256SUMS.txt") && !url.is_empty() {
             checksums_url = Some(url.to_string());
-        } else if name.to_ascii_lowercase().ends_with(suffix) && !url.is_empty() {
+        } else if is_app_release_asset(name, suffix) && !url.is_empty() {
             matched = Some((name.to_string(), url.to_string(), size));
         }
     }
@@ -436,7 +441,7 @@ fn download_and_install(
     Ok(exe)
 }
 
-fn extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), String> {
+pub(crate) fn extract_archive(archive_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let is_zip = archive_path
         .extension()
         .and_then(|e| e.to_str())
@@ -709,6 +714,9 @@ mod tests {
         assert_eq!(asset_suffix_for("macos", "aarch64"), Some("macos-arm64.tar.gz"));
         assert_eq!(asset_suffix_for("macos", "x86_64"), Some("macos-x86_64.tar.gz"));
         assert_eq!(asset_suffix_for("windows", "x86_64"), Some("windows-x86_64.zip"));
+        assert!(is_app_release_asset("victr-v0.6-macos-arm64.tar.gz", "macos-arm64.tar.gz"));
+        assert!(!is_app_release_asset("victr-libmpv-macos-arm64.tar.gz", "macos-arm64.tar.gz"));
+        assert!(!is_app_release_asset("victr-libmpv-windows-x86_64.zip", "windows-x86_64.zip"));
 
         let dir = std::env::temp_dir().join(format!("victr-upd-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

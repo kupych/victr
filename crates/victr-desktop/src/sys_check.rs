@@ -221,12 +221,14 @@ pub struct SystemCheck {
     pub hw: HardwareTelemetry,
 }
 
-fn has_libmpv_library() -> Option<&'static str> {
-    if crate::mpv::has_libmpv() {
-        Some("libmpv")
-    } else {
-        None
+fn has_libmpv_library() -> Option<String> {
+    let src = crate::mpv::loaded_lib_source()?;
+    if let Some(dir) = crate::mpv::managed_lib_dir() {
+        if src.starts_with(dir.to_string_lossy().as_ref()) {
+            return Some("libmpv (ViCTR managed)".into());
+        }
     }
+    Some("libmpv".into())
 }
 
 fn find_first_in_path(names: &[&str]) -> Option<String> {
@@ -273,7 +275,7 @@ impl SystemCheck {
                 label: "Video Playback",
                 level: CheckLevel::Missing,
                 detail: "mpv / libmpv not found".into(),
-                hint: "Install mpv (or libmpv) to play local video files, Jellyfin, Plex, and live streams.",
+                hint: crate::mpv_bootstrap::manual_install_hint(),
             });
         }
 

@@ -106,10 +106,81 @@ jobs:
           name: victr-${{ matrix.asset_suffix }}
           path: dist/victr-*.*
 
+  bundle-libmpv:
+    name: Bundle libmpv (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (ARM64)
+            os: macos-latest
+            asset_suffix: macos-arm64
+          - label: macOS Intel (x86_64)
+            os: macos-15-intel
+            asset_suffix: macos-x86_64
+          - label: Windows x86_64
+            os: windows-latest
+            asset_suffix: windows-x86_64
+
+    steps:
+      - name: Build self-contained macOS libmpv bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install mpv dylibbundler
+          BREW_PREFIX="$(brew --prefix)"
+          mkdir -p dist/libmpv
+          cp -L "${BREW_PREFIX}/lib/libmpv.2.dylib" dist/libmpv/libmpv.2.dylib
+          chmod u+w dist/libmpv/libmpv.2.dylib
+          dylibbundler -cd -of -b \
+            -x dist/libmpv/libmpv.2.dylib \
+            -d dist/libmpv \
+            -p '@loader_path/' \
+            -s "${BREW_PREFIX}/lib"
+          install_name_tool -id '@loader_path/libmpv.2.dylib' dist/libmpv/libmpv.2.dylib
+          for f in dist/libmpv/*.dylib; do
+            chmod u+w "$f"
+            codesign --force --sign - "$f"
+          done
+          python3 -c 'import ctypes; lib = ctypes.CDLL("dist/libmpv/libmpv.2.dylib"); v = lib.mpv_client_api_version(); assert v > 0; print("Verified libmpv API:", hex(v))'
+          tar -C dist/libmpv -czf "dist/victr-libmpv-${{ matrix.asset_suffix }}.tar.gz" .
+          rm -rf dist/libmpv
+
+      - name: Fetch self-contained Windows libmpv-2.dll
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "ViCTR-Release-CI"; "Accept" = "application/vnd.github+json" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" -and $_.name -notlike "*-v3-*" } | Select-Object -First 1
+          if (-not $asset) {
+            $asset = $rel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-*.7z" } | Select-Object -First 1
+          }
+          if (-not $asset) { throw "No mpv-dev-x86_64 .7z asset found in shinchiro/mpv-winbuild-cmake" }
+          New-Item -ItemType Directory -Force -Path "dist/libmpv-work", "dist/libmpv" | Out-Null
+          $arc = "dist/libmpv-work/$($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $arc
+          7z x -y "-odist/libmpv-work/out" $arc | Out-Null
+          $dll = Get-ChildItem -Path "dist/libmpv-work/out" -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll not found inside $($asset.name)" }
+          Copy-Item $dll.FullName "dist/libmpv/libmpv-2.dll"
+          Compress-Archive -Path "dist/libmpv/libmpv-2.dll" -DestinationPath "dist/victr-libmpv-windows-x86_64.zip"
+          Remove-Item -Recurse -Force "dist/libmpv-work", "dist/libmpv"
+
+      - name: Upload libmpv runtime bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: victr-libmpv-${{ matrix.asset_suffix }}
+          path: dist/victr-libmpv-*.*
+
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, bundle-libmpv]
+    if: always() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - name: Download all release archives

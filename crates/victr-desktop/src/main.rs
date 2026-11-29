@@ -16,6 +16,7 @@ mod jellyfin;
 mod link;
 mod m3u;
 mod mpv;
+mod mpv_bootstrap;
 mod plex;
 mod retro;
 mod sys_check;

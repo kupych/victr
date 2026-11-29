@@ -9,6 +9,7 @@ use crate::idle::IdleInhibitor;
 use crate::jellyfin::JellyfinManager;
 use crate::m3u::M3uManager;
 use crate::mpv::{Player, StartOpts};
+use crate::mpv_bootstrap::{self, BootstrapState, MpvBootstrap};
 use crate::osd::TvOsd;
 use crate::plex::PlexManager;
 use crate::provider::{self, ActiveWatch, ArtworkImage, Channel, ChannelKind, MediaItem, TuneTarget};
@@ -476,6 +477,8 @@ pub struct CrtApp {
     sys_check: crate::sys_check::SystemCheck,
     sys_check_msg: String,
     updater: UpdateManager,
+    mpv_bootstrap: MpvBootstrap,
+    pending_video_retry: Option<(String, f64)>,
     ch_mgr: ChannelManagerUi,
     ui_gamepad: retro::LinuxGamepad,
     gp_prev_mask: u32,
@@ -882,6 +885,8 @@ impl CrtApp {
             sys_check: crate::sys_check::SystemCheck::default(),
             sys_check_msg: String::new(),
             updater: UpdateManager::new(),
+            mpv_bootstrap: MpvBootstrap::new(),
+            pending_video_retry: None,
             ch_mgr: ChannelManagerUi::default(),
             ui_gamepad: retro::LinuxGamepad::new(String::new()),
             gp_prev_mask: 0,
@@ -903,6 +908,13 @@ impl CrtApp {
         updater::cleanup_old_exe();
         if !screenshot_mode {
             app.updater.check_now(true);
+            if !crate::mpv::has_libmpv() && mpv_bootstrap::supports_auto_install() {
+                app.mpv_bootstrap.start_install(true);
+                app.status_toast = Some((
+                    "Installing video engine (libmpv) in background…".into(),
+                    std::time::Instant::now(),
+                ));
+            }
         }
         if !app.retro.cfg.gamepad_device.is_empty() {
             app.ui_gamepad.set_selected(app.retro.cfg.gamepad_device.clone());
@@ -4946,7 +4958,17 @@ impl CrtApp {
             self.reset_trails = true;
             return;
         }
-        let ring = self.audio.as_ref().map(|a| a.ring.clone());
+        if self.mpv_bootstrap.is_busy() {
+            self.pending_video_retry = Some((src.clone(), start));
+        } else if !crate::mpv::has_libmpv() && mpv_bootstrap::supports_auto_install() {
+            self.pending_video_retry = Some((src.clone(), start));
+            if !self.mpv_bootstrap.auto_attempted {
+                self.mpv_bootstrap.start_install(true);
+            }
+        } else {
+            self.pending_video_retry = None;
+        }
+        let ring = self.audio.as_ref().and_then(|a| a.active_ring());
         let opts = StartOpts {
             volume: (self.s.volume * 100.0) as f64,
             crop: self.crop,
@@ -6103,7 +6125,9 @@ impl CrtApp {
                         });
                     }
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                self.render_mpv_bootstrap_controls(ui, false);
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Re-check").clicked() {
                         self.retro.rescan();
@@ -6142,6 +6166,78 @@ impl CrtApp {
                     ui.label(RichText::new(&self.sys_check_msg).small().color(Color32::from_rgb(235, 175, 100)));
                 }
             });
+    }
+
+    fn render_mpv_bootstrap_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let video_missing = self
+            .sys_check
+            .items
+            .iter()
+            .any(|it| it.label == "Video Playback" && it.level == crate::sys_check::CheckLevel::Missing);
+        let mut start_install = false;
+        match self.mpv_bootstrap.state.clone() {
+            BootstrapState::Idle => {
+                if video_missing && mpv_bootstrap::supports_auto_install() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Install Video Engine (libmpv)").clicked() {
+                            start_install = true;
+                        }
+                        if !compact {
+                            ui.label(
+                                RichText::new("Downloads a self-contained libmpv runtime into ViCTR's config folder.")
+                                    .weak()
+                                    .small(),
+                            );
+                        }
+                    });
+                }
+            }
+            BootstrapState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking up video engine (libmpv) runtime…").small());
+                });
+            }
+            BootstrapState::Downloading { source } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(format!("Downloading libmpv ({source})…")).small());
+                });
+                if let Some((done, total)) = self.mpv_bootstrap.progress_fraction() {
+                    let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                    let text = if total > 0 {
+                        format!("{:.1} / {:.1} MB", done as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+                    } else {
+                        format!("{:.1} MB", done as f64 / 1_048_576.0)
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(text));
+                }
+            }
+            BootstrapState::Installing { detail } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(detail).small().color(Color32::from_rgb(244, 198, 102)));
+                });
+            }
+            BootstrapState::Installed { detail } => {
+                if !compact {
+                    ui.label(RichText::new(detail).small().color(Color32::from_rgb(112, 236, 172)));
+                }
+            }
+            BootstrapState::Error(err) => {
+                if video_missing {
+                    ui.horizontal_wrapped(|ui| {
+                        if mpv_bootstrap::supports_auto_install() && ui.small_button("Retry libmpv Install").clicked() {
+                            start_install = true;
+                        }
+                        ui.label(RichText::new(err).small().color(Color32::from_rgb(246, 118, 106)));
+                    });
+                }
+            }
+        }
+        if start_install {
+            self.mpv_bootstrap.start_install(false);
+        }
     }
 
     fn render_update_controls(&mut self, ui: &mut egui::Ui, compact_banner: bool) {
@@ -7279,6 +7375,7 @@ impl CrtApp {
                                 }
                             });
                         });
+                        self.render_mpv_bootstrap_controls(ui, true);
                     });
 
                 ui.add_space(8.0);
@@ -8158,7 +8255,28 @@ impl CrtApp {
                 std::time::Instant::now(),
             ));
         }
-        if self.updater.is_busy() {
+        if let Some(res) = self.mpv_bootstrap.poll() {
+            match res {
+                Ok(detail) => {
+                    if let Some(a) = self.audio.as_mut() {
+                        a.restart_if_unavailable();
+                    }
+                    self.sys_check = crate::sys_check::SystemCheck::run(self.retro.cores.len());
+                    self.sys_check_msg = detail;
+                    self.status_toast = Some((
+                        "Video engine (libmpv) installed — ready to play!".into(),
+                        std::time::Instant::now(),
+                    ));
+                    if let Some((src, start)) = self.pending_video_retry.take() {
+                        self.start_video_at(src, start);
+                    }
+                }
+                Err(err) => {
+                    self.sys_check_msg = err;
+                }
+            }
+        }
+        if self.updater.is_busy() || self.mpv_bootstrap.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
         self.idle_inhibitor.set_active(want_inhibit);

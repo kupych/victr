@@ -6,15 +6,21 @@ pub use victr_core::audio_dsp::*;
 
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ output
+
+const SINK_PROBING: u8 = 0;
+const SINK_READY: u8 = 1;
+const SINK_UNAVAILABLE: u8 = 2;
 
 pub struct AudioEngine {
     pub params: Arc<Mutex<AudioParams>>,
     pub ring: Arc<AudioRing>,
     pub status: Arc<Mutex<String>>,
+    sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 }
 
@@ -23,10 +29,50 @@ impl AudioEngine {
         let params = Arc::new(Mutex::new(AudioParams::default()));
         let ring = AudioRing::new();
         let status = Arc::new(Mutex::new("Looking for a sound output…".to_string()));
+        let sink_state = Arc::new(AtomicU8::new(SINK_PROBING));
         let stop = Arc::new(AtomicBool::new(false));
-        let (p2, r2, s2, st2) = (params.clone(), ring.clone(), status.clone(), stop.clone());
-        std::thread::spawn(move || run_output(p2, r2, s2, st2));
-        AudioEngine { params, ring, status, stop }
+        let (p2, r2, s2, ss2, st2) = (
+            params.clone(),
+            ring.clone(),
+            status.clone(),
+            sink_state.clone(),
+            stop.clone(),
+        );
+        std::thread::spawn(move || run_output(p2, r2, s2, ss2, st2));
+        AudioEngine { params, ring, status, sink_state, stop }
+    }
+
+    /// Returns `Some(ring)` only when a local audio sink process is actually consuming
+    /// from `ring`. When no external sink exists (e.g. fresh macOS/Windows install using
+    /// bundled `libmpv` without CLI `mpv`), returns `None` so `libmpv` plays audio directly
+    /// through CoreAudio / WASAPI instead of blocking on an unconsumed PCM pipe.
+    pub fn active_ring(&self) -> Option<Arc<AudioRing>> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while self.sink_state.load(Ordering::Acquire) == SINK_PROBING && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.sink_state.load(Ordering::Acquire) == SINK_READY {
+            Some(self.ring.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Re-probes audio sinks if none were found at startup (e.g. after Homebrew installs `mpv`).
+    pub fn restart_if_unavailable(&mut self) {
+        if self.sink_state.load(Ordering::Acquire) != SINK_UNAVAILABLE {
+            return;
+        }
+        self.sink_state.store(SINK_PROBING, Ordering::SeqCst);
+        *self.status.lock().unwrap() = "Looking for a sound output…".to_string();
+        let (p2, r2, s2, ss2, st2) = (
+            self.params.clone(),
+            self.ring.clone(),
+            self.status.clone(),
+            self.sink_state.clone(),
+            self.stop.clone(),
+        );
+        std::thread::spawn(move || run_output(p2, r2, s2, ss2, st2));
     }
 }
 
@@ -119,12 +165,19 @@ fn shrink_pipe(child: &Child) {
 #[cfg(not(target_os = "linux"))]
 fn shrink_pipe(_child: &Child) {}
 
-fn run_output(params: Arc<Mutex<AudioParams>>, ring: Arc<AudioRing>, status: Arc<Mutex<String>>, stop: Arc<AtomicBool>) {
+fn run_output(
+    params: Arc<Mutex<AudioParams>>,
+    ring: Arc<AudioRing>,
+    status: Arc<Mutex<String>>,
+    sink_state: Arc<AtomicU8>,
+    stop: Arc<AtomicBool>,
+) {
     let mut proc = Processor::new();
     let mut buf = vec![0i16; BLOCK * 2];
     let mut bytes = vec![0u8; BLOCK * 4];
     for (cmd, args) in sinks() {
         if stop.load(Ordering::SeqCst) {
+            sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
             return;
         }
         let child = Command::new(cmd).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
@@ -135,10 +188,12 @@ fn run_output(params: Arc<Mutex<AudioParams>>, ring: Arc<AudioRing>, status: Arc
         shrink_pipe(&child);
         let mut stdin = child.stdin.take().unwrap();
         *status.lock().unwrap() = format!("Sound out through {cmd}");
+        sink_state.store(SINK_READY, Ordering::Release);
         let mut written = 0usize;
         let ok = loop {
             if stop.load(Ordering::SeqCst) {
                 let _ = child.kill();
+                sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
                 return;
             }
             let p = params.lock().unwrap().clone();
@@ -156,11 +211,14 @@ fn run_output(params: Arc<Mutex<AudioParams>>, ring: Arc<AudioRing>, status: Arc
         let _ = child.kill();
         let _ = child.wait();
         if ok {
+            sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
             *status.lock().unwrap() = format!("Sound output ({cmd}) stopped.");
             return;
         }
+        sink_state.store(SINK_PROBING, Ordering::Release);
     }
-    *status.lock().unwrap() = "No sound output found (needs pacat, pw-cat, aplay or mpv).".to_string();
+    sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
+    *status.lock().unwrap() = "No local audio sink CLI found (libmpv will use system audio directly).".to_string();
 }
 
 

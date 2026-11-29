@@ -1,0 +1,637 @@
+//! Automatic first-run and 1-click installer for the `libmpv` video engine.
+//!
+//! When ViCTR Desktop launches on macOS or Windows without `libmpv` installed,
+//! this module fetches a self-contained `libmpv` runtime into `<config_dir>/lib/`
+//! (which survives ViCTR self-updates and requires no admin rights):
+//! 1. Preferred: ViCTR's own GitHub Release bundle (`victr-libmpv-<platform>`)
+//!    with SHA-256 verification against `SHA256SUMS.txt`.
+//! 2. macOS fallback: `brew install mpv` if Homebrew is already present.
+//! 3. Windows fallback: latest `libmpv-2.dll` from `shinchiro/mpv-winbuild-cmake`.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::Arc;
+
+use crate::mpv;
+use crate::updater;
+
+const VICTR_RELEASES_API: &str = "https://api.github.com/repos/kupych/victr/releases?per_page=6";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const SHINCHIRO_LATEST_API: &str = "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest";
+
+/// Returns the expected `victr-libmpv-*` GitHub Release asset filename for `(os, arch)`.
+pub fn libmpv_asset_name_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("victr-libmpv-macos-arm64.tar.gz"),
+        ("macos", "x86_64") => Some("victr-libmpv-macos-x86_64.tar.gz"),
+        ("windows", "x86_64") => Some("victr-libmpv-windows-x86_64.zip"),
+        _ => None,
+    }
+}
+
+/// Returns true on platforms where ViCTR can automatically pull down `libmpv` on first run.
+pub fn supports_auto_install() -> bool {
+    libmpv_asset_name_for(std::env::consts::OS, std::env::consts::ARCH).is_some()
+}
+
+/// Actionable manual install hint for the current OS when automatic installation isn't used or fails.
+pub fn manual_install_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Install with Homebrew (`brew install mpv`) or click Install Video Engine in System Check."
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Click Install Video Engine in System Check, or drop `libmpv-2.dll` next to victr.exe."
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Install libmpv via your package manager: `sudo pacman -S mpv`, `sudo apt install libmpv2`, or `sudo dnf install mpv-libs`."
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "Install mpv / libmpv for your platform to enable video playback."
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BootstrapState {
+    Idle,
+    Checking,
+    Downloading { source: String },
+    Installing { detail: String },
+    Installed { detail: String },
+    Error(String),
+}
+
+enum BootstrapEvent {
+    Downloading { source: String, total: u64 },
+    Installing { detail: String },
+    Done(Result<String, String>),
+}
+
+pub struct MpvBootstrap {
+    pub state: BootstrapState,
+    pub download_done: Arc<AtomicU64>,
+    pub download_total: Arc<AtomicU64>,
+    tx: Sender<BootstrapEvent>,
+    rx: Receiver<BootstrapEvent>,
+    pub auto_attempted: bool,
+}
+
+impl MpvBootstrap {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            state: BootstrapState::Idle,
+            download_done: Arc::new(AtomicU64::new(0)),
+            download_total: Arc::new(AtomicU64::new(0)),
+            tx,
+            rx,
+            auto_attempted: false,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            BootstrapState::Checking | BootstrapState::Downloading { .. } | BootstrapState::Installing { .. }
+        )
+    }
+
+    /// Starts downloading/installing `libmpv` on a background thread.
+    pub fn start_install(&mut self, auto_triggered: bool) {
+        if self.is_busy() {
+            return;
+        }
+        if auto_triggered {
+            if self.auto_attempted {
+                return;
+            }
+            self.auto_attempted = true;
+        }
+        self.download_done.store(0, Ordering::Relaxed);
+        self.download_total.store(0, Ordering::Relaxed);
+        self.state = BootstrapState::Checking;
+        let tx = self.tx.clone();
+        let done_ctr = self.download_done.clone();
+        let total_ctr = self.download_total.clone();
+        std::thread::spawn(move || {
+            let res = run_bootstrap(&done_ctr, &total_ctr, &tx);
+            let _ = tx.send(BootstrapEvent::Done(res));
+        });
+    }
+
+    /// Polls background installer progress. Returns `Some(Ok(detail))` once when `libmpv` finishes
+    /// installing, or `Some(Err(err))` once if installation fails.
+    pub fn poll(&mut self) -> Option<Result<String, String>> {
+        let mut finished = None;
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                BootstrapEvent::Downloading { source, total } => {
+                    self.download_done.store(0, Ordering::Relaxed);
+                    self.download_total.store(total, Ordering::Relaxed);
+                    self.state = BootstrapState::Downloading { source };
+                }
+                BootstrapEvent::Installing { detail } => {
+                    self.state = BootstrapState::Installing { detail };
+                }
+                BootstrapEvent::Done(Ok(detail)) => {
+                    self.state = BootstrapState::Installed { detail: detail.clone() };
+                    finished = Some(Ok(detail));
+                }
+                BootstrapEvent::Done(Err(e)) => {
+                    self.state = BootstrapState::Error(e.clone());
+                    finished = Some(Err(e));
+                }
+            }
+        }
+        finished
+    }
+
+    pub fn progress_fraction(&self) -> Option<(u64, u64)> {
+        if matches!(self.state, BootstrapState::Downloading { .. }) {
+            Some((
+                self.download_done.load(Ordering::Relaxed),
+                self.download_total.load(Ordering::Relaxed),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReleaseAssetMatch {
+    tag: String,
+    name: String,
+    url: String,
+    size: u64,
+    checksums_url: Option<String>,
+}
+
+fn find_victr_libmpv_asset(releases_json: &serde_json::Value, want_name: &str) -> Option<ReleaseAssetMatch> {
+    let releases = releases_json.as_array()?;
+    let want_low = want_name.to_ascii_lowercase();
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) else { continue };
+        let mut checksums_url = None;
+        let mut matched: Option<(String, String, u64)> = None;
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if name.eq_ignore_ascii_case("SHA256SUMS.txt") && !url.is_empty() {
+                checksums_url = Some(url.to_string());
+            } else if name.to_ascii_lowercase() == want_low && !url.is_empty() {
+                matched = Some((name.to_string(), url.to_string(), size));
+            }
+        }
+        if let Some((name, url, size)) = matched {
+            return Some(ReleaseAssetMatch {
+                tag,
+                name,
+                url,
+                size,
+                checksums_url,
+            });
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn pick_shinchiro_dev_asset(release_json: &serde_json::Value) -> Option<(String, String, u64)> {
+    let assets = release_json.get("assets")?.as_array()?;
+    let mut fallback: Option<(String, String, u64)> = None;
+    for a in assets {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+        let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let low = name.to_ascii_lowercase();
+        if low.starts_with("mpv-dev-x86_64-") && low.ends_with(".7z") && !url.is_empty() {
+            if !low.contains("v3") {
+                return Some((name.to_string(), url.to_string(), size));
+            }
+            if fallback.is_none() {
+                fallback = Some((name.to_string(), url.to_string(), size));
+            }
+        }
+    }
+    fallback
+}
+
+fn download_bytes(
+    url: &str,
+    expected_size: u64,
+    done_ctr: &Arc<AtomicU64>,
+    total_ctr: &Arc<AtomicU64>,
+) -> Result<Vec<u8>, String> {
+    let resp = updater::http_agent(180)
+        .get(url)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if let Some(cl) = resp.header("Content-Length").and_then(|s| s.parse::<u64>().ok()) {
+        total_ctr.store(cl, Ordering::Relaxed);
+    } else if expected_size > 0 {
+        total_ctr.store(expected_size, Ordering::Relaxed);
+    }
+    let mut reader = resp.into_reader();
+    let mut buf = Vec::with_capacity(expected_size.min(96 * 1024 * 1024) as usize);
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|e| format!("Download interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        done_ctr.store(buf.len() as u64, Ordering::Relaxed);
+        if buf.len() > 256 * 1024 * 1024 {
+            return Err("libmpv bundle exceeded 256 MiB safety limit.".into());
+        }
+    }
+    if buf.len() < 4096 {
+        return Err("Downloaded libmpv archive was empty or truncated.".into());
+    }
+    Ok(buf)
+}
+
+fn run_bootstrap(
+    done_ctr: &Arc<AtomicU64>,
+    total_ctr: &Arc<AtomicU64>,
+    tx: &Sender<BootstrapEvent>,
+) -> Result<String, String> {
+    if mpv::has_libmpv() {
+        return Ok("libmpv is already installed.".into());
+    }
+    let Some(asset_name) = libmpv_asset_name_for(std::env::consts::OS, std::env::consts::ARCH) else {
+        return Err(manual_install_hint().into());
+    };
+    let lib_dir = mpv::managed_lib_dir()
+        .ok_or_else(|| "Couldn't locate ViCTR config folder for runtime libraries.".to_string())?;
+
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. Preferred: self-contained ViCTR GitHub Release libmpv bundle (zero Homebrew / 7-Zip needed)
+    match install_from_victr_release(asset_name, &lib_dir, done_ctr, total_ctr, tx) {
+        Ok(msg) => return Ok(msg),
+        Err(e) => errors.push(e),
+    }
+
+    // 2. macOS fallback: if Homebrew is installed locally, install `mpv` (provides libmpv.2.dylib + mpv CLI)
+    #[cfg(target_os = "macos")]
+    {
+        match install_via_homebrew(tx) {
+            Ok(msg) => return Ok(msg),
+            Err(e) => errors.push(e),
+        }
+    }
+
+    // 3. Windows fallback: pull `libmpv-2.dll` directly from shinchiro/mpv-winbuild-cmake
+    #[cfg(target_os = "windows")]
+    {
+        match install_from_shinchiro(&lib_dir, done_ctr, total_ctr, tx) {
+            Ok(msg) => return Ok(msg),
+            Err(e) => errors.push(e),
+        }
+    }
+
+    let detail = errors.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" | ");
+    Err(format!("{detail}. {}", manual_install_hint()))
+}
+
+fn install_from_victr_release(
+    asset_name: &str,
+    lib_dir: &Path,
+    done_ctr: &Arc<AtomicU64>,
+    total_ctr: &Arc<AtomicU64>,
+    tx: &Sender<BootstrapEvent>,
+) -> Result<String, String> {
+    let resp = updater::http_agent(15)
+        .get(VICTR_RELEASES_API)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Couldn't query ViCTR releases: {e}"))?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("Invalid ViCTR release JSON: {e}"))?;
+    let m = find_victr_libmpv_asset(&json, asset_name)
+        .ok_or_else(|| format!("No `{asset_name}` runtime bundle published on ViCTR Releases yet"))?;
+
+    let _ = tx.send(BootstrapEvent::Downloading {
+        source: format!("ViCTR {} ({})", m.tag, m.name),
+        total: m.size,
+    });
+    let bytes = download_bytes(&m.url, m.size, done_ctr, total_ctr)?;
+
+    let _ = tx.send(BootstrapEvent::Installing {
+        detail: "Verifying & extracting libmpv…".into(),
+    });
+
+    if let Some(ref sums_url) = m.checksums_url {
+        if let Ok(resp) = updater::http_agent(15).get(sums_url).call() {
+            if let Ok(sums_txt) = resp.into_string() {
+                if let Some(expected) = updater::parse_sha256sums(&sums_txt, &m.name) {
+                    let actual = updater::sha256_hex(&bytes);
+                    if !actual.eq_ignore_ascii_case(&expected) {
+                        return Err(format!(
+                            "SHA-256 mismatch for {} (expected {}, got {})",
+                            m.name,
+                            &expected[..12.min(expected.len())],
+                            &actual[..12]
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let work_dir = std::env::temp_dir().join(format!("victr-libmpv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("Couldn't create temp dir: {e}"))?;
+    let archive_path = work_dir.join(&m.name);
+    std::fs::write(&archive_path, &bytes).map_err(|e| format!("Couldn't write temp archive: {e}"))?;
+
+    let res = (|| -> Result<String, String> {
+        let extract_dir = work_dir.join("extracted");
+        std::fs::create_dir_all(&extract_dir).map_err(|e| format!("Couldn't create extract dir: {e}"))?;
+        updater::extract_archive(&archive_path, &extract_dir)?;
+        let count = install_extracted_libs(&extract_dir, lib_dir)?;
+        if count == 0 {
+            return Err("Runtime bundle contained no shared libraries.".into());
+        }
+        prepare_installed_libs(lib_dir);
+        if !mpv::has_libmpv() {
+            return Err(format!(
+                "Extracted {count} library file(s) to {}, but the OS loader could not open libmpv.",
+                lib_dir.display()
+            ));
+        }
+        Ok(format!("Installed libmpv ({count} file{}) into {}", if count == 1 { "" } else { "s" }, lib_dir.display()))
+    })();
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    res
+}
+
+#[cfg(target_os = "macos")]
+fn install_via_homebrew(tx: &Sender<BootstrapEvent>) -> Result<String, String> {
+    let brew = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "brew"]
+        .into_iter()
+        .find(|b| {
+            if b.starts_with('/') {
+                Path::new(b).is_file()
+            } else {
+                Command::new(b)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        })
+        .ok_or_else(|| "Homebrew not found".to_string())?;
+
+    let _ = tx.send(BootstrapEvent::Installing {
+        detail: "Installing mpv via Homebrew (this may take a minute)…".into(),
+    });
+    let out = Command::new(brew)
+        .args(["install", "mpv"])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to run `{brew} install mpv`: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("brew install failed");
+        return Err(format!("Homebrew install failed: {}", tail.trim()));
+    }
+    if mpv::has_libmpv() {
+        Ok("Installed mpv & libmpv via Homebrew.".into())
+    } else {
+        Err("Homebrew finished, but libmpv.2.dylib still could not be loaded".into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_from_shinchiro(
+    lib_dir: &Path,
+    done_ctr: &Arc<AtomicU64>,
+    total_ctr: &Arc<AtomicU64>,
+    tx: &Sender<BootstrapEvent>,
+) -> Result<String, String> {
+    let resp = updater::http_agent(15)
+        .get(SHINCHIRO_LATEST_API)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Couldn't query mpv-winbuild-cmake: {e}"))?;
+    let json: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("Invalid mpv-winbuild-cmake JSON: {e}"))?;
+    let (name, url, size) = pick_shinchiro_dev_asset(&json)
+        .ok_or_else(|| "No Windows x86_64 libmpv archive found in latest mpv-winbuild-cmake release".to_string())?;
+
+    let _ = tx.send(BootstrapEvent::Downloading {
+        source: format!("mpv-winbuild-cmake ({name})"),
+        total: size,
+    });
+    let bytes = download_bytes(&url, size, done_ctr, total_ctr)?;
+
+    let _ = tx.send(BootstrapEvent::Installing {
+        detail: "Extracting libmpv-2.dll…".into(),
+    });
+    let work_dir = std::env::temp_dir().join(format!("victr-libmpv-win-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("Couldn't create temp dir: {e}"))?;
+    let archive_path = work_dir.join(&name);
+    std::fs::write(&archive_path, &bytes).map_err(|e| format!("Couldn't write temp archive: {e}"))?;
+
+    let res = (|| -> Result<String, String> {
+        let extract_dir = work_dir.join("extracted");
+        std::fs::create_dir_all(&extract_dir).map_err(|e| format!("Couldn't create extract dir: {e}"))?;
+        extract_7z_windows(&archive_path, &extract_dir)?;
+        let count = install_extracted_libs(&extract_dir, lib_dir)?;
+        if count == 0 {
+            return Err("Extracted archive did not contain libmpv-2.dll".into());
+        }
+        if !mpv::has_libmpv() {
+            return Err(format!("Installed libmpv-2.dll to {}, but LoadLibrary failed", lib_dir.display()));
+        }
+        Ok(format!("Installed libmpv-2.dll into {}", lib_dir.display()))
+    })();
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    res
+}
+
+#[cfg(target_os = "windows")]
+fn extract_7z_windows(archive_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    // Windows 11 23H2+ built-in bsdtar supports `.7z` natively.
+    if let Ok(st) = Command::new("tar")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(dst_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        if st.success() {
+            return Ok(());
+        }
+    }
+    for bin in ["7z", r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"] {
+        if let Ok(st) = Command::new(bin)
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", dst_dir.display()))
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if st.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err("Windows could not extract .7z archive (needs Windows 11 tar or 7-Zip)".into())
+}
+
+fn is_runtime_lib_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    let low = name.to_ascii_lowercase();
+    if cfg!(target_os = "macos") {
+        low.ends_with(".dylib")
+    } else if cfg!(target_os = "windows") {
+        low.ends_with(".dll")
+    } else {
+        low.ends_with(".so") || low.contains(".so.")
+    }
+}
+
+fn collect_runtime_libs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_runtime_libs(&p, out);
+        } else if p.is_file() && is_runtime_lib_file(&p) {
+            out.push(p);
+        }
+    }
+}
+
+fn install_extracted_libs(extract_dir: &Path, lib_dir: &Path) -> Result<usize, String> {
+    let mut libs = Vec::new();
+    collect_runtime_libs(extract_dir, &mut libs);
+    if libs.is_empty() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(lib_dir)
+        .map_err(|e| format!("Couldn't create {}: {e}", lib_dir.display()))?;
+    let mut count = 0usize;
+    for src in libs {
+        let Some(name) = src.file_name() else { continue };
+        let dst = lib_dir.join(name);
+        std::fs::copy(&src, &dst)
+            .map_err(|e| format!("Couldn't install {}: {e}", dst.display()))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_installed_libs(lib_dir: &Path) {
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(lib_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if let Ok(rd) = std::fs::read_dir(lib_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dylib")) {
+                let _ = Command::new("codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&p)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prepare_installed_libs(_lib_dir: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_supported_platform_assets() {
+        assert_eq!(libmpv_asset_name_for("macos", "aarch64"), Some("victr-libmpv-macos-arm64.tar.gz"));
+        assert_eq!(libmpv_asset_name_for("macos", "x86_64"), Some("victr-libmpv-macos-x86_64.tar.gz"));
+        assert_eq!(libmpv_asset_name_for("windows", "x86_64"), Some("victr-libmpv-windows-x86_64.zip"));
+        assert_eq!(libmpv_asset_name_for("linux", "x86_64"), None);
+    }
+
+    #[test]
+    fn finds_libmpv_asset_across_recent_victr_releases() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "v0.5.2",
+                "draft": false,
+                "assets": [
+                    { "name": "victr-v0.5.2-macos-arm64.tar.gz", "browser_download_url": "https://example/app.tar.gz", "size": 9000 }
+                ]
+            },
+            {
+                "tag_name": "v0.5.1",
+                "draft": false,
+                "assets": [
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "https://example/SHA256SUMS.txt", "size": 400 },
+                    { "name": "victr-libmpv-macos-arm64.tar.gz", "browser_download_url": "https://example/libmpv.tar.gz", "size": 42000000 }
+                ]
+            }
+        ]);
+        let m = find_victr_libmpv_asset(&json, "victr-libmpv-macos-arm64.tar.gz").expect("should match older release");
+        assert_eq!(m.tag, "v0.5.1");
+        assert_eq!(m.url, "https://example/libmpv.tar.gz");
+        assert_eq!(m.checksums_url.as_deref(), Some("https://example/SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn picks_non_v3_shinchiro_dev_archive_first() {
+        let json = serde_json::json!({
+            "assets": [
+                { "name": "mpv-dev-x86_64-v3-20260101.7z", "browser_download_url": "https://example/v3.7z", "size": 100 },
+                { "name": "mpv-dev-x86_64-20260101.7z", "browser_download_url": "https://example/base.7z", "size": 200 }
+            ]
+        });
+        let (name, url, size) = pick_shinchiro_dev_asset(&json).unwrap();
+        assert_eq!(name, "mpv-dev-x86_64-20260101.7z");
+        assert_eq!(url, "https://example/base.7z");
+        assert_eq!(size, 200);
+    }
+}
