@@ -1467,7 +1467,11 @@ async function initDesktopCta() {
     const rel = await resp.json();
     const tag = rel.tag_name || "";
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
-    const match = assets.find((a) => typeof a.name === "string" && a.name.includes(target.suffix));
+    const match = assets.find((a) => {
+      if (typeof a.name !== "string") return false;
+      const low = a.name.toLowerCase();
+      return !low.startsWith("victr-libmpv-") && low.includes(target.suffix) && (!target.ext || low.endsWith(target.ext));
+    });
     if (match?.browser_download_url) {
       const ver = tag ? ` (${tag})` : "";
       apply(match.browser_download_url, `${target.label}${ver}`, match.browser_download_url);
