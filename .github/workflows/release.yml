@@ -141,6 +141,29 @@ jobs:
             -p '@loader_path/' \
             -s "${BREW_PREFIX}/lib"
           install_name_tool -id '@loader_path/libmpv.2.dylib' dist/libmpv/libmpv.2.dylib
+          chmod u+w dist/libmpv/*.dylib
+          # dylibbundler rewrites multiple Swift/Homebrew LC_RPATH entries to '@loader_path/',
+          # which macOS 15+ dyld rejects as "duplicate LC_RPATH". Deduplicate every dylib's
+          # LC_RPATH list down to a single '@loader_path/' before ad-hoc signing.
+          python3 - <<'PY'
+          import glob, subprocess
+          for path in sorted(glob.glob("dist/libmpv/*.dylib")):
+              out = subprocess.check_output(["otool", "-l", path], text=True)
+              rpaths = []
+              lines = out.splitlines()
+              for i, line in enumerate(lines):
+                  if "cmd LC_RPATH" in line:
+                      for j in range(i + 1, min(i + 5, len(lines))):
+                          s = lines[j].strip()
+                          if s.startswith("path "):
+                              rp = s[len("path "):].split(" (offset")[0].strip()
+                              rpaths.append(rp)
+                              break
+              for rp in rpaths:
+                  subprocess.run(["install_name_tool", "-delete_rpath", rp, path], check=False)
+              if rpaths:
+                  subprocess.run(["install_name_tool", "-add_rpath", "@loader_path/", path], check=True)
+          PY
           for f in dist/libmpv/*.dylib; do
             chmod u+w "$f"
             codesign --force --sign - "$f"
