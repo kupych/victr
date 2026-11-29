@@ -3203,12 +3203,19 @@ fn run_core_loop(
     if let Some(set_port) = f_set_port {
         let name_low = core_disp.to_ascii_lowercase();
         let path_low = core_path.to_string_lossy().to_ascii_lowercase();
-        let wants_analog = ctx.hw_req.is_some()
-            || ["pcsx2", "lrps2", "psx", "swanstation", "dolphin", "flycast", "mupen", "n64", "ppsspp"]
-                .iter()
-                .any(|kw| name_low.contains(kw) || path_low.contains(kw));
-        // RETRO_DEVICE_ANALOG (5) for DualShock 2 / 3D consoles, RETRO_DEVICE_JOYPAD (1) for 2D consoles
-        unsafe { set_port(0, if wants_analog { 5 } else { 1 }) };
+        // Only PS2 (LRPS2/PCSX2) defaults to RETRO_DEVICE_ANALOG (5 = DualShock 2).
+        // PS1 cores (mednafen_psx / swanstation) MUST default to RETRO_DEVICE_JOYPAD (1) because
+        // classic 1995-1997 PS1 games (e.g. PaRappa, FF7, Crash 1) completely ignore a DualShock
+        // in analog mode; and N64/DC/GC/PSP cores already read RETRO_DEVICE_ANALOG sticks under JOYPAD (1).
+        let port_dev = if ["pcsx2", "lrps2", "parallel ps2"]
+            .iter()
+            .any(|kw| name_low.contains(kw) || path_low.contains(kw))
+        {
+            5
+        } else {
+            1
+        };
+        unsafe { set_port(0, port_dev) };
     }
 
     let mut av_info = RetroSystemAvInfo::default();
