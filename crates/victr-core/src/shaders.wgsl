@@ -744,7 +744,10 @@ fn gunEnergy(g: i32, f: vec2<f32>, g_abl: f32, g_breath: f32, g_scan_floor: f32)
     }
 
     var e = 0.0;
-    for (var i: i32 = -2; i <= 3; i += 1) {
+    let fast_beam = U.focus.w > 0.5;
+    let i_lo = select(-2, -1, fast_beam);
+    let i_hi = select(3, 2, fast_beam);
+    for (var i: i32 = i_lo; i <= i_hi; i += 1) {
         let k = k0 + f32(i);
         if abs(vphase) < 2.0 && (k < 0.0 || k >= NL) { continue; }
         let dy = lf - (k + 0.5);
@@ -753,16 +756,22 @@ fn gunEnergy(g: i32, f: vec2<f32>, g_abl: f32, g_breath: f32, g_scan_floor: f32)
         let s = rp.x + hoff;
         let ty = (kk + 0.5) / NL;
         var cur = 0.0;
-        let d0 = mix(sample_drive_ch(s - 2.0 * sh, ty, g), osd_ch, osd_a);
         let d1 = mix(sample_drive_ch(s - sh, ty, g), osd_ch, osd_a);
         let d2 = mix(sample_drive_ch(s, ty, g), osd_ch, osd_a);
         let d3 = mix(sample_drive_ch(s + sh, ty, g), osd_ch, osd_a);
-        let d4 = mix(sample_drive_ch(s + 2.0 * sh, ty, g), osd_ch, osd_a);
-        cur += 0.0545 * gun_current(d0, g, g_abl);
-        cur += 0.2442 * gun_current(d1, g, g_abl);
-        cur += 0.4026 * gun_current(d2, g, g_abl);
-        cur += 0.2442 * gun_current(d3, g, g_abl);
-        cur += 0.0545 * gun_current(d4, g, g_abl);
+        if fast_beam {
+            cur += 0.2442 * gun_current(d1, g, g_abl);
+            cur += 0.5116 * gun_current(d2, g, g_abl);
+            cur += 0.2442 * gun_current(d3, g, g_abl);
+        } else {
+            let d0 = mix(sample_drive_ch(s - 2.0 * sh, ty, g), osd_ch, osd_a);
+            let d4 = mix(sample_drive_ch(s + 2.0 * sh, ty, g), osd_ch, osd_a);
+            cur += 0.0545 * gun_current(d0, g, g_abl);
+            cur += 0.2442 * gun_current(d1, g, g_abl);
+            cur += 0.4026 * gun_current(d2, g, g_abl);
+            cur += 0.2442 * gun_current(d3, g, g_abl);
+            cur += 0.0545 * gun_current(d4, g, g_abl);
+        }
         var sg = sig0 * (1.0 + U.tube0.x * sqrt(max(cur, 0.0)));
         sg = sqrt(sg * sg + g_scan_floor * g_scan_floor);
         e += cur * exp(-0.5 * dy * dy / (sg * sg)) / (sg * 2.5066283);

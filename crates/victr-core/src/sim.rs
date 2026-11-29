@@ -898,6 +898,7 @@ impl Sim {
             image: None,
             osd: None,
             badge: None,
+            quality: crate::settings::QualityMode::Auto,
             crop_43: false,
             clear_burn: false,
             burn_now: false,

@@ -37,7 +37,38 @@ impl Drop for AudioEngine {
 }
 
 fn sinks() -> Vec<(&'static str, Vec<&'static str>)> {
-    vec![
+    let mpv_args = |buf: &'static str, sbuf: &'static str| {
+        vec![
+            "--no-config",
+            "--really-quiet",
+            "--no-terminal",
+            "--no-video",
+            "--demuxer=rawaudio",
+            "--demuxer-rawaudio-format=s16le",
+            "--demuxer-rawaudio-rate=48000",
+            "--demuxer-rawaudio-channels=2",
+            "--cache=no",
+            buf,
+            sbuf,
+            "--demuxer-readahead-secs=0",
+            "-",
+        ]
+    };
+    let ffplay_args = vec![
+        "-nodisp",
+        "-autoexit",
+        "-loglevel",
+        "quiet",
+        "-f",
+        "s16le",
+        "-ar",
+        "48000",
+        "-ch_layout",
+        "stereo",
+        "-i",
+        "pipe:0",
+    ];
+    let mut out = vec![
         (
             "pacat",
             vec![
@@ -52,42 +83,26 @@ fn sinks() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("pw-cat", vec!["--playback", "--format", "s16", "--rate", "48000", "--channels", "2", "--latency", "35ms", "-"]),
         ("aplay", vec!["-q", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw", "--buffer-time=40000"]),
-        (
+    ];
+    if cfg!(target_os = "macos") {
+        // CoreAudio on macOS underruns heavily at 25 ms / 4 KiB; use 80 ms / 16 KiB and check
+        // Homebrew & mpv.app paths directly in case ViCTR was launched from Finder/Dock.
+        for bin in [
             "mpv",
-            vec![
-                "--no-config",
-                "--really-quiet",
-                "--no-terminal",
-                "--no-video",
-                "--demuxer=rawaudio",
-                "--demuxer-rawaudio-format=s16le",
-                "--demuxer-rawaudio-rate=48000",
-                "--demuxer-rawaudio-channels=2",
-                "--cache=no",
-                "--audio-buffer=0.025",
-                "--stream-buffer-size=4k",
-                "--demuxer-readahead-secs=0",
-                "-",
-            ],
-        ),
-        (
-            "ffplay",
-            vec![
-                "-nodisp",
-                "-autoexit",
-                "-loglevel",
-                "quiet",
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ch_layout",
-                "stereo",
-                "-i",
-                "pipe:0",
-            ],
-        ),
-    ]
+            "/opt/homebrew/bin/mpv",
+            "/usr/local/bin/mpv",
+            "/Applications/mpv.app/Contents/MacOS/mpv",
+        ] {
+            out.push((bin, mpv_args("--audio-buffer=0.08", "--stream-buffer-size=16k")));
+        }
+        for bin in ["ffplay", "/opt/homebrew/bin/ffplay", "/usr/local/bin/ffplay"] {
+            out.push((bin, ffplay_args.clone()));
+        }
+    } else {
+        out.push(("mpv", mpv_args("--audio-buffer=0.025", "--stream-buffer-size=4k")));
+        out.push(("ffplay", ffplay_args));
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]

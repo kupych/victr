@@ -22,6 +22,8 @@ pub struct FrameInput {
     pub osd: Option<(u64, std::sync::Arc<Vec<u8>>)>,
     /// Optional 640x480 premultiplied RGBA8 pre-broadcast TV network bug ("DOG"), composited before NTSC/RF encoding.
     pub badge: Option<(u64, std::sync::Arc<Vec<u8>>)>,
+    /// GPU Quality / Performance tuner (`Auto`, `Low`, `Balanced`, `High`, `Ultra`).
+    pub quality: crate::settings::QualityMode,
     /// When true, center-crops widescreen input images/videos to fill the 4:3 CRT raster.
     pub crop_43: bool,
     pub clear_burn: bool,
@@ -180,11 +182,16 @@ impl SurfaceMode {
     }
 }
 
-/// Live swapchain & display HDR telemetry shown in the UI.
+/// Live swapchain, adapter & display HDR/performance telemetry shown in the UI.
 #[derive(Clone, Debug)]
 pub struct HdrStatus {
     pub backend: String,
     pub adapter_name: String,
+    pub device_type: String,
+    pub is_software: bool,
+    pub active_quality: crate::settings::QualityMode,
+    pub crt_internal_px: [u32; 2],
+    pub crt_window_px: [u32; 2],
     pub supported: bool,
     pub has_scrgb: bool,
     pub has_pq: bool,
@@ -199,6 +206,11 @@ impl Default for HdrStatus {
         Self {
             backend: "wgpu".into(),
             adapter_name: String::new(),
+            device_type: String::new(),
+            is_software: false,
+            active_quality: crate::settings::QualityMode::Ultra,
+            crt_internal_px: [0, 0],
+            crt_window_px: [0, 0],
             supported: false,
             has_scrgb: false,
             has_pq: false,
@@ -356,6 +368,11 @@ pub struct Gpu {
     prefer_pq: bool,
     backend_name: String,
     adapter_name: String,
+    device_type_kind: wgpu::DeviceType,
+    device_type_label: String,
+    active_quality: crate::settings::QualityMode,
+    crt_internal_px: [u32; 2],
+    crt_window_px: [u32; 2],
     reported_peak_nits: Option<f32>,
     reported_sdr_nits: Option<f32>,
     reported_edr_headroom: Option<f32>,
@@ -492,6 +509,15 @@ impl Gpu {
         prefer_pq: bool,
     ) -> Self {
         let info = adapter.get_info();
+        let device_type_kind = info.device_type;
+        let device_type_label = match device_type_kind {
+            wgpu::DeviceType::DiscreteGpu => "Discrete GPU",
+            wgpu::DeviceType::IntegratedGpu => "Integrated GPU",
+            wgpu::DeviceType::VirtualGpu => "Virtual GPU",
+            wgpu::DeviceType::Cpu => "CPU (Software)",
+            wgpu::DeviceType::Other => "GPU",
+        }
+        .to_string();
         let backend_name = match info.backend {
             wgpu::Backend::Vulkan => "Vulkan",
             wgpu::Backend::Dx12 => "DirectX 12",
@@ -846,6 +872,11 @@ impl Gpu {
             prefer_pq,
             backend_name,
             adapter_name: info.name,
+            device_type_kind,
+            device_type_label,
+            active_quality: crate::settings::QualityMode::Ultra,
+            crt_internal_px: [width, height],
+            crt_window_px: [width, height],
             reported_peak_nits: None,
             reported_sdr_nits: None,
             reported_edr_headroom: None,
@@ -865,6 +896,11 @@ impl Gpu {
         HdrStatus {
             backend: self.backend_name.clone(),
             adapter_name: self.adapter_name.clone(),
+            device_type: self.device_type_label.clone(),
+            is_software: self.device_type_kind == wgpu::DeviceType::Cpu,
+            active_quality: self.active_quality,
+            crt_internal_px: self.crt_internal_px,
+            crt_window_px: self.crt_window_px,
             supported: self.hdr_supported,
             has_scrgb: self.has_scrgb,
             has_pq: self.has_pq,
@@ -875,12 +911,35 @@ impl Gpu {
         }
     }
 
+    fn resolve_quality(&self, req: crate::settings::QualityMode, full_h: u32) -> crate::settings::QualityMode {
+        use crate::settings::QualityMode;
+        match req {
+            QualityMode::Auto => match self.device_type_kind {
+                wgpu::DeviceType::Cpu => QualityMode::Low,
+                wgpu::DeviceType::VirtualGpu => QualityMode::Balanced,
+                wgpu::DeviceType::IntegratedGpu => {
+                    if full_h > 1200 {
+                        QualityMode::High
+                    } else {
+                        QualityMode::Ultra
+                    }
+                }
+                wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::Other => QualityMode::Ultra,
+            },
+            other => other,
+        }
+    }
+
     pub fn want_hdr(&self) -> bool {
         self.want_hdr
     }
 
     pub fn prefer_pq(&self) -> bool {
         self.prefer_pq
+    }
+
+    pub fn telemetry(&self) -> (crate::settings::QualityMode, [u32; 2], [u32; 2]) {
+        (self.active_quality, self.crt_internal_px, self.crt_window_px)
     }
 
     pub fn surface_size(&self) -> (u32, u32) {
@@ -1042,10 +1101,17 @@ impl Gpu {
         self.uniform_staging[off..off + bytes.len()].copy_from_slice(bytes);
     }
 
-    fn build_uniforms(&self, fi: &FrameInput, crt_rect_px: [f32; 4], q_px: [f32; 2]) -> GpuUniforms {
+    fn build_uniforms(
+        &self,
+        fi: &FrameInput,
+        crt_rect_px: [f32; 4],
+        internal_px: [f32; 2],
+        q_px: [f32; 2],
+        fast_beam: bool,
+    ) -> GpuUniforms {
         let u = &fi.u;
-        let vw = crt_rect_px[2].max(4.0);
-        let vh = crt_rect_px[3].max(4.0);
+        let vw = internal_px[0].max(4.0);
+        let vh = internal_px[1].max(4.0);
         let tail_gain = if u.scan == 0 { 1.0 } else { 0.0 };
         let eye_k_eff = if fi.reset_trails {
             1.0
@@ -1080,7 +1146,7 @@ impl Gpu {
             tube1: [u.mask_strength, u.anti_moire, u.wire, u.purity],
             tube2: [u.purity_seed[0], u.purity_seed[1], u.burn_amt, u.sat],
             degauss_abl: [u.degauss[0], u.degauss[1], u.degauss[2], u.abl],
-            focus: [u.focus[0], u.focus[1], u.focus[2], 0.0],
+            focus: [u.focus[0], u.focus[1], u.focus[2], if fast_beam { 1.0 } else { 0.0 }],
             emission: [u.emission[0], u.emission[1], u.emission[2], 0.0],
             cutoff: [u.cutoff[0], u.cutoff[1], u.cutoff[2], 0.0],
             imax: [u.imax[0], u.imax[1], u.imax[2], 0.0],
@@ -1111,8 +1177,15 @@ impl Gpu {
         fi: &FrameInput,
         crt_rect_px: [f32; 4],
     ) {
-        let vw = (crt_rect_px[2].round() as u32).max(4);
-        let vh = (crt_rect_px[3].round() as u32).max(4);
+        let full_w = (crt_rect_px[2].round() as u32).max(4);
+        let full_h = (crt_rect_px[3].round() as u32).max(4);
+        let eff_quality = self.resolve_quality(fi.quality, full_h);
+        let (vw, vh, render_scale) = eff_quality.scale_dims(full_w, full_h);
+        let fast_beam = eff_quality.fast_beam();
+        let skip_blur = eff_quality.skip_blur() || (fi.u.diffuse <= 0.001 && fi.u.halation <= 0.001);
+        self.active_quality = eff_quality;
+        self.crt_internal_px = [vw, vh];
+        self.crt_window_px = [full_w, full_h];
 
         // Upload updated post-decoder TV OSD if active & changed.
         if let Some((id, rgba)) = &fi.osd {
@@ -1199,14 +1272,16 @@ impl Gpu {
         };
 
         // Populate all 6 dynamic uniform slots in one upload.
-        let base_u = self.build_uniforms(fi, crt_rect_px, q_px);
+        let base_u = self.build_uniforms(fi, crt_rect_px, [vw as f32, vh as f32], q_px, fast_beam);
         self.write_slot(0, &base_u);
 
+        let diff_sigma = (fi.u.diffuse_sigma_px * render_scale).max(0.3);
+        let hala_sigma = (fi.u.halation_sigma_px * render_scale).max(0.6);
         let blur_specs = [
-            ([1.0f32, 0.0f32], fi.u.diffuse_sigma_px),
-            ([0.0, 1.0], fi.u.diffuse_sigma_px),
-            ([1.0, 0.0], fi.u.halation_sigma_px),
-            ([0.0, 1.0], fi.u.halation_sigma_px),
+            ([1.0f32, 0.0f32], diff_sigma),
+            ([0.0, 1.0], diff_sigma),
+            ([1.0, 0.0], hala_sigma),
+            ([0.0, 1.0], hala_sigma),
         ];
         for (idx, (dir, sigma)) in blur_specs.into_iter().enumerate() {
             let mut bu = base_u;
@@ -1306,7 +1381,7 @@ impl Gpu {
                     let bg = self.make_tex_bg(device, &v.e[e_cur].view, &v.tail[cur].view, &self.dummy_view, &self.dummy_view);
                     self.run_pass(encoder, &v.tail[nxt].view, &self.p_tail, &bg, 0);
                 }
-                self.eye_and_glass(device, encoder, false);
+                self.eye_and_glass(device, encoder, false, skip_blur);
             }
         }
 
@@ -1323,24 +1398,26 @@ impl Gpu {
                 );
                 self.run_pass(encoder, &v.sc.view, &self.p_scan, &bg, 0);
             }
-            self.eye_and_glass(device, encoder, true);
+            self.eye_and_glass(device, encoder, true, skip_blur);
         }
 
         // 9. composite into linear HDR CRT target
         {
             let v = self.view.as_ref().unwrap();
+            let t1_v = if skip_blur { &self.dummy_view } else { &v.q[0].view };
+            let t2_v = if skip_blur { &self.dummy_view } else { &v.q[2].view };
             let bg = self.make_tex_bg(
                 device,
                 &v.eye[v.cur].view,
-                &v.q[0].view,
-                &v.q[2].view,
+                t1_v,
+                t2_v,
                 &self.dummy_view,
             );
             self.run_pass(encoder, &v.crt_out.view, &self.p_comp, &bg, 0);
         }
     }
 
-    fn eye_and_glass(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, use_scan: bool) {
+    fn eye_and_glass(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, use_scan: bool, skip_blur: bool) {
         let nxt = {
             let v = self.view.as_ref().unwrap();
             let cur = v.cur;
@@ -1352,15 +1429,17 @@ impl Gpu {
             let bg = self.make_tex_bg(device, e_view, t_view, &v.eye[cur].view, &self.dummy_view);
             self.run_pass(encoder, &v.eye[nxt].view, &self.p_eye, &bg, 0);
 
-            // quarter-res downsample
-            let bg = self.make_tex_bg(device, &v.eye[nxt].view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
-            self.run_pass(encoder, &v.q[0].view, &self.p_down, &bg, 0);
+            if !skip_blur {
+                // quarter-res downsample
+                let bg = self.make_tex_bg(device, &v.eye[nxt].view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, &v.q[0].view, &self.p_down, &bg, 0);
 
-            // 4-pass separable diffusion + halation blur (uniform slots 1..=4)
-            let blur_io = [(0usize, 1usize, 1usize), (1, 0, 2), (0, 1, 3), (1, 2, 4)];
-            for (from, to, slot) in blur_io {
-                let bg = self.make_tex_bg(device, &v.q[from].view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
-                self.run_pass(encoder, &v.q[to].view, &self.p_blur, &bg, slot);
+                // 4-pass separable diffusion + halation blur (uniform slots 1..=4)
+                let blur_io = [(0usize, 1usize, 1usize), (1, 0, 2), (0, 1, 3), (1, 2, 4)];
+                for (from, to, slot) in blur_io {
+                    let bg = self.make_tex_bg(device, &v.q[from].view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                    self.run_pass(encoder, &v.q[to].view, &self.p_blur, &bg, slot);
+                }
             }
             nxt
         };

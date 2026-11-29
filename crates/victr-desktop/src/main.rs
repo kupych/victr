@@ -368,6 +368,8 @@ impl Runtime {
         // 1. Run full linear HDR CRT physics pipeline
         self.gpu
             .render_crt(&self.device, &self.queue, &mut encoder, &out.fi, crt_rect_px);
+        let (aq, ipx, wpx) = self.gpu.telemetry();
+        self.app.sync_gpu_telemetry(aq, ipx, wpx);
 
         // 2. Render egui UI overlay into offscreen transparent Rgba8Unorm texture
         let extra_cmds = self.egui_renderer.update_buffers(

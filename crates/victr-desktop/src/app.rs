@@ -13,7 +13,7 @@ use crate::osd::TvOsd;
 use crate::plex::PlexManager;
 use crate::provider::{self, ActiveWatch, ArtworkImage, Channel, ChannelKind, MediaItem, TuneTarget};
 use crate::retro::{self, RetroManager, RetroPlayer};
-use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, PhosphorSet, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
+use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, PhosphorSet, QualityMode, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
 use crate::sim::Sim;
 use crate::splash::{SplashEvent, SplashState};
 use crate::teletext::{self, TeletextInfo, TeletextMode, TeletextRenderer};
@@ -944,6 +944,12 @@ impl CrtApp {
             }
         }
         self.hdr_status = status;
+    }
+
+    pub fn sync_gpu_telemetry(&mut self, active_quality: QualityMode, internal_px: [u32; 2], window_px: [u32; 2]) {
+        self.hdr_status.active_quality = active_quality;
+        self.hdr_status.crt_internal_px = internal_px;
+        self.hdr_status.crt_window_px = window_px;
     }
 
     pub fn prefer_pq(&self) -> bool {
@@ -5527,7 +5533,145 @@ impl CrtApp {
         self.osd.show_action(&format!("1:1 PIXEL {:.1}\"", inches));
     }
 
+    fn render_performance_controls(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("Performance & Hardware").strong())
+            .id_salt("perf_quality_section")
+            .default_open(true)
+            .show(ui, |ui| {
+                let mut q = self.app_cfg.quality_mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Quality");
+                    for mode in QualityMode::ALL {
+                        let lbl = if mode == QualityMode::Auto && q == QualityMode::Auto {
+                            format!("Auto ({})", self.hdr_status.active_quality.short_label())
+                        } else {
+                            mode.short_label().to_string()
+                        };
+                        if ui
+                            .selectable_label(q == mode, lbl)
+                            .on_hover_text(mode.description())
+                            .clicked()
+                        {
+                            q = mode;
+                        }
+                    }
+                });
+                if q != self.app_cfg.quality_mode {
+                    self.app_cfg.quality_mode = q;
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
+                let eff = if q == QualityMode::Auto { self.hdr_status.active_quality } else { q };
+                ui.label(RichText::new(eff.description()).weak().small());
+
+                if self.hdr_status.is_software {
+                    ui.label(
+                        RichText::new("⚠ Software GPU renderer active — Low quality is recommended; check graphics drivers.")
+                            .small()
+                            .color(Color32::from_rgb(246, 138, 108)),
+                    );
+                }
+
+                let hw = &self.sys_check.hw;
+                let gpu_name = if self.hdr_status.adapter_name.is_empty() {
+                    "Detecting GPU…"
+                } else {
+                    self.hdr_status.adapter_name.as_str()
+                };
+                let fps = self.fps.max(0.1);
+                let ms = 1000.0 / fps;
+                let [iw, ih] = self.hdr_status.crt_internal_px;
+                let [ww, wh] = self.hdr_status.crt_window_px;
+                let scale_pct = if wh > 0 { ((ih as f32 / wh as f32) * 100.0).round() as u32 } else { 100 };
+
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "GPU: {} ({} · {})",
+                        gpu_name, self.hdr_status.device_type, self.hdr_status.backend
+                    ))
+                    .monospace()
+                    .small()
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Mem: {} · {} · {} threads ({})",
+                        hw.ram_summary(),
+                        hw.vram_summary(),
+                        hw.cpu_cores,
+                        hw.os_arch
+                    ))
+                    .monospace()
+                    .small()
+                    .weak(),
+                );
+                if iw > 0 && ih > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "CRT: {iw}×{ih} ({scale_pct}% of {ww}×{wh}) · {fps:.1} FPS ({ms:.1} ms)"
+                        ))
+                        .monospace()
+                        .small()
+                        .color(if fps >= 50.0 {
+                            Color32::from_rgb(122, 232, 174)
+                        } else if fps >= 30.0 {
+                            Color32::from_rgb(244, 198, 102)
+                        } else {
+                            Color32::from_rgb(246, 118, 106)
+                        }),
+                    );
+                }
+            });
+    }
+
+    fn format_diagnostics_report(&self) -> String {
+        let hw = &self.sys_check.hw;
+        let fps = self.fps.max(0.1);
+        let [iw, ih] = self.hdr_status.crt_internal_px;
+        let [ww, wh] = self.hdr_status.crt_window_px;
+        let vid_backend = self
+            .player
+            .as_ref()
+            .map(|p| {
+                let g = p.shared.lock().unwrap();
+                format!("{} ({}, frames={})", g.backend, g.status, g.frame_no)
+            })
+            .unwrap_or_else(|| "idle".into());
+        let aud_status = self
+            .audio
+            .as_ref()
+            .map(|a| a.status.lock().unwrap().clone())
+            .unwrap_or_else(|| "none".into());
+        let mut out = format!(
+            "ViCTR Diagnostics\nOS/Arch: {}\nCPU threads: {}\nRAM: {}\nVRAM: {}\nGPU: {} ({} · {})\nOutput: {}\nQuality: {} (active: {})\nCRT internal: {}x{} (window {}x{})\nPerformance: {:.1} FPS ({:.1} ms)\nVideo player: {}\nAudio sink: {}\n",
+            hw.os_arch,
+            hw.cpu_cores,
+            hw.ram_summary(),
+            hw.vram_summary(),
+            self.hdr_status.adapter_name,
+            self.hdr_status.device_type,
+            self.hdr_status.backend,
+            self.hdr_status.summary(),
+            self.app_cfg.quality_mode.label(),
+            self.hdr_status.active_quality.label(),
+            iw,
+            ih,
+            ww,
+            wh,
+            fps,
+            1000.0 / fps,
+            vid_backend,
+            aud_status,
+        );
+        out.push_str("System checks:\n");
+        for it in &self.sys_check.items {
+            out.push_str(&format!("  - {}: {}\n", it.label, it.detail));
+        }
+        out
+    }
+
     fn picture_signal_controls(&mut self, ui: &mut egui::Ui) {
+        self.render_performance_controls(ui);
         let s = &mut self.s;
         egui::CollapsingHeader::new(RichText::new("Picture source").strong())
             .default_open(true)
@@ -5856,10 +6000,82 @@ impl CrtApp {
             .default_open(true)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Optional helper tools that power video playback, YouTube/web channels, retro cores, and sound.")
+                    RichText::new("Hardware telemetry & helper tools for video playback, YouTube/web channels, retro cores, and sound.")
                         .weak()
                         .small(),
                 );
+                ui.add_space(4.0);
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(30, 28, 25))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let hw = &self.sys_check.hw;
+                        let gpu_col = if self.hdr_status.is_software {
+                            Color32::from_rgb(246, 118, 106)
+                        } else {
+                            Color32::from_rgb(138, 224, 240)
+                        };
+                        let gpu_name = if self.hdr_status.adapter_name.is_empty() {
+                            "Detecting…"
+                        } else {
+                            self.hdr_status.adapter_name.as_str()
+                        };
+                        let fps = self.fps.max(0.1);
+                        let [iw, ih] = self.hdr_status.crt_internal_px;
+                        let [ww, wh] = self.hdr_status.crt_window_px;
+                        ui.label(
+                            RichText::new(format!(
+                                "GPU: {} ({} · {})",
+                                gpu_name, self.hdr_status.device_type, self.hdr_status.backend
+                            ))
+                            .monospace()
+                            .small()
+                            .color(gpu_col),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Memory: {} · {} · {} threads ({})",
+                                hw.ram_summary(),
+                                hw.vram_summary(),
+                                hw.cpu_cores,
+                                hw.os_arch
+                            ))
+                            .monospace()
+                            .small(),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Quality: {} (active: {}) · CRT {}×{} / {}×{} · {:.1} FPS ({:.1} ms)",
+                                self.app_cfg.quality_mode.short_label(),
+                                self.hdr_status.active_quality.short_label(),
+                                iw,
+                                ih,
+                                ww,
+                                wh,
+                                fps,
+                                1000.0 / fps
+                            ))
+                            .monospace()
+                            .small()
+                            .weak(),
+                        );
+                        if let Some(p) = &self.player {
+                            let g = p.shared.lock().unwrap();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Video: {} · {} ({} frames)",
+                                    g.backend, g.status, g.frame_no
+                                ))
+                                .monospace()
+                                .small()
+                                .weak(),
+                            );
+                        }
+                        if let Some(a) = &self.audio {
+                            let st = a.status.lock().unwrap().clone();
+                            ui.label(RichText::new(format!("Audio: {st}")).monospace().small().weak());
+                        }
+                    });
                 ui.add_space(4.0);
                 for it in &self.sys_check.items {
                     let col = match it.level {
@@ -5886,6 +6102,15 @@ impl CrtApp {
                         self.retro.rescan();
                         self.sys_check = crate::sys_check::SystemCheck::run(self.retro.cores.len());
                         self.sys_check_msg = "System check refreshed.".into();
+                    }
+                    if ui
+                        .small_button("Copy Diagnostics")
+                        .on_hover_text("Copy GPU, RAM, VRAM, FPS, video & audio status to clipboard for troubleshooting")
+                        .clicked()
+                    {
+                        let report = self.format_diagnostics_report();
+                        ui.ctx().copy_text(report);
+                        self.sys_check_msg = "Diagnostics copied to clipboard!".into();
                     }
                     if let Some(dir) = settings::config_dir() {
                         if ui
@@ -9062,6 +9287,7 @@ impl CrtApp {
                     fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
                 }
                 fi.osd = self.osd.render();
+                fi.quality = self.app_cfg.quality_mode;
                 if new_field {
                     fi.clear_burn = std::mem::take(&mut self.clear_burn);
                     fi.burn_now = std::mem::take(&mut self.burn_now);

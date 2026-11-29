@@ -1066,6 +1066,95 @@ fn default_startup_channel() -> u16 {
     2
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityMode {
+    /// Picks the optimal tier for the detected GPU class & display resolution.
+    #[default]
+    Auto,
+    /// Fastest: 540p CRT raster cap, fast beam kernel, skips glass bloom/halation blur passes.
+    Low,
+    /// Lightweight for older laptops & iGPUs: 768p CRT raster cap, fast beam kernel, full bloom.
+    Balanced,
+    /// Sharp & smooth on HiDPI/Retina/4K displays: 1080p CRT raster cap, full 90-tap beam, full bloom.
+    High,
+    /// Full native display resolution with full 90-tap beam physics and glass bloom/halation.
+    Ultra,
+}
+
+impl QualityMode {
+    pub const ALL: [QualityMode; 5] = [
+        QualityMode::Auto,
+        QualityMode::Low,
+        QualityMode::Balanced,
+        QualityMode::High,
+        QualityMode::Ultra,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            QualityMode::Auto => "Auto",
+            QualityMode::Low => "Low (Fastest)",
+            QualityMode::Balanced => "Balanced",
+            QualityMode::High => "High (1080p)",
+            QualityMode::Ultra => "Ultra (Native)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            QualityMode::Auto => "Auto",
+            QualityMode::Low => "Low",
+            QualityMode::Balanced => "Balanced",
+            QualityMode::High => "High",
+            QualityMode::Ultra => "Ultra",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            QualityMode::Auto => "Automatically tunes CRT render scale & shader load for your GPU.",
+            QualityMode::Low => "540p internal CRT raster, fast 3-tap beam, skips glass blur passes (best for software/weak GPUs).",
+            QualityMode::Balanced => "768p internal CRT raster, fast 3-tap beam, keeps glass bloom & halation.",
+            QualityMode::High => "Caps HiDPI/4K CRT raster at 1080p with full 90-tap beam physics & bloom.",
+            QualityMode::Ultra => "100% native display resolution, full 90-tap electron beam, full bloom & halation.",
+        }
+    }
+
+    /// Maximum internal CRT physics raster height for this resolved tier (`None` = native).
+    pub fn max_crt_height(self) -> Option<u32> {
+        match self {
+            QualityMode::Low => Some(540),
+            QualityMode::Balanced => Some(768),
+            QualityMode::High => Some(1080),
+            QualityMode::Ultra | QualityMode::Auto => None,
+        }
+    }
+
+    /// Uses the lighter 4-scanline × 3-tap Gaussian beam kernel (~2.5× faster `fs_beam`).
+    pub fn fast_beam(self) -> bool {
+        matches!(self, QualityMode::Low | QualityMode::Balanced)
+    }
+
+    /// Skips the 5 quarter-res glass diffusion & halation blur passes.
+    pub fn skip_blur(self) -> bool {
+        matches!(self, QualityMode::Low)
+    }
+
+    /// Scales `(full_w, full_h)` into `(internal_w, internal_h, scale_factor)` while preserving aspect ratio.
+    pub fn scale_dims(self, full_w: u32, full_h: u32) -> (u32, u32, f32) {
+        let fw = full_w.max(4);
+        let fh = full_h.max(4);
+        if let Some(cap_h) = self.max_crt_height() {
+            if fh > cap_h {
+                let scale = cap_h as f32 / fh as f32;
+                let sw = ((fw as f32 * scale).round() as u32).max(4);
+                return (sw, cap_h.max(4), scale);
+            }
+        }
+        (fw, fh, 1.0)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -1081,6 +1170,9 @@ pub struct AppConfig {
     /// Channel number to tune on boot when `startup_dest == StartupDestination::Channel`.
     #[serde(default = "default_startup_channel")]
     pub startup_channel: u16,
+    /// GPU Quality / Performance tuner (`Auto`, `Low`, `Balanced`, `High`, `Ultra`).
+    #[serde(default)]
+    pub quality_mode: QualityMode,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1103,6 +1195,7 @@ impl Default for AppConfig {
             start_fullscreen: false,
             startup_dest: StartupDestination::Guide,
             startup_channel: default_startup_channel(),
+            quality_mode: QualityMode::Auto,
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1236,6 +1329,7 @@ mod tests {
             start_fullscreen: true,
             startup_dest: StartupDestination::LastWatched,
             startup_channel: 36,
+            quality_mode: QualityMode::Balanced,
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1253,6 +1347,7 @@ mod tests {
         assert!(loaded.start_fullscreen);
         assert_eq!(loaded.startup_dest, StartupDestination::LastWatched);
         assert_eq!(loaded.startup_channel, 36);
+        assert_eq!(loaded.quality_mode, QualityMode::Balanced);
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1265,6 +1360,7 @@ mod tests {
             start_fullscreen: false,
             startup_dest: StartupDestination::Channel,
             startup_channel: 4,
+            quality_mode: QualityMode::Low,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),

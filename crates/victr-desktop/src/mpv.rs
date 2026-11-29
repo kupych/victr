@@ -358,8 +358,14 @@ mod dl {
         "libmpv.so",
         "libmpv.2.dylib",
         "libmpv.dylib",
+        "/opt/homebrew/lib/libmpv.2.dylib",
         "/opt/homebrew/lib/libmpv.dylib",
+        "/usr/local/lib/libmpv.2.dylib",
         "/usr/local/lib/libmpv.dylib",
+        "/Applications/mpv.app/Contents/Frameworks/libmpv.2.dylib",
+        "/Applications/mpv.app/Contents/Frameworks/libmpv.dylib",
+        "/opt/local/lib/libmpv.2.dylib",
+        "/opt/local/lib/libmpv.dylib",
     ];
 }
 
@@ -566,6 +572,10 @@ fn run_libmpv(
         let verbose_log = std::env::var_os("VICTR_MPV_LOG").is_some();
         let essentials = |set: &dyn Fn(&str, &str) -> c_int| {
             set("vo", "libmpv");
+            // Ensure CPU-readable frames for the libmpv software render context even when the
+            // user's mpv.conf sets `hwdec=videotoolbox` / `hwdec=auto` (zero-copy hwdec leaves
+            // `RP_API_TYPE="sw"` completely blank on macOS while audio keeps playing).
+            set("hwdec", "auto-copy");
             set("terminal", if verbose_log { "yes" } else { "no" });
             if verbose_log {
                 set("msg-level", "ao=v,ad=v,cplayer=v");
@@ -1038,7 +1048,17 @@ fn pipe_readable_bytes(fd: c_int) -> usize {
         0
     }
 }
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn pipe_readable_bytes(fd: c_int) -> usize {
+    // FIONREAD = _IOR('f', 127, int) = 0x4004667f on macOS/BSD.
+    let mut avail: c_int = 0;
+    if unsafe { ioctl(fd, 0x4004_667f, &mut avail as *mut c_int) } == 0 && avail > 0 {
+        avail as usize
+    } else {
+        0
+    }
+}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn pipe_readable_bytes(_fd: c_int) -> usize {
     0
 }
@@ -1100,10 +1120,10 @@ fn fd_reader(_fd: c_int) -> std::io::Empty {
 // ------------------------------------------------------------------ fallback: mpv command
 
 /// Where the `mpv` program lives.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Route {
-    /// Next to us (normal desktop use).
-    Local,
+    /// Next to us (normal desktop use — stores resolved binary path, e.g. `/opt/homebrew/bin/mpv` on macOS).
+    Local(String),
     /// On the host system while running inside a Flatpak sandbox: started with
     /// `flatpak-spawn --host`. Pictures and sound still come back through pipes.
     Host,
@@ -1119,10 +1139,23 @@ fn quiet_ok(mut c: Command) -> bool {
 }
 
 fn find_route() -> Option<Route> {
-    let mut local = Command::new("mpv");
-    local.arg("--version");
-    if quiet_ok(local) {
-        return Some(Route::Local);
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "mpv",
+            "/opt/homebrew/bin/mpv",
+            "/usr/local/bin/mpv",
+            "/Applications/mpv.app/Contents/MacOS/mpv",
+            "/opt/local/bin/mpv",
+        ]
+    } else {
+        &["mpv"]
+    };
+    for &bin in candidates {
+        let mut local = Command::new(bin);
+        local.arg("--version");
+        if quiet_ok(local) {
+            return Some(Route::Local(bin.to_string()));
+        }
     }
     if std::path::Path::new("/.flatpak-info").exists() {
         let mut host = Command::new("flatpak-spawn");
@@ -1134,9 +1167,25 @@ fn find_route() -> Option<Route> {
     None
 }
 
-fn mpv_command(route: Route) -> Command {
+fn find_ffmpeg() -> Option<&'static str> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["ffmpeg", "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/local/bin/ffmpeg"]
+    } else {
+        &["ffmpeg"]
+    };
+    for &bin in candidates {
+        let mut c = Command::new(bin);
+        c.arg("-version");
+        if quiet_ok(c) {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn mpv_command(route: &Route) -> Command {
     match route {
-        Route::Local => Command::new("mpv"),
+        Route::Local(bin) => Command::new(bin),
         Route::Host => {
             let mut c = Command::new("flatpak-spawn");
             // --watch-bus: the host mpv exits if we do
@@ -1172,12 +1221,42 @@ fn kill_child(c: &mut Option<Child>) {
 
 const FPS: f64 = 60000.0 / 1001.0;
 
-fn spawn_video(route: Route, src: &str, start: f64, crop: bool, user_config: bool) -> std::io::Result<Child> {
+fn spawn_video(route: &Route, src: &str, start: f64, crop: bool, user_config: bool) -> std::io::Result<Child> {
     let fit = if crop {
         format!("scale={FW}:{FH}:force_original_aspect_ratio=increase,crop={FW}:{FH}")
     } else {
         format!("scale={FW}:{FH}:force_original_aspect_ratio=decrease,pad={FW}:{FH}:-1:-1")
     };
+    // Prefer `ffmpeg` for raw RGBA video piping when available locally (modern mpv 0.38+
+    // builds on macOS/Homebrew often drop or break `--of=rawvideo --o=-`).
+    if matches!(route, Route::Local(_)) {
+        if let Some(ff) = find_ffmpeg() {
+            let mut c = Command::new(ff);
+            c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+            if start > 0.05 {
+                c.args(["-ss", &format!("{start:.3}")]);
+            }
+            c.args([
+                "-i",
+                src,
+                "-an",
+                "-sn",
+                "-vf",
+                &format!("{fit},fps=60000/1001,format=rgba"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            if let Ok(child) = c.spawn() {
+                return Ok(child);
+            }
+        }
+    }
     let mut c = mpv_command(route);
     c.arg(src);
     if !user_config {
@@ -1186,6 +1265,7 @@ fn spawn_video(route: Route, src: &str, start: f64, crop: bool, user_config: boo
     c.arg("--really-quiet")
         .arg("--no-terminal")
         .arg("--no-audio")
+        .arg("--hwdec=no")
         .arg(format!("--start={start}"))
         // one picture per TV field (59.94 per second)
         .arg(format!("--vf=lavfi=[{fit},fps=60000/1001,format=rgba]"))
@@ -1198,7 +1278,7 @@ fn spawn_video(route: Route, src: &str, start: f64, crop: bool, user_config: boo
         .spawn()
 }
 
-fn spawn_audio(route: Route, src: &str, start: f64, volume: f64, user_config: bool, audio: &Audio) -> Option<Child> {
+fn spawn_audio(route: &Route, src: &str, start: f64, volume: f64, user_config: bool, audio: &Audio) -> Option<Child> {
     let mut c = mpv_command(route);
     c.arg(src);
     if !user_config {
@@ -1276,15 +1356,15 @@ fn run_cli(
                 Ok(Cmd::Stop) | Err(_) => return Ok(()),
             }
         }
-        let mut video = Some(spawn_video(route, src, start, crop, user_config).map_err(|e| format!("Couldn't start mpv: {e}"))?);
+        let mut video = Some(spawn_video(&route, src, start, crop, user_config).map_err(|e| format!("Couldn't start mpv: {e}"))?);
         audio.clear();
-        let mut audio_p = spawn_audio(route, src, start, volume, user_config, audio);
+        let mut audio_p = spawn_audio(&route, src, start, volume, user_config, audio);
         let mut out = video.as_mut().unwrap().stdout.take().unwrap();
         {
             let mut s = sh.lock().unwrap();
-            s.backend = match (route, audio.ring.is_some()) {
-                (Route::Local, true) => "mpv program, sound through the TV",
-                (Route::Local, false) => "mpv program",
+            s.backend = match (&route, audio.ring.is_some()) {
+                (Route::Local(_), true) => "mpv program, sound through the TV",
+                (Route::Local(_), false) => "mpv program",
                 (Route::Host, true) => "your system's mpv (from the sandbox), sound through the TV",
                 (Route::Host, false) => "your system's mpv (from the sandbox)",
             };
@@ -1418,7 +1498,7 @@ mod tests {
         let ring = AudioRing::new();
         let session = ring.begin_session();
         let audio = Audio::new(Some(ring.clone()), session, Arc::new(AtomicBool::new(false)));
-        let mut child = spawn_audio(route, "av://lavfi:sine=frequency=440:duration=2", 0.0, 100.0, false, &audio);
+        let mut child = spawn_audio(&route, "av://lavfi:sine=frequency=440:duration=2", 0.0, 100.0, false, &audio);
         assert!(child.is_some(), "mpv should start");
         let t = Instant::now();
         let mut got = 0;
