@@ -271,6 +271,11 @@ pub struct Processor {
     gain: f32,
     was_on: bool,
     last_degauss_t: f32,
+    last_cs_t: f32,
+    last_whack_t: f32,
+    dg_local: f32,
+    cs_local: f32,
+    whack_local: f32,
     crackle: f32,
     spark_env_l: f32,
     spark_env_r: f32,
@@ -308,6 +313,11 @@ impl Processor {
             gain: 0.0,
             was_on: false,
             last_degauss_t: 10.0,
+            last_cs_t: 10.0,
+            last_whack_t: 10.0,
+            dg_local: 10.0,
+            cs_local: 10.0,
+            whack_local: 10.0,
             crackle: 0.0,
             spark_env_l: 0.0,
             spark_env_r: 0.0,
@@ -374,20 +384,51 @@ impl Processor {
             self.inited = true;
             self.was_on = p.power_on;
             self.last_degauss_t = p.degauss_t;
-            if p.power_on && p.degauss_t < 0.08 {
+            self.last_cs_t = p.channel_switch_t;
+            self.last_whack_t = p.whack_t;
+            if p.power_on && p.degauss_t >= 0.0 && p.degauss_t < 0.08 {
                 self.crackle = 0.85;
+                self.dg_local = p.degauss_t;
+            }
+            if p.channel_switch_t >= 0.0 && p.channel_switch_t < 0.05 {
+                self.cs_local = p.channel_switch_t;
+            }
+            if p.whack_t >= 0.0 && p.whack_t < 0.05 {
+                self.whack_local = p.whack_t;
             }
         } else {
-            // Static electricity discharge/charge crackle on power switch or fresh degauss
+            // Static electricity discharge/charge crackle on power switch or fresh degauss.
+            // Advance one-shot chassis events (degauss, tuner click, whack) on our own
+            // sample-accurate timers so pre-filling the OS audio pipe on startup or running
+            // multiple audio blocks per UI frame never loops `t = 0` into a loud buzz/tone.
             if p.power_on != self.was_on {
                 self.was_on = p.power_on;
                 self.crackle = 1.0;
             }
-            if p.degauss_t < self.last_degauss_t - 0.05 || (p.degauss_t < 0.05 && self.last_degauss_t > 0.2) {
+            if p.degauss_t >= 0.0
+                && (p.degauss_t < self.last_degauss_t - 0.05
+                    || (p.degauss_t < 0.05 && self.last_degauss_t > 0.2))
+            {
                 self.crackle = self.crackle.max(0.75);
+                self.dg_local = p.degauss_t;
+            }
+            if p.channel_switch_t >= 0.0
+                && (p.channel_switch_t < self.last_cs_t - 0.03
+                    || (p.channel_switch_t < 0.04 && self.last_cs_t > 0.15))
+            {
+                self.cs_local = p.channel_switch_t;
+            }
+            if p.whack_t >= 0.0
+                && (p.whack_t < self.last_whack_t - 0.03
+                    || (p.whack_t < 0.04 && self.last_whack_t > 0.15))
+            {
+                self.whack_local = p.whack_t;
             }
             self.last_degauss_t = p.degauss_t;
+            self.last_cs_t = p.channel_switch_t;
+            self.last_whack_t = p.whack_t;
         }
+        let inv_rate = 1.0 / RATE;
 
         let mut b = ring.buf.lock().unwrap();
         for i in 0..n {
@@ -525,14 +566,12 @@ impl Processor {
                 r = st;
             }
             // Brief RF static burst when snapping to a new cable channel
-            if p.channel_switch_t >= 0.0 && p.channel_switch_t < 0.25 {
-                let ct = p.channel_switch_t + i as f32 / RATE;
-                if ct < 0.25 {
-                    let env = (1.0 - ct / 0.25).powi(2);
-                    let burst = self.noise() * 0.30 * env;
-                    l = l * (1.0 - 0.75 * env) + burst;
-                    r = r * (1.0 - 0.75 * env) + burst;
-                }
+            if self.cs_local < 0.25 {
+                let ct = self.cs_local;
+                let env = (1.0 - ct / 0.25).powi(2);
+                let burst = self.noise() * 0.30 * env;
+                l = l * (1.0 - 0.75 * env) + burst;
+                r = r * (1.0 - 0.75 * env) + burst;
             }
 
             // ---- TV amplifier and cabinet speaker
@@ -560,45 +599,46 @@ impl Processor {
             if p.power_on && p.warm > 0.1 {
                 chassis_c += p.whine * (0.004 + 0.006 * p.age) * (std::f32::consts::TAU * 15734.26 * t).sin();
             }
-            // degauss coil: loud 60 Hz buzz (120 Hz force ripple) + initial relay/coil thump,
+            // degauss coil: 60 Hz buzz (120 Hz force ripple) + initial relay/coil thump,
             // decaying along the same PTC thermistor envelope as the visual warp.
-            if p.degauss_t >= 0.0 && p.degauss_t < 2.5 {
-                let dg = p.degauss_t + i as f32 / RATE;
+            if self.dg_local < 2.5 {
+                let dg = self.dg_local;
                 let rise = (dg / 0.02).min(1.0);
                 let ptc = 1.0 / (1.0 + (dg / 0.36).powf(2.6));
                 let a = rise * ptc * (-dg / 1.15).exp();
                 let buzz = (std::f32::consts::TAU * 60.0 * t).sin().abs() - 0.63;
                 let harm = 0.25 * (std::f32::consts::TAU * 120.0 * t).sin();
-                chassis_c += 0.36 * a * (buzz + harm);
+                chassis_c += 0.22 * a * (buzz + harm);
                 if dg < 0.075 {
                     let k = 1.0 - dg / 0.075;
-                    chassis_c += 0.42 * k * k * (std::f32::consts::TAU * 48.0 * dg).sin();
+                    chassis_c += 0.24 * k * k * (std::f32::consts::TAU * 48.0 * dg).sin();
                 }
+                self.dg_local = (self.dg_local + inv_rate).min(10.0);
             }
             // Crisp electronic/mechanical tuner click on channel change
-            if p.channel_switch_t >= 0.0 && p.channel_switch_t < 0.020 {
-                let ct = p.channel_switch_t + i as f32 / RATE;
-                if ct < 0.018 {
-                    let k = 1.0 - ct / 0.018;
-                    chassis_c += 0.34 * k * k * (std::f32::consts::TAU * 880.0 * ct).sin();
-                }
+            if self.cs_local < 0.018 {
+                let ct = self.cs_local;
+                let k = 1.0 - ct / 0.018;
+                chassis_c += 0.26 * k * k * (std::f32::consts::TAU * 880.0 * ct).sin();
+            }
+            if self.cs_local < 10.0 {
+                self.cs_local = (self.cs_local + inv_rate).min(10.0);
             }
             // Percussive maintenance: hollow walnut CRT cabinet THWACK + internal chassis rattle
-            if p.whack_t >= 0.0 && p.whack_t < 0.16 {
-                let wt = p.whack_t + i as f32 / RATE;
-                if wt < 0.15 {
-                    let body = (-wt * 26.0).exp()
-                        * (0.58 * (std::f32::consts::TAU * 108.0 * wt).sin()
-                            + 0.34 * (std::f32::consts::TAU * 172.0 * wt).sin());
-                    let slap = if wt < 0.018 {
-                        let k = 1.0 - wt / 0.018;
-                        k * k * (0.45 * self.noise() + 0.35 * (std::f32::consts::TAU * 390.0 * wt).sin())
-                    } else {
-                        0.0
-                    };
-                    let rattle = (-wt * 38.0).exp() * 0.14 * self.noise() * (std::f32::consts::TAU * 62.0 * wt).sin();
-                    chassis_c += 0.72 * (body + slap + rattle);
-                }
+            if self.whack_local < 0.15 {
+                let wt = self.whack_local;
+                let body = (-wt * 26.0).exp()
+                    * (0.58 * (std::f32::consts::TAU * 108.0 * wt).sin()
+                        + 0.34 * (std::f32::consts::TAU * 172.0 * wt).sin());
+                let slap = if wt < 0.018 {
+                    let k = 1.0 - wt / 0.018;
+                    k * k * (0.45 * self.noise() + 0.35 * (std::f32::consts::TAU * 390.0 * wt).sin())
+                } else {
+                    0.0
+                };
+                let rattle = (-wt * 38.0).exp() * 0.14 * self.noise() * (std::f32::consts::TAU * 62.0 * wt).sin();
+                chassis_c += 0.68 * (body + slap + rattle);
+                self.whack_local = (self.whack_local + inv_rate).min(10.0);
             }
             // Subtle high-voltage electrostatic faceplate crackle on power switch / degauss:
             // delicate high-passed micro-sparks & soft corona fizz across the glass.
@@ -775,4 +815,27 @@ mod tests {
         assert_eq!(ring.len(), 0);
     }
 
+    #[test]
+    fn frozen_degauss_timer_does_not_loop_startup_tone() {
+        let ring = AudioRing::new();
+        let mut proc = Processor::new();
+        let mut out = vec![0i16; BLOCK * 2];
+        // Simulate startup pipe pre-fill where UI hasn't stepped `degauss_t` past 0.0 yet
+        let p = AudioParams {
+            whine: 0.0,
+            degauss_t: 0.0,
+            power_on: true,
+            warm: 0.0,
+            ..Default::default()
+        };
+        // Advance ~3 seconds worth of blocks with frozen `p.degauss_t == 0.0`
+        for _ in 0..560 {
+            proc.process(&p, &ring, &mut out);
+        }
+        let tail_rms = (out.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+        assert!(
+            tail_rms < 0.005,
+            "frozen degauss_t must decay cleanly instead of looping a loud startup tone (tail_rms={tail_rms})"
+        );
+    }
 }

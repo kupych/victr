@@ -81,6 +81,7 @@ pub struct MpvBootstrap {
     tx: Sender<BootstrapEvent>,
     rx: Receiver<BootstrapEvent>,
     pub auto_attempted: bool,
+    card_frame_no: u64,
 }
 
 impl MpvBootstrap {
@@ -93,6 +94,7 @@ impl MpvBootstrap {
             tx,
             rx,
             auto_attempted: false,
+            card_frame_no: 0,
         }
     }
 
@@ -163,6 +165,229 @@ impl MpvBootstrap {
             None
         }
     }
+
+    /// Renders a 640×480 SMPTE color-bars broadcast standby test card with a live
+    /// installation message and progress bar for display directly through the CRT pipeline.
+    pub fn render_install_card(&mut self, anim_t: f32) -> (u64, Arc<(usize, usize, Vec<u8>)>) {
+        let (stage_line, frac, detail_line) = match &self.state {
+            BootstrapState::Checking => (
+                "LOCATING VIDEO ENGINE PACKAGE...".to_string(),
+                None,
+                "CONTACTING RELEASE SERVER".to_string(),
+            ),
+            BootstrapState::Downloading { source } => {
+                let done = self.download_done.load(Ordering::Relaxed);
+                let total = self.download_total.load(Ordering::Relaxed);
+                let frac = if total > 0 {
+                    Some((done as f32 / total as f32).clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                let pct = frac.map(|f| format!("{:3.0}%  ", f * 100.0)).unwrap_or_default();
+                let mb = if total > 0 {
+                    format!(
+                        "{pct}{:.1} / {:.1} MB",
+                        done as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!("{:.1} MB DOWNLOADED", done as f64 / 1_048_576.0)
+                };
+                let short_src: String = source.chars().take(42).collect();
+                (format!("DOWNLOADING: {}", short_src.to_ascii_uppercase()), frac, mb)
+            }
+            BootstrapState::Installing { detail } => {
+                let short: String = detail.chars().take(44).collect();
+                (
+                    short.to_ascii_uppercase(),
+                    None,
+                    "UNPACKING & VERIFYING RUNTIME".to_string(),
+                )
+            }
+            _ => (
+                "PREPARING VIDEO ENGINE...".to_string(),
+                None,
+                "PLEASE WAIT".to_string(),
+            ),
+        };
+        let rgba = build_smpte_standby_rgba(&stage_line, &detail_line, frac, anim_t);
+        self.card_frame_no = self.card_frame_no.wrapping_add(1);
+        let id = 0x5000_0000_0000_0000 | self.card_frame_no;
+        (id, Arc::new((640, 480, rgba)))
+    }
+}
+
+fn draw_centered(
+    canvas: &mut victr_core::osd::Canvas,
+    y: i32,
+    text: &str,
+    sx: i32,
+    sy: i32,
+    fg: [u8; 4],
+    shadow: Option<[u8; 4]>,
+) {
+    let w = text.chars().count() as i32 * 8 * sx;
+    let x = ((canvas.w as i32 - w) / 2).max(16);
+    canvas.draw_text(x, y, text, sx, sy, fg, shadow);
+}
+
+fn build_smpte_standby_rgba(stage: &str, detail: &str, frac: Option<f32>, anim_t: f32) -> Vec<u8> {
+    const W: usize = 640;
+    const H: usize = 480;
+    let mut canvas = victr_core::osd::Canvas::new(W, H);
+
+    // 1. Authentic SMPTE-1978 75% vertical color bars (top 67%: y = 0..320)
+    const TOP_BARS: [[u8; 4]; 7] = [
+        [191, 191, 191, 255], // 75% White
+        [191, 191, 0, 255],   // Yellow
+        [0, 191, 191, 255],   // Cyan
+        [0, 191, 0, 255],     // Green
+        [191, 0, 191, 255],   // Magenta
+        [191, 0, 0, 255],     // Red
+        [0, 0, 191, 255],     // Blue
+    ];
+    // Reverse blue/magenta/cyan castellations (y = 320..360)
+    const MID_BARS: [[u8; 4]; 7] = [
+        [0, 0, 191, 255],     // Blue
+        [16, 16, 16, 255],    // Black
+        [191, 0, 191, 255],   // Magenta
+        [16, 16, 16, 255],    // Black
+        [0, 191, 191, 255],   // Cyan
+        [16, 16, 16, 255],    // Black
+        [191, 191, 191, 255], // 75% White
+    ];
+    for i in 0..7 {
+        let x0 = (i * W / 7) as i32;
+        let x1 = ((i + 1) * W / 7) as i32;
+        canvas.fill_rect(x0, 0, x1 - x0, 320, TOP_BARS[i]);
+        canvas.fill_rect(x0, 320, x1 - x0, 40, MID_BARS[i]);
+    }
+    // Bottom SMPTE ramp + PLUGE (y = 360..480)
+    let bot_w = W as i32;
+    let b1 = bot_w * 5 / 28;
+    let b2 = bot_w * 10 / 28;
+    let b3 = bot_w * 15 / 28;
+    let b4 = bot_w * 20 / 28;
+    let p1 = bot_w * 21 / 28;
+    let p2 = bot_w * 22 / 28;
+    let p3 = bot_w * 23 / 28;
+    canvas.fill_rect(0, 360, b1, 120, [0, 33, 76, 255]);        // -I
+    canvas.fill_rect(b1, 360, b2 - b1, 120, [242, 242, 242, 255]); // 100% White
+    canvas.fill_rect(b2, 360, b3 - b2, 120, [50, 0, 106, 255]);    // +Q
+    canvas.fill_rect(b3, 360, b4 - b3, 120, [16, 16, 16, 255]);    // Black
+    canvas.fill_rect(b4, 360, p1 - b4, 120, [8, 8, 8, 255]);       // Super-black
+    canvas.fill_rect(p1, 360, p2 - p1, 120, [16, 16, 16, 255]);    // Black
+    canvas.fill_rect(p2, 360, p3 - p2, 120, [29, 29, 29, 255]);    // +4% PLUGE
+    canvas.fill_rect(p3, 360, bot_w - p3, 120, [16, 16, 16, 255]); // Black
+
+    // 2. Centered 1990s cable-headend standby slate card (title-safe inset)
+    let cx = 64;
+    let cy = 128;
+    let cw = 512;
+    let ch = 224;
+    // Drop shadow
+    canvas.fill_rect(cx + 6, cy + 6, cw, ch, [6, 8, 14, 255]);
+    // Dark broadcast slate background
+    canvas.fill_rect(cx, cy, cw, ch, [14, 18, 30, 255]);
+    canvas.stroke_rect(cx, cy, cw, ch, 3, [232, 236, 246, 255]);
+    canvas.stroke_rect(cx + 6, cy + 6, cw - 12, ch - 12, 1, [88, 124, 178, 255]);
+
+    // Top header band
+    canvas.fill_rect(cx + 8, cy + 8, cw - 16, 44, [24, 46, 112, 255]);
+    let shadow = Some([6, 8, 16, 255]);
+    draw_centered(
+        &mut canvas,
+        cy + 22,
+        "PLEASE STAND BY",
+        2,
+        2,
+        [255, 222, 92, 255],
+        shadow,
+    );
+
+    draw_centered(
+        &mut canvas,
+        cy + 68,
+        "INSTALLING VIDEO ENGINE (LIBMPV)",
+        1,
+        2,
+        [244, 248, 255, 255],
+        shadow,
+    );
+
+    draw_centered(
+        &mut canvas,
+        cy + 96,
+        stage,
+        1,
+        2,
+        [152, 224, 255, 255],
+        shadow,
+    );
+
+    // 3. Retro segmented broadcast progress bar
+    let bx = cx + 36;
+    let by = cy + 128;
+    let bw = cw - 72;
+    let bh = 26;
+    canvas.fill_rect(bx, by, bw, bh, [8, 11, 20, 255]);
+    canvas.stroke_rect(bx, by, bw, bh, 2, [196, 212, 238, 255]);
+
+    let inner_x = bx + 4;
+    let inner_y = by + 4;
+    let inner_w = bw - 8;
+    let inner_h = bh - 8;
+    const SEGMENTS: i32 = 24;
+    let seg_w = inner_w / SEGMENTS;
+    if let Some(f) = frac {
+        let filled = ((f * SEGMENTS as f32).round() as i32).clamp(0, SEGMENTS);
+        for s in 0..filled {
+            let sx = inner_x + s * seg_w;
+            let col = if s < SEGMENTS * 2 / 3 {
+                [64, 226, 164, 255]
+            } else {
+                [96, 236, 255, 255]
+            };
+            canvas.fill_rect(sx + 1, inner_y, (seg_w - 3).max(2), inner_h, col);
+        }
+    } else {
+        // Indeterminate smooth broadcast scanner pulse
+        let phase = (anim_t * 1.15).fract();
+        let center = (phase * (SEGMENTS + 6) as f32) - 3.0;
+        for s in 0..SEGMENTS {
+            let dist = (s as f32 - center).abs();
+            if dist < 3.2 {
+                let col = if dist < 1.2 {
+                    [255, 224, 96, 255]
+                } else {
+                    [92, 188, 248, 255]
+                };
+                let sx = inner_x + s * seg_w;
+                canvas.fill_rect(sx + 1, inner_y, (seg_w - 3).max(2), inner_h, col);
+            }
+        }
+    }
+
+    draw_centered(
+        &mut canvas,
+        cy + 164,
+        detail,
+        1,
+        2,
+        [226, 234, 246, 255],
+        shadow,
+    );
+    draw_centered(
+        &mut canvas,
+        cy + 192,
+        "VIDEO WILL START AUTOMATICALLY WHEN READY",
+        1,
+        2,
+        [176, 190, 212, 255],
+        shadow,
+    );
+
+    canvas.rgba
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -633,5 +858,20 @@ mod tests {
         assert_eq!(name, "mpv-dev-x86_64-20260101.7z");
         assert_eq!(url, "https://example/base.7z");
         assert_eq!(size, 200);
+    }
+
+    #[test]
+    fn smpte_install_card_renders_640x480_with_progress() {
+        let mut b = MpvBootstrap::new();
+        b.state = BootstrapState::Downloading {
+            source: "ViCTR v0.5.1".into(),
+        };
+        b.download_done.store(15 * 1_048_576, Ordering::Relaxed);
+        b.download_total.store(30 * 1_048_576, Ordering::Relaxed);
+        let (id1, img1) = b.render_install_card(0.25);
+        let (id2, img2) = b.render_install_card(0.5);
+        assert_ne!(id1, id2);
+        assert_eq!((img1.0, img1.1, img1.2.len()), (640, 480, 640 * 480 * 4));
+        assert_eq!((img2.0, img2.1, img2.2.len()), (640, 480, 640 * 480 * 4));
     }
 }

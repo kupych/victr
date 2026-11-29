@@ -640,18 +640,28 @@ fn run_libmpv(
         if o.start > 0.0 {
             opt("start", &format!("{:.3}", o.start));
         }
-        // Route the decoded sound into our TV sound path through a pipe.
-        let pcm_pipe = if audio.ring.is_some() { make_pipe() } else { None };
+        // Route decoded sound into our TV sound DSP pipe on Linux (where `pacat`/`pw-cat`/`aplay`
+        // drain continuously and `F_SETPIPE_SZ` expands the pipe to 512 KiB).
+        // On macOS, kernel pipes are capped at 16 KiB and `AudioEngine` falls back to a second
+        // `mpv --demuxer=rawaudio` process whose 16 KiB reads starve the 45 ms ring and stall
+        // `ao=pcm` (making both video jumpy/slow and audio stutter). Let `libmpv` output directly
+        // to native CoreAudio on macOS (matching native WASAPI on Windows).
+        let pcm_pipe = if cfg!(target_os = "linux") && audio.ring.is_some() {
+            make_pipe()
+        } else {
+            None
+        };
         // Settings the TV needs no matter what the person's config says. They are
         // applied before start-up and again afterwards, because mpv.conf is read
         // during start-up and could override them (e.g. vo=gpu or a custom ao).
         let verbose_log = std::env::var_os("VICTR_MPV_LOG").is_some();
         let essentials = |set: &dyn Fn(&str, &str) -> c_int| {
             set("vo", "libmpv");
-            // Ensure CPU-readable frames for the libmpv software render context even when the
-            // user's mpv.conf sets `hwdec=videotoolbox` / `hwdec=auto` (zero-copy hwdec leaves
-            // `RP_API_TYPE="sw"` completely blank on macOS while audio keeps playing).
-            set("hwdec", "auto-copy");
+            // Ensure CPU-readable frames for the libmpv software render context.
+            // On macOS, `hwdec=no` avoids VideoToolbox GPU->CPU copyback stalls (and Apple Silicon
+            // decodes 480p-1080p in <1 ms on CPU); on other platforms `auto-copy` overrides zero-copy
+            // user mpv.conf settings that would otherwise leave `RP_API_TYPE="sw"` blank.
+            set("hwdec", if cfg!(target_os = "macos") { "no" } else { "auto-copy" });
             set("terminal", if verbose_log { "yes" } else { "no" });
             if verbose_log {
                 set("msg-level", "ao=v,ad=v,cplayer=v");
@@ -964,15 +974,10 @@ fn run_libmpv(
                     last_poll_pos = p;
                 }
 
-                // Track prolonged silent playback while video is actively advancing:
-                // catches mpv's `delaying audio start X vs Y` state where `avsync` reports 0.00
-                // even though `audio-pts` is 30-60s ahead of `video-pts`.
-                // Note: with the 512 KiB audio pipe, ao_pcm's initial 65536-sample burst drains
-                // smoothly at 192 KB/s with zero silence (`bytes_delta > 0` on every tick), while
-                // `audio-pts` temporarily leads `pos` by ~1.4s. Therefore we NEVER trigger recovery
-                // while PCM bytes are actively flowing, and we only clear `stall_recoveries` after
-                // 4 seconds of continuous healthy audio (preventing any recovery loop).
-                if !is_paused && !shuttle_active && !is_seeking {
+                // Track prolonged silent playback while video is actively advancing (PCM pipe only —
+                // when `libmpv` outputs directly to CoreAudio/WASAPI, `audio.bytes_in` is unused
+                // and must NEVER trigger phantom seek/reload recovery loops!).
+                if pcm_pipe.is_some() && !is_paused && !shuttle_active && !is_seeking {
                     if bytes_delta > 0 {
                         silent_play_since = None;
                         let h0 = healthy_audio_since.get_or_insert_with(Instant::now);
@@ -991,17 +996,18 @@ fn run_libmpv(
                 }
 
                 let silent_ms = silent_play_since.map_or(0, |t0| t0.elapsed().as_millis());
-                let apts_runaway = bytes_delta == 0
+                let apts_runaway = pcm_pipe.is_some()
+                    && bytes_delta == 0
                     && silent_ms >= 900
                     && pos.is_some()
                     && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
-                let prolonged_silence = silent_ms >= 1800;
-                let severe_desync = bytes_delta == 0 && silent_ms >= 900 && avsync.abs() > 3.5;
+                let prolonged_silence = pcm_pipe.is_some() && silent_ms >= 1800;
+                let severe_desync = pcm_pipe.is_some() && bytes_delta == 0 && silent_ms >= 900 && avsync.abs() > 3.5;
 
                 let is_seekable = !is_live_http && get_flag("seekable").unwrap_or(true);
                 // Only resync on unpause if audio-pts genuinely ran far away (> 3.5s) on a seekable file;
                 // normal early pauses during ao_pcm's 1.36s burst resume cleanly from the kernel pipe.
-                if was_paused && !is_paused && !shuttle_active {
+                if pcm_pipe.is_some() && was_paused && !is_paused && !shuttle_active {
                     let far_drift = is_seekable && pos.is_some() && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
                     if far_drift && last_resync.elapsed() > Duration::from_secs(2) {
                         audio.drain_pipe();
@@ -1366,7 +1372,7 @@ fn spawn_audio(route: &Route, src: &str, start: f64, volume: f64, user_config: b
         .arg(format!("--start={start}"))
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    if cfg!(unix) && audio.ring.is_some() {
+    if cfg!(target_os = "linux") && audio.ring.is_some() {
         c.args([
             "--ao=pcm",
             "--ao-pcm-file=/dev/stdout",

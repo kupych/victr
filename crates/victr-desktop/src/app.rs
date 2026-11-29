@@ -4970,7 +4970,7 @@ impl CrtApp {
         }
         let ring = self.audio.as_ref().and_then(|a| a.active_ring());
         let opts = StartOpts {
-            volume: (self.s.volume * 100.0) as f64,
+            volume: if self.muted || !self.s.sound { 0.0 } else { (self.s.volume * 100.0) as f64 },
             crop: self.crop,
             start,
             user_config: self.use_my_mpv,
@@ -5425,7 +5425,10 @@ impl CrtApp {
         p.channel_switch_t = self.sim.channel_switch_t;
         p.whack_t = self.sim.whack_t;
         p.splash_static = if self.splash.is_static() || tuning_static { 1.0 } else { 0.0 };
-        p.test_tone = s.test_tone && s.pattern == Pattern::ColorBars && !self.splash.is_active();
+        p.test_tone = s.test_tone
+            && s.pattern == Pattern::ColorBars
+            && !self.splash.is_active()
+            && !self.mpv_bootstrap.is_busy();
         let (c_sig_drop, c_noise, c_ghost, c_track, c_warble, c_hum, c_ripple) = self.sim.chaos_audio_offsets();
         let (ch_ft, ch_tr) = self.sim.channel_aft_offsets();
         p.rf = s.input == Input::Rf;
@@ -5458,15 +5461,24 @@ impl CrtApp {
         let status = self.audio.as_ref().map(|a| a.status.lock().unwrap().clone()).unwrap_or_default();
         let s = &mut self.s;
         let player = &self.player;
+        let muted = self.muted;
         egui::CollapsingHeader::new(RichText::new("Sound").strong())
             .default_open(true)
             .show(ui, |ui| {
-                ui.checkbox(&mut s.sound, "Sound on").on_hover_text(
-                    "The sound goes through the same signal path as the picture: antenna static, tuning, hum, tape wear, and the TV's own speaker.",
-                );
+                if ui
+                    .checkbox(&mut s.sound, "Sound on")
+                    .on_hover_text(
+                        "The sound goes through the same signal path as the picture: antenna static, tuning, hum, tape wear, and the TV's own speaker.",
+                    )
+                    .changed()
+                {
+                    if let Some(p) = player {
+                        p.volume(if s.sound && !muted { (s.volume * 100.0) as f64 } else { 0.0 });
+                    }
+                }
                 if sl(ui, &mut s.volume, 0.0..=1.0, "Volume", "").changed() {
                     if let Some(p) = player {
-                        p.volume((s.volume * 100.0) as f64);
+                        p.volume(if s.sound && !muted { (s.volume * 100.0) as f64 } else { 0.0 });
                     }
                 }
                 ui.checkbox(&mut s.tv_speaker, "Through the TV's speaker")
@@ -8276,7 +8288,9 @@ impl CrtApp {
                 }
             }
         }
-        if self.updater.is_busy() || self.mpv_bootstrap.is_busy() {
+        if self.mpv_bootstrap.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.updater.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
         self.idle_inhibitor.set_active(want_inhibit);
@@ -9426,13 +9440,17 @@ impl CrtApp {
                 } else {
                     self.sim.advance(real_dt as f64) || self.frames < 2
                 };
+                let show_mpv_install_card = self.mpv_bootstrap.is_busy()
+                    && self.web_player.is_none()
+                    && self.retro_player.is_none()
+                    && self.capture_player.is_none();
                 let mut fi = if new_field {
-                    // Authentic 1990s Prevue Cable Guide broadcast: always output 480i while the
-                    // Guide / Item Picker is open so listing text stays crisp even on 240p presets.
-                    if self.guide.active && !self.s.interlaced {
-                        let mut guide_s = self.s.clone();
-                        guide_s.interlaced = true;
-                        self.sim.field(&guide_s, view, real_dt)
+                    // Authentic 1990s Prevue Cable Guide & standby test card broadcast: always output
+                    // 480i while open so text stays crisp even on 240p presets.
+                    if (self.guide.active || show_mpv_install_card) && !self.s.interlaced {
+                        let mut hi_s = self.s.clone();
+                        hi_s.interlaced = true;
+                        self.sim.field(&hi_s, view, real_dt)
                     } else {
                         self.sim.field(&self.s, view, real_dt)
                     }
@@ -9472,7 +9490,9 @@ impl CrtApp {
                 }
                 fi.badge = None;
                 if self.splash.is_active() {
-                    let hint = if self.splash_waiting_for_sources() {
+                    let hint = if self.mpv_bootstrap.is_busy() {
+                        Some("INSTALLING VIDEO ENGINE...")
+                    } else if self.splash_waiting_for_sources() {
                         match self.app_cfg.startup_dest {
                             StartupDestination::LastWatched => Some("TUNING LAST WATCHED..."),
                             StartupDestination::Channel => Some("TUNING STARTUP CHANNEL..."),
@@ -9482,6 +9502,10 @@ impl CrtApp {
                         None
                     };
                     fi.image = Some(self.splash.render(hint));
+                    fi.u.pattern = Pattern::Image.id();
+                } else if show_mpv_install_card {
+                    let anim_t = self.fs_since.elapsed().as_secs_f32();
+                    fi.image = Some(self.mpv_bootstrap.render_install_card(anim_t));
                     fi.u.pattern = Pattern::Image.id();
                 } else if self.guide.active && self.has_channels() {
                     // Ensure episodes for all visible rows & artwork for the highlighted channel are fetched

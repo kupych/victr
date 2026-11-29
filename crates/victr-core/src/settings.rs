@@ -454,7 +454,7 @@ impl Default for Settings {
             hdr_peak_nits: 1000.0,
             hdr_ui_nits: 160.0,
 
-            rolling_scan: true,
+            rolling_scan: false,
             slow_mo: 1.0,
             decay_ms: 0.25,
             scan_exposure: 1.0,

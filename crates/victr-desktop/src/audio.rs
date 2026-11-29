@@ -190,11 +190,23 @@ fn run_output(
         *status.lock().unwrap() = format!("Sound out through {cmd}");
         sink_state.store(SINK_READY, Ordering::Release);
         let mut written = 0usize;
+        let block_dur = Duration::from_secs_f64(BLOCK as f64 / RATE as f64);
+        let mut next_tick = Instant::now();
+        let pace_output = !cfg!(target_os = "linux");
         let ok = loop {
             if stop.load(Ordering::SeqCst) {
                 let _ = child.kill();
                 sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
                 return;
+            }
+            if pace_output {
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else if now.duration_since(next_tick) > Duration::from_millis(80) {
+                    next_tick = now;
+                }
+                next_tick += block_dur;
             }
             let p = params.lock().unwrap().clone();
             proc.process(&p, &ring, &mut buf);
