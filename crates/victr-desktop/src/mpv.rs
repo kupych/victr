@@ -1034,7 +1034,7 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
     #[cfg(target_os = "linux")]
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
 }
 

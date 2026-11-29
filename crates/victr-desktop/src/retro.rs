@@ -2364,7 +2364,10 @@ mod hw_gl {
     use super::HwRenderRequest;
     use std::ffi::{c_char, c_void};
 
-    pub struct HwGlContext;
+    pub struct HwGlContext {
+        pub fbo_w: u32,
+        pub fbo_h: u32,
+    }
 
     pub fn is_available() -> bool {
         false
