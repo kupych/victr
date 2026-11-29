@@ -17,6 +17,7 @@ use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, Phosph
 use crate::sim::Sim;
 use crate::splash::{SplashEvent, SplashState};
 use crate::teletext::{self, TeletextInfo, TeletextMode, TeletextRenderer};
+use crate::updater::{self, UpdateManager, UpdateState};
 use crate::web_channel::{self, WebPlayer};
 use egui::{Color32, RichText, Slider};
 use std::path::PathBuf;
@@ -474,6 +475,7 @@ pub struct CrtApp {
     remote_rect: Option<egui::Rect>,
     sys_check: crate::sys_check::SystemCheck,
     sys_check_msg: String,
+    updater: UpdateManager,
     ch_mgr: ChannelManagerUi,
     ui_gamepad: retro::LinuxGamepad,
     gp_prev_mask: u32,
@@ -879,6 +881,7 @@ impl CrtApp {
             remote_rect: None,
             sys_check: crate::sys_check::SystemCheck::default(),
             sys_check_msg: String::new(),
+            updater: UpdateManager::new(),
             ch_mgr: ChannelManagerUi::default(),
             ui_gamepad: retro::LinuxGamepad::new(String::new()),
             gp_prev_mask: 0,
@@ -897,6 +900,10 @@ impl CrtApp {
             last_pointer_move: std::time::Instant::now(),
         };
         app.sys_check = crate::sys_check::SystemCheck::run(app.retro.cores.len());
+        updater::cleanup_old_exe();
+        if !screenshot_mode {
+            app.updater.check_now(true);
+        }
         if !app.retro.cfg.gamepad_device.is_empty() {
             app.ui_gamepad.set_selected(app.retro.cfg.gamepad_device.clone());
         }
@@ -6137,10 +6144,182 @@ impl CrtApp {
             });
     }
 
+    fn render_update_controls(&mut self, ui: &mut egui::Ui, compact_banner: bool) {
+        let mut do_check = false;
+        let mut do_install: Option<updater::ReleaseInfo> = None;
+        let mut do_relaunch: Option<PathBuf> = None;
+
+        match self.updater.state.clone() {
+            UpdateState::Idle => {
+                if !compact_banner {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Version {}", updater::current_version()))
+                                .monospace()
+                                .small(),
+                        );
+                        if ui.small_button("Check for Updates").clicked() {
+                            do_check = true;
+                        }
+                    });
+                }
+            }
+            UpdateState::Checking => {
+                if !compact_banner {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking GitHub Releases…").small().weak());
+                    });
+                }
+            }
+            UpdateState::UpToDate { latest } => {
+                if !compact_banner {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Up to date ({} · latest {})",
+                                updater::current_version(),
+                                latest
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(122, 232, 174)),
+                        );
+                        if ui.small_button("Check again").clicked() {
+                            do_check = true;
+                        }
+                    });
+                }
+            }
+            UpdateState::Available(info) => {
+                let mb = if info.asset_size > 0 {
+                    format!(" ({:.1} MB)", info.asset_size as f64 / (1024.0 * 1024.0))
+                } else {
+                    String::new()
+                };
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(30, 44, 34))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Update available: {} -> {}{}",
+                                    updater::current_version(),
+                                    info.tag,
+                                    mb
+                                ))
+                                .strong()
+                                .small()
+                                .color(Color32::from_rgb(138, 240, 178)),
+                            );
+                            if ui
+                                .button(
+                                    RichText::new("Download & Install")
+                                        .strong()
+                                        .color(Color32::from_rgb(138, 240, 178)),
+                                )
+                                .clicked()
+                            {
+                                do_install = Some(info.clone());
+                            }
+                        });
+                        if !compact_banner && !info.notes.is_empty() {
+                            let preview: String = info.notes.chars().take(280).collect();
+                            ui.label(RichText::new(preview).weak().small());
+                        }
+                    });
+            }
+            UpdateState::Downloading { tag } => {
+                let (done, total) = self.updater.progress_fraction().unwrap_or((0, 0));
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(30, 36, 44))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        let txt = if total > 0 {
+                            format!(
+                                "Downloading {tag}… {:.1} / {:.1} MB",
+                                done as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0)
+                            )
+                        } else {
+                            format!("Downloading {tag}… {:.1} MB", done as f64 / (1024.0 * 1024.0))
+                        };
+                        ui.label(RichText::new(txt).small());
+                        if total > 0 {
+                            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).show_percentage());
+                        }
+                    });
+            }
+            UpdateState::Installing { tag } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Verifying SHA-256 & installing {tag}…"))
+                            .small()
+                            .color(Color32::from_rgb(245, 206, 120)),
+                    );
+                });
+            }
+            UpdateState::Installed { tag, exe_path } => {
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(28, 48, 36))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Updated to {tag}!"))
+                                    .strong()
+                                    .small()
+                                    .color(Color32::from_rgb(138, 240, 178)),
+                            );
+                            if ui
+                                .button(
+                                    RichText::new("Restart ViCTR Now")
+                                        .strong()
+                                        .color(Color32::from_rgb(138, 240, 178)),
+                                )
+                                .clicked()
+                            {
+                                do_relaunch = Some(exe_path);
+                            }
+                        });
+                    });
+            }
+            UpdateState::Error(err) => {
+                if !compact_banner {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&err).small().color(Color32::from_rgb(246, 128, 114)));
+                        if ui.small_button("Retry").clicked() {
+                            do_check = true;
+                        }
+                    });
+                }
+            }
+        }
+
+        if do_check {
+            self.updater.check_now(false);
+        }
+        if let Some(info) = do_install {
+            self.updater.start_install(info);
+        }
+        if let Some(exe) = do_relaunch {
+            match updater::relaunch(&exe) {
+                Ok(()) => self.pending_close = true,
+                Err(e) => self.about_msg = e,
+            }
+        }
+    }
+
     fn about_controls(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new(RichText::new("About ViCTR").strong())
-            .default_open(false)
+        let update_active = !matches!(self.updater.state, UpdateState::Idle | UpdateState::UpToDate { .. });
+        egui::CollapsingHeader::new(RichText::new(format!("About & Updates ({})", updater::current_version())).strong())
+            .id_salt("about_and_updates_section")
+            .default_open(update_active)
             .show(ui, |ui| {
+                self.render_update_controls(ui, false);
+                ui.separator();
                 ui.label(
                     RichText::new(
                         "ViCTR (Virtual CRT Television Receiver) is an open-source, physics-based CRT simulator modeling the analog NTSC signal chain, electron optics, phosphor persistence, rolling scan, and audio path.",
@@ -6678,6 +6857,7 @@ impl CrtApp {
                     }
                 });
                 ui.separator();
+                self.render_update_controls(ui, true);
 
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_tab_scroll", self.settings_tab as u8))
@@ -7972,6 +8152,15 @@ impl CrtApp {
         let want_inhibit = self.screenshot.is_none()
             && self.sim.power_on
             && (video_active || retro_active || web_playing || capture_active || recent_gamepad);
+        if let Some(new_tag) = self.updater.poll() {
+            self.status_toast = Some((
+                format!("ViCTR {new_tag} available — open Settings -> About to update"),
+                std::time::Instant::now(),
+            ));
+        }
+        if self.updater.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
         self.idle_inhibitor.set_active(want_inhibit);
         if let Some(rp) = &self.retro_player {
             if !self.guide.active && !ctx.egui_wants_keyboard_input() && !self.save_preset_open {

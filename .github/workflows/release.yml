@@ -65,7 +65,13 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          VICTR_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Ad-hoc sign macOS binary
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - "target/${{ matrix.target }}/release/${{ matrix.bin }}"
 
       - name: Package Unix archive
         if: matrix.archive == 'tar.gz'

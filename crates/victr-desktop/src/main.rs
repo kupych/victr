@@ -19,6 +19,7 @@ mod mpv;
 mod plex;
 mod retro;
 mod sys_check;
+mod updater;
 mod web_channel;
 
 use crate::app::CrtApp;
