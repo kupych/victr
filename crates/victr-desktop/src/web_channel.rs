@@ -456,6 +456,10 @@ fn run_web_channel(
         "--hide-scrollbars",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-component-extensions-with-background-pages",
+        "--disable-default-apps",
+        "--disable-sync",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -813,12 +817,27 @@ fn fetch_page_ws_url(port: u16, stop: &Arc<AtomicBool>) -> Result<String, String
         }
         if let Ok(resp) = agent.get(&url).call() {
             if let Ok(list) = resp.into_json::<Vec<serde_json::Value>>() {
-                if let Some(ws) = list
-                    .iter()
-                    .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-                    .and_then(|t| t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()))
-                {
-                    return Ok(ws.to_string());
+                let mut fallback_ws: Option<String> = None;
+                for t in &list {
+                    if t.get("type").and_then(|v| v.as_str()) != Some("page") {
+                        continue;
+                    }
+                    let Some(ws) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let page_url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    if !page_url.starts_with("chrome://")
+                        && !page_url.starts_with("chrome-extension://")
+                        && !page_url.starts_with("devtools://")
+                    {
+                        return Ok(ws.to_string());
+                    }
+                    if fallback_ws.is_none() {
+                        fallback_ws = Some(ws.to_string());
+                    }
+                }
+                if let Some(ws) = fallback_ws {
+                    return Ok(ws);
                 }
             }
         }
@@ -847,7 +866,10 @@ impl WsConn {
     fn connect(host_port: &str, path: &str) -> Result<Self, String> {
         let mut stream =
             TcpStream::connect(host_port).map_err(|e| format!("CDP socket connect failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(8)));
+        // Use a generous timeout during the HTTP 101 WebSocket upgrade handshake;
+        // Chromium's main thread can take >50 ms to answer while booting a heavy page
+        // (e.g. weatherstar.dev) before we drop down to the 8 ms low-latency frame loop.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
         let req = format!(
@@ -864,25 +886,35 @@ impl WsConn {
 
         let mut hdr = Vec::with_capacity(512);
         let mut tmp = [0u8; 512];
+        let deadline = Instant::now() + Duration::from_secs(5);
         let header_end = loop {
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| format!("CDP handshake read failed: {e}"))?;
-            if n == 0 {
-                return Err("CDP closed during handshake.".into());
-            }
-            hdr.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            if hdr.len() > 16384 {
-                return Err("CDP handshake header too large.".into());
+            match stream.read(&mut tmp) {
+                Ok(0) => return Err("CDP closed during handshake.".into()),
+                Ok(n) => {
+                    hdr.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    if hdr.len() > 16384 {
+                        return Err("CDP handshake header too large.".into());
+                    }
+                }
+                Err(e)
+                    if (e.kind() == std::io::ErrorKind::Interrupted
+                        || e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut)
+                        && Instant::now() < deadline =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("CDP handshake read failed: {e}")),
             }
         };
         let status_line = String::from_utf8_lossy(&hdr[..header_end]);
         if !status_line.contains("101") {
             return Err(format!("CDP WebSocket upgrade rejected: {}", status_line.lines().next().unwrap_or("")));
         }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(8)));
         let leftover = hdr[header_end..].to_vec();
         Ok(Self { stream, buf: leftover })
     }
