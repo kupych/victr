@@ -1064,7 +1064,11 @@ impl ChannelsFileManager {
         self.file_exists = true;
         self.last_mtime = meta.modified().ok();
         match load_config_from(&path) {
-            Ok(cfg) => {
+            Ok(mut cfg) => {
+                if migrate_retired_starter_urls(&mut cfg) {
+                    let _ = save_config_to(&path, &cfg);
+                    self.last_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                }
                 self.cfg = cfg;
                 self.ensure_web_galleries();
                 self.channels = build_inline_channels_with_galleries(
@@ -1104,6 +1108,20 @@ impl ChannelsFileManager {
         self.status = format!("{n_ch} channels, {n_ov} overrides, {n_tp} type profiles");
         Ok(())
     }
+}
+
+/// Replaces retired starter-pack stream URLs in existing user `channels.json` files
+/// (e.g. legacy NHK Akamai CDN URL retired in favor of `media-tyo.hls.nhkworld.jp`).
+pub(crate) fn migrate_retired_starter_urls(cfg: &mut ChannelsFileConfig) -> bool {
+    const NHK_NEW_URL: &str = "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8";
+    let mut changed = false;
+    for ch in &mut cfg.channels {
+        if ch.stream_url.to_ascii_lowercase().contains("nhkwlive-ojp.akamaized.net") {
+            ch.stream_url = NHK_NEW_URL.to_string();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Curated pack of free, legal, always-on starter channels so a brand-new install
@@ -1734,5 +1752,16 @@ mod tests {
         assert!(built.iter().any(|c| c.callsign == "WS4K" && c.number == 36));
         assert!(built.iter().any(|c| c.callsign == "PICO8" && c.number == 70));
         assert!(built.iter().any(|c| c.callsign == "PZLS" && c.number == 71));
+
+        // Legacy NHK Akamai CDN URL auto-migrates to media-tyo.hls.nhkworld.jp
+        let mut legacy = cfg;
+        legacy.channels.iter_mut().find(|c| c.id == "nhk-world-live").unwrap().stream_url =
+            "https://nhkwlive-ojp.akamaized.net/hls/live/2003459/nhkwlive-ojp-en/index.m3u8".into();
+        assert!(migrate_retired_starter_urls(&mut legacy));
+        assert_eq!(
+            legacy.channels.iter().find(|c| c.id == "nhk-world-live").unwrap().stream_url,
+            "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"
+        );
+        assert!(!migrate_retired_starter_urls(&mut legacy));
     }
 }

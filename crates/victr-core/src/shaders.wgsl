@@ -1229,8 +1229,8 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     let r = U.crt_rect;
     var crt_lin = vec3<f32>(0.0);
     if pos.x >= r.x && pos.y >= r.y && pos.x < r.x + r.z && pos.y < r.y + r.w {
-        let crt_px = vec2<i32>(pos - r.xy);
-        crt_lin = textureLoad(t0, crt_px, 0).rgb;
+        let crt_uv = (pos - r.xy) / max(r.zw, vec2<f32>(1.0));
+        crt_lin = textureSampleLevel(t0, s_linear, crt_uv, 0.0).rgb;
     }
 
     // Premultiplied sRGB egui UI overlay
