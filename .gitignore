@@ -4,6 +4,7 @@
 /.cargo/config.toml
 /shots
 /web/pkg
+/web/onvictr-extension.zip
 /*.desktop
 mpv-shot*.jpg
 mpv-shot*.png

@@ -20,6 +20,17 @@ if command -v wasm-opt >/dev/null 2>&1; then
   wasm-opt -Oz "$OUT_DIR/victr_web_bg.wasm" -o "$OUT_DIR/victr_web_bg.wasm"
 fi
 
+echo "==> Packaging browser extension -> $SCRIPT_DIR/onvictr-extension.zip ..."
+python3 - "$SCRIPT_DIR/extension" "$SCRIPT_DIR/onvictr-extension.zip" <<'PY'
+import pathlib, sys, zipfile
+src = pathlib.Path(sys.argv[1])
+dst = pathlib.Path(sys.argv[2])
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for p in sorted(src.rglob("*")):
+        if p.is_file():
+            zf.write(p, f"onvictr-extension/{p.relative_to(src)}")
+PY
+
 echo "==> Bundle size:"
 ls -lh "$OUT_DIR/victr_web_bg.wasm" "$OUT_DIR/victr_web.js"
 if command -v gzip >/dev/null 2>&1; then

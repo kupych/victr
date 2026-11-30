@@ -110,6 +110,8 @@ struct WebChannelDef {
     live: Option<bool>,
     #[serde(default)]
     items: Vec<WebMediaItemDef>,
+    #[serde(default)]
+    badge: Option<victr_core::badge::NetworkBadge>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -215,6 +217,8 @@ pub struct VictrWeb {
     current_channel: Option<u16>,
     active_item_id: Option<String>,
     now_playing_label: Option<String>,
+    badge_cache: Option<(String, u64, Arc<Vec<u8>>)>,
+    badge_next_id: u64,
 
     zoom: f32,
     pan: [f32; 2],
@@ -345,7 +349,7 @@ fn build_channels_from_defs(defs: &[WebChannelDef]) -> Vec<Channel> {
             artwork_id: String::new(),
             channel_type: ch_type,
             profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
-            badge: None,
+            badge: def.badge.clone(),
             kind: ch_kind,
         });
     }
@@ -459,6 +463,8 @@ impl VictrWeb {
             current_channel: None,
             active_item_id: None,
             now_playing_label: None,
+            badge_cache: None,
+            badge_next_id: 1,
             zoom: 1.0,
             pan: [0.0, 0.0],
             crop_43: false,
@@ -1361,6 +1367,27 @@ impl VictrWeb {
             .process_f32(&self.audio_params, &self.audio_ring, &mut out_l[..n], &mut out_r[..n]);
     }
 
+    fn current_active_badge(&mut self) -> Option<(u64, Arc<Vec<u8>>)> {
+        let ch_num = self.current_channel?;
+        let ch = self.lineup.iter().find(|c| c.number == ch_num)?;
+        let badge = ch.badge.as_ref()?.clone();
+        if badge.opacity <= 0.001 {
+            return None;
+        }
+        let callsign = ch.callsign.clone();
+        let key = badge.cache_key(&callsign);
+        if let Some((cached_key, id, buf)) = &self.badge_cache {
+            if cached_key == &key {
+                return Some((*id, buf.clone()));
+            }
+        }
+        let rgba = Arc::new(victr_core::badge::render_text_badge(&badge, &callsign));
+        let id = self.badge_next_id;
+        self.badge_next_id = self.badge_next_id.wrapping_add(1).max(1);
+        self.badge_cache = Some((key, id, rgba.clone()));
+        Some((id, rgba))
+    }
+
     fn sync_audio_params(&mut self) {
         let s = &self.s;
         let sim = &self.sim;
@@ -1507,6 +1534,11 @@ impl VictrWeb {
             fi.u.pattern = Pattern::Video.id();
         }
         fi.image = override_image;
+        fi.badge = if !showing_overlay && self.s.pattern == Pattern::Video {
+            self.current_active_badge()
+        } else {
+            None
+        };
         fi.osd = self.osd.render();
         fi.crop_43 = self.crop_43 && !showing_overlay;
         fi.clear_burn = std::mem::take(&mut self.clear_burn);

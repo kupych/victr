@@ -11,12 +11,120 @@ const RELEASES_LATEST_URL = `https://github.com/${GITHUB_REPO}/releases/latest`;
 
 const DEFAULT_LINEUP = [
   {
+    number: 4,
+    id: "cbs-news-live",
+    name: "CBS News 24/7",
+    callsign: "CBSN",
+    kind: "live",
+    group: "Live News",
+    profile: "Late-90s aperture-grille TV",
+    badge: { text: "CBSN", style: "glass", corner: "bottom_right" },
+    now_title: "24/7 Live US News",
+    overview: "Live US news broadcast showcasing crisp late-90s aperture-grille phosphor definition.",
+    stream_url: "https://cbsn-us.cbsnstream.cbsnews.com/out/v1/55a8648e8f134e82a470f83d562deeca/master.m3u8",
+  },
+  {
+    number: 7,
+    id: "bloomberg-tv-live",
+    name: "Bloomberg TV",
+    callsign: "BLMBG",
+    kind: "live",
+    group: "Live News",
+    profile: "Studio broadcast monitor",
+    badge: { text: "LIVE", style: "pill", corner: "top_right" },
+    now_title: "Markets & Business Live",
+    overview: "Dense financial tickers & chyrons on a razor-sharp studio PVM broadcast monitor.",
+    stream_url: "https://www.bloomberg.com/media-manifest/streams/us.m3u8",
+  },
+  {
+    number: 12,
+    id: "open-cinema-anthology",
+    name: "Open Cinema Anthology",
+    callsign: "OPEN",
+    kind: "series",
+    group: "Movies & Shorts",
+    profile: "Late-90s aperture-grille TV",
+    badge: { text: "OPEN", style: "classic", corner: "bottom_right" },
+    now_title: "Multi-Item Feature Reel (Press E)",
+    overview: "Curated Creative Commons open films — press E to browse episodes, W to mark watched, * to favorite, N for next.",
+    items: [
+      {
+        id: "open-bbb",
+        title: "Big Buck Bunny (Blender Open Movie)",
+        season: 1,
+        episode: 1,
+        runtime_secs: 596,
+        overview: "Blender Foundation open-source animated short showcasing vivid phosphor color & bloom.",
+        stream_url: "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+      },
+      {
+        id: "open-tos",
+        title: "Tears of Steel (Sci-Fi Short)",
+        season: 1,
+        episode: 2,
+        runtime_secs: 734,
+        overview: "Live-action & VFX sci-fi short from Blender Institute in Amsterdam.",
+        stream_url: "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8",
+      },
+      {
+        id: "open-montage",
+        title: "Action Broadcast Reel",
+        season: 1,
+        episode: 3,
+        runtime_secs: 420,
+        overview: "Fast-cut broadcast montage demonstrating CRT motion clarity & phosphor decay.",
+        stream_url: "https://test-streams.mux.dev/dai-discontinuity-deltatre/manifest.m3u8",
+      },
+    ],
+  },
+  {
+    number: 24,
+    id: "vhs-scifi-tape",
+    name: "Late-Night VHS Sci-Fi",
+    callsign: "VHS",
+    kind: "live",
+    group: "VHS & Retro",
+    profile: "Worn VHS rental",
+    badge: { text: "VHS", style: "brackets", corner: "bottom_right" },
+    now_title: "Tears of Steel (Worn Tape)",
+    overview: "Showcases helical-scan VHS chroma smearing, oxide dropouts, tracking jitter & linear mono tape audio.",
+    stream_url: "https://test-streams.mux.dev/tos_ismc/main.m3u8",
+  },
+  {
+    number: 31,
+    id: "midnight-horror-1968",
+    name: "Midnight Horror (RF)",
+    callsign: "HORR",
+    kind: "live",
+    group: "VHS & Retro",
+    profile: "Weak rural antenna",
+    badge: { text: "CH 31", style: "classic", corner: "bottom_right" },
+    now_title: "Night of the Living Dead (1968)",
+    overview: "Public-domain 1968 B&W horror classic received over a snowy weak VHF rabbit-ears antenna with FM hiss.",
+    stream_url: "https://upload.wikimedia.org/wikipedia/commons/b/bb/Night_of_the_Living_Dead_%281968_film%29.webm",
+  },
+  {
+    number: 44,
+    id: "red-bull-tv-live",
+    name: "Red Bull TV",
+    callsign: "RBTV",
+    kind: "live",
+    group: "Sports & Action",
+    profile: "Retro console on a home TV",
+    badge: { text: "RBTV", style: "neon", corner: "bottom_right" },
+    now_title: "Live Action & Motorsport",
+    overview: "High-motion outdoor sports & events through curved consumer slot-mask glass.",
+    stream_url: "https://rbmn-live.akamaized.net/hls/live/590964/BoRB-AT/master.m3u8",
+  },
+  {
     number: 80,
     id: "nhk-world-live",
     name: "NHK World-Japan",
     callsign: "NHK",
     kind: "live",
     group: "Public Broadcast",
+    profile: "Late-90s aperture-grille TV",
+    badge: { text: "NHK", style: "glass", corner: "top_right" },
     now_title: "24/7 Live Broadcast",
     overview: "Third-party public broadcast stream from Japan — news, documentaries, and culture.",
     stream_url: "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8",
@@ -28,9 +136,47 @@ const DEFAULT_LINEUP = [
     callsign: "DW",
     kind: "live",
     group: "Public Broadcast",
+    profile: "Late-90s aperture-grille TV",
     now_title: "24/7 International News",
     overview: "Third-party English international news and documentary stream from Deutsche Welle.",
     stream_url: "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8",
+  },
+  {
+    number: 82,
+    id: "france24-en-live",
+    name: "France 24 English",
+    callsign: "FR24",
+    kind: "live",
+    group: "Public Broadcast",
+    profile: "Retro console on a home TV",
+    now_title: "24/7 International News",
+    overview: "Live English global news broadcast from Paris.",
+    stream_url: "https://dash3.antik.sk/live/test_france24_eng/playlist.m3u8",
+  },
+  {
+    number: 83,
+    id: "al-jazeera-en-live",
+    name: "Al Jazeera English",
+    callsign: "AJE",
+    kind: "live",
+    group: "Public Broadcast",
+    profile: "Late-90s aperture-grille TV",
+    now_title: "24/7 World News",
+    overview: "Live international English news and current affairs stream.",
+    stream_url: "https://live-hls-apps-aje-fa.getaj.net/AJE/index.m3u8",
+  },
+  {
+    number: 99,
+    id: "broadcast-test-feed",
+    name: "Broadcast Calibration",
+    callsign: "TEST",
+    kind: "live",
+    group: "Engineering",
+    profile: "Studio broadcast monitor",
+    badge: { text: "CAL", style: "pill", corner: "top_left" },
+    now_title: "BipBop Timecode & Sync",
+    overview: "Broadcast timecode, frame-counter & audio sync pips on a calibrated Studio PVM monitor.",
+    stream_url: "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
   },
 ];
 
@@ -311,13 +457,14 @@ function renderChannelChips() {
   const host = $("channel-chips");
   if (!host) return;
   host.innerHTML = "";
-  const maxChips = 10;
+  const maxChips = 12;
   const shown = lineupDefs.slice(0, maxChips);
   for (const ch of shown) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "chip" + (currentSource.ch === ch.number ? " active" : "");
-    btn.title = `${ch.name} (${ch.stream_url || "Channel"})`;
+    const presetHint = ch.profile ? ` · Preset: ${ch.profile}` : "";
+    btn.title = `${ch.name}${presetHint}${ch.overview ? "\n" + ch.overview : ""}`;
     const lbl = document.createElement("span");
     lbl.textContent = `CH ${String(ch.number).padStart(2, "0")} · ${ch.name.slice(0, 16)}`;
     btn.appendChild(lbl);
@@ -511,6 +658,38 @@ async function resolveIndieUrl(rawUrl) {
     } catch {}
   }
 
+  // 3. Wikimedia Commons File: page -> direct upload.wikimedia.org media URL (CORS *)
+  if (parsed.hostname.endsWith("wikimedia.org") && /\/wiki\/File:/i.test(parsed.pathname)) {
+    try {
+      const fileTitle = decodeURIComponent(parsed.pathname.replace(/^.*\/wiki\//i, ""));
+      const api = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(fileTitle)}&prop=imageinfo&iiprop=url&format=json&origin=*`;
+      const resp = await fetch(api);
+      if (resp.ok) {
+        const data = await resp.json();
+        const pages = Object.values(data.query?.pages || {});
+        const directUrl = pages[0]?.imageinfo?.[0]?.url;
+        if (directUrl) {
+          return {
+            streamUrl: directUrl,
+            title: fileTitle.replace(/^File:/i, "").replace(/_/g, " ").replace(/\.[^.]+$/, ""),
+            callsign: "WIKI",
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // 4. Friendly hint for major platforms that block cross-origin browser video capture
+  const hostLow = parsed.hostname.toLowerCase();
+  if (/(?:^|\.)(?:youtube\.com|youtu\.be|twitch\.tv|vimeo\.com|netflix\.com|disneyplus\.com|hulu\.com|primevideo\.com|kick\.com|tiktok\.com)$/.test(hostLow)) {
+    return {
+      streamUrl: url,
+      offline: true,
+      offlineDetail: "SITE BLOCKS DIRECT BROWSER CAPTURE — CLICK 'MIRROR TAB' OR USE VICTR DESKTOP",
+      suggestMirror: true,
+    };
+  }
+
   return { streamUrl: url };
 }
 
@@ -612,6 +791,9 @@ async function tuneUrl(rawUrl, opts = {}) {
 
   if (resolved.offline) {
     victr.set_teletext(true, true, chNum, callsign, title, trimmed, resolved.offlineDetail || "STREAM OFFLINE");
+    if (resolved.suggestMirror) {
+      showToast("Tip: Open Quick Menu -> Mirror Tab to watch YouTube/Twitch on the CRT, or use ViCTR Desktop!");
+    }
     return;
   }
 
@@ -997,10 +1179,28 @@ async function applyUrlParamsOnBoot() {
     tuneChannelNumber(wantCh);
   } else if (addedFromParams.length > 0) {
     tuneChannelNumber(addedFromParams[0].number);
+  } else if (slug === "cbs" || slug === "cbsn") {
+    tuneChannelNumber(4);
+  } else if (slug === "bloomberg" || slug === "blmbg") {
+    tuneChannelNumber(7);
+  } else if (slug === "cinema" || slug === "open") {
+    tuneChannelNumber(12);
+  } else if (slug === "vhs" || slug === "scifi") {
+    tuneChannelNumber(24);
+  } else if (slug === "horror" || slug === "notld") {
+    tuneChannelNumber(31);
+  } else if (slug === "redbull" || slug === "rbtv") {
+    tuneChannelNumber(44);
   } else if (slug === "nhk") {
     tuneChannelNumber(80);
   } else if (slug === "dw") {
     tuneChannelNumber(81);
+  } else if (slug === "fr24" || slug === "france24") {
+    tuneChannelNumber(82);
+  } else if (slug === "aje" || slug === "aljazeera") {
+    tuneChannelNumber(83);
+  } else if (slug === "test" || slug === "bipbop") {
+    tuneChannelNumber(99);
   } else if (slug === "bars" || params.get("pattern") === "color_bars") {
     tunePattern("color_bars", "Color Bars");
   } else if (slug === "demo" || params.get("pattern") === "demo_scene") {
@@ -1484,8 +1684,36 @@ async function initDesktopCta() {
   }
 }
 
+function buildBookmarkletHref() {
+  const base = window.location.protocol === "https:" ? window.location.origin : "https://onvic.tr";
+  const body = `(()=>{const B=${JSON.stringify(base)};const r=/\\.(?:m3u8|mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i;const ok=u=>u&&/^https?:\\/\\//i.test(u);let s="";for(const v of document.querySelectorAll("video")){const c=v.currentSrc||v.src||v.querySelector("source[src]")?.src;if(ok(c)){s=c;break}}if(!s){const m=document.querySelector('meta[property="og:video:secure_url"],meta[property="og:video:url"],meta[property="og:video"]');if(m&&ok(m.content)&&r.test(m.content))s=m.content}if(!s)s=location.href;window.open(B+"/?src="+encodeURIComponent(s)+"&title="+encodeURIComponent(document.title.slice(0,80)),"_blank","noopener")})();`;
+  return `javascript:${body}`;
+}
+
+function initBookmarklet() {
+  const link = $("bookmarklet-link");
+  const copyBtn = $("btn-copy-bookmarklet");
+  const href = buildBookmarkletHref();
+  if (link) {
+    link.href = href;
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      showToast("Drag 'Watch on ViCTR' onto your bookmarks bar (or click Copy Code)!");
+    });
+  }
+  if (copyBtn) {
+    copyBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText(href).then(
+        () => showToast("Bookmarklet copied! Create a new bookmark and paste it as the URL."),
+        () => showToast("Right-click 'Watch on ViCTR' and choose Copy Link Address.")
+      );
+    });
+  }
+}
+
 async function boot() {
   initDesktopCta();
+  initBookmarklet();
   try {
     await init();
     resizeCanvas();

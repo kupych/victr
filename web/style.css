@@ -694,3 +694,22 @@ input[type="range"] {
   color: var(--muted);
   line-height: 1.35;
 }
+
+.shortcut-card code {
+  background: #151311;
+  border: 1px solid #3a342c;
+  border-radius: 3px;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--gold);
+}
+
+.bookmarklet-pill {
+  cursor: grab;
+  text-decoration: none;
+  border-style: dashed;
+}
+
+.bookmarklet-pill:active {
+  cursor: grabbing;
+}

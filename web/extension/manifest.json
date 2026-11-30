@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Watch on ViCTR (onvic.tr)",
+  "short_name": "onvic.tr",
+  "version": "1.0.0",
+  "description": "Open the current page, video, stream, or link directly on onvic.tr's physics-based CRT television simulator.",
+  "permissions": [
+    "activeTab",
+    "contextMenus",
+    "scripting"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_title": "Watch on ViCTR (onvic.tr)",
+    "default_icon": {
+      "48": "icon-48.png",
+      "128": "icon-128.png"
+    }
+  },
+  "icons": {
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "watch@onvic.tr",
+      "strict_min_version": "109.0"
+    }
+  }
+}
