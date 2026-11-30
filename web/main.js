@@ -756,6 +756,8 @@ async function tuneUrl(rawUrl, opts = {}) {
   }
 
   stopCurrentStream();
+  victr.skip_splash();
+  if (victr.is_guide_active()) victr.toggle_guide();
   victr.switch_channel_effect();
 
   const chNum = opts.ch || 80;
@@ -938,6 +940,8 @@ function tunePattern(key, label) {
     itemFavorite: false,
     hasItems: false,
   };
+  victr.skip_splash();
+  if (victr.is_guide_active()) victr.toggle_guide();
   victr.switch_channel_effect();
   victr.set_teletext(false, false, 0, "", "", "", "");
   victr.set_pattern(key);
@@ -951,14 +955,34 @@ async function startTabMirror() {
     return;
   }
   try {
-    const stream = await navigator.mediaDevices.getDisplayMedia({
+    const displayOpts = {
       video: { frameRate: { ideal: 60 } },
       audio: true,
-    });
+      selfBrowserSurface: "exclude",
+    };
+    let captureCtrl = null;
+    if (typeof window.CaptureController === "function") {
+      try {
+        captureCtrl = new window.CaptureController();
+        displayOpts.controller = captureCtrl;
+      } catch {}
+    }
+    const stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+    try {
+      captureCtrl?.setFocusBehavior?.("no-focus-change");
+    } catch {}
     stopCurrentStream();
+    victr.skip_splash();
+    if (victr.is_guide_active()) victr.toggle_guide();
     mediaStream = stream;
     video.srcObject = stream;
-    await video.play();
+    try {
+      await video.play();
+    } catch {
+      video.muted = true;
+      await video.play().catch(() => {});
+      soundPill.classList.remove("hidden");
+    }
     currentSource = {
       type: "mirror",
       url: "",
@@ -971,9 +995,11 @@ async function startTabMirror() {
       itemFavorite: false,
       hasItems: false,
     };
+    victr.set_active_context(0, "", "", "AV 1 · Live Mirror");
     victr.switch_channel_effect();
     victr.set_teletext(false, false, 0, "AV1", "Live Mirror", "", "");
     victr.show_osd_channel(0, "AV1", "LIVE CAPTURE");
+    document.body.classList.remove("drawer-open");
     stream.getVideoTracks()[0]?.addEventListener("ended", () => {
       victr.show_osd_action("AV1 DISCONNECTED");
       tunePattern("demo_scene", "Demo Scene");
@@ -991,6 +1017,8 @@ async function loadLocalFile(file) {
   if (!file || !victr) return;
   if (file.type.startsWith("image/")) {
     stopCurrentStream();
+    victr.skip_splash();
+    if (victr.is_guide_active()) victr.toggle_guide();
     const bmp = await createImageBitmap(file);
     victr.switch_channel_effect();
     victr.upload_image_bitmap(bmp);
