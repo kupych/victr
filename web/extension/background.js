@@ -27,13 +27,16 @@ async function detectPageMediaUrl() {
       const id = idMatch[1];
       const title = (document.querySelector(".itemName")?.textContent || document.title || "").trim();
       const q = userId ? `?UserId=${encodeURIComponent(userId)}` : "";
+      const auth = `MediaBrowser Client="ViCTR", Device="ViCTR Web", DeviceId="victr-web-crt", Version="0.5.0", Token="${token}"`;
       const resp = await fetch(`${location.origin}/Items/${id}/PlaybackInfo${q}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `MediaBrowser Token="${token}"`,
+          "X-Emby-Token": token,
+          Authorization: auth,
         },
         body: JSON.stringify({
+          UserId: userId || undefined,
           DeviceProfile: {
             MaxStreamingBitrate: 3000000,
             DirectPlayProfiles: [
