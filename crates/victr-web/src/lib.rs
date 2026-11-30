@@ -550,7 +550,19 @@ impl VictrWeb {
     // ---- Lineup & Persistent Watch State API
 
     pub fn set_lineup_json(&mut self, json: &str) -> usize {
-        if let Ok(defs) = serde_json::from_str::<Vec<WebChannelDef>>(json) {
+        if let Ok(raw_items) = serde_json::from_str::<Vec<serde_json::Value>>(json) {
+            let mut defs = Vec::with_capacity(raw_items.len());
+            for mut item in raw_items {
+                if let Ok(def) = serde_json::from_value::<WebChannelDef>(item.clone()) {
+                    defs.push(def);
+                } else if let Some(obj) = item.as_object_mut() {
+                    // Retry without optional `badge` in case a third-party feed uses an unknown badge style
+                    obj.remove("badge");
+                    if let Ok(def) = serde_json::from_value::<WebChannelDef>(item) {
+                        defs.push(def);
+                    }
+                }
+            }
             self.raw_defs = defs;
             self.rebuild_lineup();
         }
