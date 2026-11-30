@@ -862,7 +862,9 @@ async function tuneUrl(rawUrl, opts = {}) {
     });
     hls.on(window.Hls.Events.ERROR, (_e, data) => {
       if (data.fatal) {
-        onFail(data.details ? `HLS: ${data.details.toUpperCase()}` : "HLS STREAM INACTIVE");
+        const code = data.response?.code;
+        const suffix = code ? ` (HTTP ${code})` : data.type === "networkError" ? " (CORS / NETWORK)" : "";
+        onFail(data.details ? `HLS: ${data.details.toUpperCase()}${suffix}` : "HLS STREAM INACTIVE");
       }
     });
     hls.loadSource(effectiveUrl);
@@ -1714,7 +1716,7 @@ async function initDesktopCta() {
 
 function buildBookmarkletHref() {
   const base = window.location.protocol === "https:" ? window.location.origin : "https://onvic.tr";
-  const body = `(()=>{const B=${JSON.stringify(base)};const r=/\\.(?:m3u8|mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i;const ok=u=>u&&/^https?:\\/\\//i.test(u);let s="",t=document.title.slice(0,80);try{const jf=JSON.parse(localStorage.getItem("jellyfin_credentials")||"{}");const tok=jf?.Servers?.[0]?.AccessToken;const hm=(location.hash+location.search).match(/[?&]id=([0-9a-f]{32})/i);if(tok&&hm){s=location.origin+"/Videos/"+hm[1]+"/master.m3u8?MediaSourceId="+hm[1]+"&VideoCodec=h264&AudioCodec=aac&MaxHeight=480&AudioChannels=2&TranscodingMaxAudioChannels=2&PlaySessionId=victr_"+Date.now()+"&api_key="+encodeURIComponent(tok);t=(document.querySelector(".itemName")?.textContent||t).trim().slice(0,80)}}catch{}if(!s){for(const v of document.querySelectorAll("video")){const c=v.currentSrc||v.src||v.querySelector("source[src]")?.src;if(ok(c)){s=c;break}}}if(!s){const m=document.querySelector('meta[property="og:video:secure_url"],meta[property="og:video:url"],meta[property="og:video"]');if(m&&ok(m.content)&&r.test(m.content))s=m.content}if(!s)s=location.href;window.open(B+"/?src="+encodeURIComponent(s)+"&title="+encodeURIComponent(t),"_blank","noopener")})();`;
+  const body = `(()=>{const B=${JSON.stringify(base)};const r=/\\.(?:m3u8|mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i;const ok=u=>u&&/^https?:\\/\\//i.test(u);let s="",t=document.title.slice(0,80);try{const jf=JSON.parse(localStorage.getItem("jellyfin_credentials")||"{}");const tok=jf?.Servers?.[0]?.AccessToken;const hm=(location.hash+location.search).match(/[?&]id=([0-9a-f]{32})/i);if(tok&&hm){s=location.origin+"/Videos/"+hm[1]+"/master.m3u8?MediaSourceId="+hm[1]+"&DeviceId=victr-web&VideoCodec=h264&AudioCodec=aac&VideoBitrate=2500000&AudioBitrate=192000&MaxHeight=480&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts&MinSegments=1&BreakOnNonKeyFrames=true&PlaySessionId=victr_"+Date.now()+"&api_key="+encodeURIComponent(tok);t=(document.querySelector(".itemName")?.textContent||t).trim().slice(0,80)}}catch{}if(!s){for(const v of document.querySelectorAll("video")){const c=v.currentSrc||v.src||v.querySelector("source[src]")?.src;if(ok(c)){s=c;break}}}if(!s){const m=document.querySelector('meta[property="og:video:secure_url"],meta[property="og:video:url"],meta[property="og:video"]');if(m&&ok(m.content)&&r.test(m.content))s=m.content}if(!s)s=location.href;window.open(B+"/?src="+encodeURIComponent(s)+"&title="+encodeURIComponent(t),"_blank","noopener")})();`;
   return `javascript:${body}`;
 }
 

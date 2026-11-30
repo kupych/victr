@@ -25,8 +25,10 @@ function detectPageMediaUrl() {
       const title = (document.querySelector(".itemName")?.textContent || document.title || "").trim();
       const url =
         `${location.origin}/Videos/${id}/master.m3u8` +
-        `?MediaSourceId=${id}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480` +
-        `&AudioChannels=2&TranscodingMaxAudioChannels=2` +
+        `?MediaSourceId=${id}&DeviceId=victr-web&VideoCodec=h264&AudioCodec=aac` +
+        `&VideoBitrate=2500000&AudioBitrate=192000&MaxHeight=480` +
+        `&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts` +
+        `&MinSegments=1&BreakOnNonKeyFrames=true` +
         `&PlaySessionId=victr_${Date.now()}&api_key=${encodeURIComponent(token)}`;
       return { url, title };
     }
