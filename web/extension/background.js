@@ -12,25 +12,62 @@ function openOnVictr(sourceUrl, title) {
 // Runs inside the active tab to detect Jellyfin Web detail pages or a direct playable
 // HTTP(S) <video> / <source> / og:video URL (skipping blob: URLs so PeerTube/Owncast/Wikimedia
 // pages pass their page URL for onvic.tr's auto-resolvers).
-function detectPageMediaUrl() {
+async function detectPageMediaUrl() {
   const mediaRe = /\.(?:m3u8|mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i;
   const isHttp = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
-  // 1. Jellyfin Web item page (#/details?id=<32-hex>) -> build 480p H.264/AAC HLS URL with session token
+  // 1. Jellyfin Web item page (#/details?id=<32-hex>) -> ask Jellyfin PlaybackInfo for the
+  //    exact server-blessed DirectStream or HLS TranscodingUrl (avoids 500s on DynamicHls).
   try {
     const jf = JSON.parse(localStorage.getItem("jellyfin_credentials") || "{}");
-    const token = jf?.Servers?.[0]?.AccessToken;
+    const srv = jf?.Servers?.[0];
+    const token = srv?.AccessToken;
+    const userId = srv?.UserId;
     const idMatch = (location.hash + location.search).match(/[?&]id=([0-9a-f]{32})/i);
     if (token && idMatch) {
       const id = idMatch[1];
       const title = (document.querySelector(".itemName")?.textContent || document.title || "").trim();
-      const url =
-        `${location.origin}/Videos/${id}/master.m3u8` +
-        `?MediaSourceId=${id}&DeviceId=victr-web&VideoCodec=h264&AudioCodec=aac` +
-        `&VideoBitrate=2500000&AudioBitrate=192000&MaxHeight=480` +
-        `&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts` +
-        `&MinSegments=1&BreakOnNonKeyFrames=true` +
-        `&PlaySessionId=victr_${Date.now()}&api_key=${encodeURIComponent(token)}`;
-      return { url, title };
+      const q = userId ? `?UserId=${encodeURIComponent(userId)}` : "";
+      const resp = await fetch(`${location.origin}/Items/${id}/PlaybackInfo${q}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `MediaBrowser Token="${token}"`,
+        },
+        body: JSON.stringify({
+          DeviceProfile: {
+            MaxStreamingBitrate: 3000000,
+            DirectPlayProfiles: [
+              { Container: "mp4,m4v,webm", Type: "Video", VideoCodec: "h264,vp8,vp9", AudioCodec: "aac,mp3,opus" },
+            ],
+            TranscodingProfiles: [
+              {
+                Container: "ts",
+                Type: "Video",
+                VideoCodec: "h264",
+                AudioCodec: "aac",
+                Protocol: "hls",
+                MaxAudioChannels: "2",
+                BreakOnNonKeyFrames: true,
+                Context: "Streaming",
+              },
+            ],
+          },
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const ms = data?.MediaSources?.[0];
+        if (ms?.TranscodingUrl) {
+          const sep = ms.TranscodingUrl.includes("api_key=") ? "" : `&api_key=${encodeURIComponent(token)}`;
+          return { url: `${location.origin}${ms.TranscodingUrl}${sep}`, title };
+        }
+        if (ms?.Id) {
+          return {
+            url: `${location.origin}/Videos/${id}/stream?Static=true&MediaSourceId=${encodeURIComponent(ms.Id)}&api_key=${encodeURIComponent(token)}`,
+            title,
+          };
+        }
+      }
     }
   } catch {}
   for (const v of document.querySelectorAll("video")) {
