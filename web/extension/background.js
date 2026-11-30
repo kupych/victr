@@ -9,22 +9,39 @@ function openOnVictr(sourceUrl, title) {
   chrome.tabs.create({ url: u.toString() });
 }
 
-// Runs inside the active tab to prefer a direct playable HTTP(S) <video> / <source> / og:video URL
-// when available (skipping blob: URLs so PeerTube/Owncast/Wikimedia pages pass their page URL).
+// Runs inside the active tab to detect Jellyfin Web detail pages or a direct playable
+// HTTP(S) <video> / <source> / og:video URL (skipping blob: URLs so PeerTube/Owncast/Wikimedia
+// pages pass their page URL for onvic.tr's auto-resolvers).
 function detectPageMediaUrl() {
   const mediaRe = /\.(?:m3u8|mp4|webm|ogv|mov|m4v)(?:[?#]|$)/i;
   const isHttp = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
+  // 1. Jellyfin Web item page (#/details?id=<32-hex>) -> build 480p H.264/AAC HLS URL with session token
+  try {
+    const jf = JSON.parse(localStorage.getItem("jellyfin_credentials") || "{}");
+    const token = jf?.Servers?.[0]?.AccessToken;
+    const idMatch = (location.hash + location.search).match(/[?&]id=([0-9a-f]{32})/i);
+    if (token && idMatch) {
+      const id = idMatch[1];
+      const title = (document.querySelector(".itemName")?.textContent || document.title || "").trim();
+      const url =
+        `${location.origin}/Videos/${id}/master.m3u8` +
+        `?MediaSourceId=${id}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480` +
+        `&AudioChannels=2&TranscodingMaxAudioChannels=2` +
+        `&PlaySessionId=victr_${Date.now()}&api_key=${encodeURIComponent(token)}`;
+      return { url, title };
+    }
+  } catch {}
   for (const v of document.querySelectorAll("video")) {
     const c = v.currentSrc || v.src || v.querySelector("source[src]")?.src;
-    if (isHttp(c)) return c;
+    if (isHttp(c)) return { url: c, title: document.title };
   }
   const meta = document.querySelector(
     'meta[property="og:video:secure_url"],meta[property="og:video:url"],meta[property="og:video"]'
   );
   if (meta && isHttp(meta.content) && mediaRe.test(meta.content)) {
-    return meta.content;
+    return { url: meta.content, title: document.title };
   }
-  return location.href;
+  return { url: location.href, title: document.title };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -54,16 +71,19 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab?.id || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
   let picked = tab.url;
+  let title = tab.title || "";
   try {
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: detectPageMediaUrl,
     });
-    if (res?.[0]?.result && /^https?:\/\//i.test(res[0].result)) {
-      picked = res[0].result;
+    const out = res?.[0]?.result;
+    if (out && typeof out.url === "string" && /^https?:\/\//i.test(out.url)) {
+      picked = out.url;
+      if (out.title) title = out.title;
     }
   } catch {
     // Restricted pages fall back cleanly to tab.url
   }
-  openOnVictr(picked, tab.title || "");
+  openOnVictr(picked, title);
 });
