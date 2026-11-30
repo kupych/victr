@@ -18,6 +18,7 @@ mod m3u;
 mod mpv;
 mod mpv_bootstrap;
 mod plex;
+mod remote_ui;
 mod retro;
 mod sys_check;
 mod updater;

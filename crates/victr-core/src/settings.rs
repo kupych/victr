@@ -1155,6 +1155,68 @@ impl QualityMode {
     }
 }
 
+/// Skeuomorphic handheld TV remote control themes (designed alongside future bezel themes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTheme {
+    /// Classic boxy matte-black 1990s Sony-style remote branded "SORRY".
+    #[default]
+    Trinitron90s,
+    /// 1970s faux-walnut woodgrain & brushed champagne-gold pushbutton remote.
+    Woodgrain70s,
+    /// Early-2000s satin metallic silver WEGA remote with graphite inner well.
+    Silver2000s,
+    /// Industrial slate-grey studio PVM / BKM broadcast control unit.
+    BroadcastPvm,
+    /// 1998 translucent frosted Atomic Purple polycarbonate shell with visible PCB traces.
+    Translucent98,
+    /// Original clean, compact UI window remote.
+    Basic,
+}
+
+impl RemoteTheme {
+    pub const ALL: &'static [RemoteTheme] = &[
+        RemoteTheme::Trinitron90s,
+        RemoteTheme::Woodgrain70s,
+        RemoteTheme::Silver2000s,
+        RemoteTheme::BroadcastPvm,
+        RemoteTheme::Translucent98,
+        RemoteTheme::Basic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RemoteTheme::Trinitron90s => "Sorry '90s",
+            RemoteTheme::Woodgrain70s => "70s Woodgrain",
+            RemoteTheme::Silver2000s => "2000s Silver",
+            RemoteTheme::BroadcastPvm => "Studio PVM",
+            RemoteTheme::Translucent98 => "Atomic '98",
+            RemoteTheme::Basic => "Basic",
+        }
+    }
+
+    pub fn model_badge(self) -> &'static str {
+        match self {
+            RemoteTheme::Trinitron90s => "SORRY  RM-Y95",
+            RemoteTheme::Woodgrain70s => "ViCTR  COMMANDER",
+            RemoteTheme::Silver2000s => "ViCTR  WEGA-02",
+            RemoteTheme::BroadcastPvm => "ViCTR  BKM-90",
+            RemoteTheme::Translucent98 => "ViCTR  ATOMIC '98",
+            RemoteTheme::Basic => "ViCTR",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -1173,6 +1235,9 @@ pub struct AppConfig {
     /// GPU Quality / Performance tuner (`Auto`, `Low`, `Balanced`, `High`, `Ultra`).
     #[serde(default)]
     pub quality_mode: QualityMode,
+    /// Skeuomorphic handheld TV remote theme.
+    #[serde(default)]
+    pub remote_theme: RemoteTheme,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1196,6 +1261,7 @@ impl Default for AppConfig {
             startup_dest: StartupDestination::Guide,
             startup_channel: default_startup_channel(),
             quality_mode: QualityMode::Auto,
+            remote_theme: RemoteTheme::default(),
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1330,6 +1396,7 @@ mod tests {
             startup_dest: StartupDestination::LastWatched,
             startup_channel: 36,
             quality_mode: QualityMode::Balanced,
+            remote_theme: RemoteTheme::Woodgrain70s,
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1348,6 +1415,7 @@ mod tests {
         assert_eq!(loaded.startup_dest, StartupDestination::LastWatched);
         assert_eq!(loaded.startup_channel, 36);
         assert_eq!(loaded.quality_mode, QualityMode::Balanced);
+        assert_eq!(loaded.remote_theme, RemoteTheme::Woodgrain70s);
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1361,6 +1429,7 @@ mod tests {
             startup_dest: StartupDestination::Channel,
             startup_channel: 4,
             quality_mode: QualityMode::Low,
+            remote_theme: RemoteTheme::Basic,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1374,6 +1443,7 @@ mod tests {
         assert!(!loaded2.start_fullscreen);
         assert_eq!(loaded2.startup_dest, StartupDestination::Channel);
         assert_eq!(loaded2.startup_channel, 4);
+        assert_eq!(loaded2.remote_theme, RemoteTheme::Basic);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

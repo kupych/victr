@@ -1638,9 +1638,97 @@ function wireControls() {
   video.addEventListener("play", syncTransportUi);
   video.addEventListener("pause", syncTransportUi);
 
+  const REMOTE_THEMES = [
+    { id: "sorry", label: "Sorry '90s", wordmark: "S O R R Y", model: "RM-Y95 REMOTE COMMANDER" },
+    { id: "woodgrain", label: "70s Woodgrain", wordmark: "ViCTR", model: "COMMANDER 74" },
+    { id: "silver", label: "2000s Silver", wordmark: "ViCTR", model: "WEGA-02" },
+    { id: "pvm", label: "Studio PVM", wordmark: "ViCTR", model: "BKM-90 CONTROLLER" },
+    { id: "atomic", label: "Atomic '98", wordmark: "ViCTR", model: "ATOMIC '98 EDITION" },
+    { id: "basic", label: "Basic", wordmark: "ViCTR", model: "" },
+  ];
+  const REMOTE_THEME_KEY = "victr_web_remote_theme_v1";
+  let remoteThemeIdx = 0;
+  try {
+    const saved = localStorage.getItem(REMOTE_THEME_KEY);
+    const found = REMOTE_THEMES.findIndex((t) => t.id === saved);
+    if (found >= 0) remoteThemeIdx = found;
+  } catch {}
+
+  const remoteThemeBtn = $("btn-remote-theme");
+  const remoteIrLed = $("remote-ir-led");
+  const remoteWordmark = $("remote-wordmark");
+  const remoteModel = $("remote-model");
+  let irLedTimer = 0;
+
+  function applyRemoteTheme(idx) {
+    remoteThemeIdx = ((idx % REMOTE_THEMES.length) + REMOTE_THEMES.length) % REMOTE_THEMES.length;
+    const t = REMOTE_THEMES[remoteThemeIdx];
+    remoteEl.dataset.theme = t.id;
+    if (remoteThemeBtn) remoteThemeBtn.textContent = `${t.label} ▾`;
+    if (remoteWordmark) remoteWordmark.textContent = t.wordmark;
+    if (remoteModel) remoteModel.textContent = t.model;
+    try { localStorage.setItem(REMOTE_THEME_KEY, t.id); } catch {}
+  }
+
+  function flashRemoteIr() {
+    if (!remoteIrLed) return;
+    remoteIrLed.classList.remove("flash");
+    void remoteIrLed.offsetWidth;
+    remoteIrLed.classList.add("flash");
+    clearTimeout(irLedTimer);
+    irLedTimer = setTimeout(() => remoteIrLed.classList.remove("flash"), 160);
+  }
+
+  applyRemoteTheme(remoteThemeIdx);
+
+  if (remoteThemeBtn) {
+    remoteThemeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      applyRemoteTheme(remoteThemeIdx + 1);
+    });
+    remoteThemeBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyRemoteTheme(remoteThemeIdx - 1);
+    });
+  }
+
+  // Drag-to-move floating web remote via its header bar
+  const remoteDragHdr = $("remote-drag-hdr");
+  if (remoteDragHdr) {
+    let remDragging = false;
+    let remStartX = 0;
+    let remStartY = 0;
+    let remOrigLeft = 22;
+    let remOrigTop = 64;
+    remoteDragHdr.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("button")) return;
+      remDragging = true;
+      const rect = remoteEl.getBoundingClientRect();
+      remStartX = e.clientX;
+      remStartY = e.clientY;
+      remOrigLeft = rect.left;
+      remOrigTop = rect.top;
+      remoteDragHdr.setPointerCapture(e.pointerId);
+    });
+    remoteDragHdr.addEventListener("pointermove", (e) => {
+      if (!remDragging) return;
+      const maxX = Math.max(8, window.innerWidth - remoteEl.offsetWidth - 8);
+      const maxY = Math.max(8, window.innerHeight - remoteEl.offsetHeight - 8);
+      const nx = Math.min(maxX, Math.max(8, remOrigLeft + (e.clientX - remStartX)));
+      const ny = Math.min(maxY, Math.max(8, remOrigTop + (e.clientY - remStartY)));
+      remoteEl.style.left = `${Math.round(nx)}px`;
+      remoteEl.style.top = `${Math.round(ny)}px`;
+    });
+    const endRemDrag = () => { remDragging = false; };
+    remoteDragHdr.addEventListener("pointerup", endRemDrag);
+    remoteDragHdr.addEventListener("pointercancel", endRemDrag);
+  }
+
   remoteEl.querySelectorAll("[data-act]").forEach((btn) => {
     btn.addEventListener("click", () => {
       ensureAudioGraph();
+      flashRemoteIr();
       switch (btn.dataset.act) {
         case "power": victr.toggle_power(); syncUiFromEngine(); break;
         case "mute": victr.toggle_mute(); syncUiFromEngine(); break;

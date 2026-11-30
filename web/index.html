@@ -249,28 +249,34 @@
   </aside>
 
   <!-- Clickable Retro TV Remote (?) -->
-  <div id="remote" class="remote hidden" role="dialog" aria-label="TV Remote">
-    <div class="remote-hdr">
-      <span>TV Remote (?)</span>
+  <div id="remote" class="remote hidden" data-theme="sorry" role="dialog" aria-label="TV Remote">
+    <div class="rem-ir-window" aria-hidden="true"></div>
+    <div class="remote-hdr" id="remote-drag-hdr" title="Drag to move remote">
+      <button id="btn-remote-theme" class="rem-theme-pill" type="button" title="Switch remote theme (right-click for previous)">Sorry '90s &#9662;</button>
+      <span id="remote-ir-led" class="rem-ir-led" aria-hidden="true"></span>
+      <span class="rem-basic-title">TV Remote (?)</span>
       <button id="btn-remote-close" class="icon-x" aria-label="Close">&times;</button>
     </div>
     <div class="rem-grid cols-3">
       <button class="rbtn pwr" data-act="power">POWER</button>
-      <button class="rbtn" data-act="mute">MUTE</button>
-      <button class="rbtn" data-act="info">INFO</button>
+      <button class="rbtn dark" data-act="mute">MUTE</button>
+      <button class="rbtn dark" data-act="info">INFO</button>
     </div>
+    <div class="rem-sep"></div>
     <div class="rem-grid cols-3">
-      <button class="rbtn" data-act="guide">GUIDE (G)</button>
-      <button class="rbtn" data-act="list">LIST (E)</button>
-      <button class="rbtn" data-act="watched">SEEN (W)</button>
+      <button class="rbtn guide" data-act="guide">GUIDE</button>
+      <button class="rbtn dark" data-act="list">LIST</button>
+      <button class="rbtn accent" data-act="watched">SEEN</button>
     </div>
-    <div class="rem-grid cols-3">
-      <button class="rbtn" data-act="ch-prev">CH -</button>
-      <button class="rbtn" data-act="play">PLAY/||</button>
-      <button class="rbtn" data-act="ch-next">CH +</button>
-      <button class="rbtn" data-act="vol-down">VOL -</button>
-      <button class="rbtn" data-act="retry">RETRY (R)</button>
-      <button class="rbtn" data-act="vol-up">VOL +</button>
+    <div class="rem-bay">
+      <div class="rem-grid cols-3">
+        <button class="rbtn rocker" data-act="vol-up">VOL +</button>
+        <button class="rbtn ok" data-act="play">PLAY/||</button>
+        <button class="rbtn rocker" data-act="ch-next">CH +</button>
+        <button class="rbtn rocker" data-act="vol-down">VOL -</button>
+        <button class="rbtn dark" data-act="retry">RETRY</button>
+        <button class="rbtn rocker" data-act="ch-prev">CH -</button>
+      </div>
     </div>
     <div id="remote-transport" class="rem-grid cols-4 hidden">
       <button class="rbtn" data-act="rw" title="Rewind shuttle">&laquo; RW</button>
@@ -280,15 +286,19 @@
     </div>
     <div class="rem-sep"></div>
     <div class="rem-grid cols-3">
-      <button class="rbtn" data-act="crop">4:3 Crop</button>
-      <button class="rbtn" data-act="pp">1:1</button>
-      <button class="rbtn" data-act="degauss">Degauss</button>
+      <button class="rbtn dark" data-act="crop">4:3</button>
+      <button class="rbtn dark" data-act="pp">1:1</button>
+      <button class="rbtn dark" data-act="degauss">DGS</button>
     </div>
     <div class="rem-grid cols-2">
-      <button class="rbtn" data-act="fs">Fullscreen (F)</button>
-      <button class="rbtn" data-act="share">Share Link</button>
+      <button class="rbtn dark" data-act="fs">FULL (F)</button>
+      <button class="rbtn dark" data-act="share">SHARE</button>
     </div>
-    <div class="rem-tip">Drop any video/image · Mirror any tab via Quick Menu</div>
+    <div class="rem-brand" id="remote-brand">
+      <div class="rem-wordmark" id="remote-wordmark">S O R R Y</div>
+      <div class="rem-model" id="remote-model">RM-Y95 REMOTE COMMANDER</div>
+    </div>
+    <div class="rem-tip">Drop any video/image &middot; Mirror any tab via Quick Menu</div>
   </div>
 
   <script type="module" src="/main.js"></script>

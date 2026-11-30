@@ -14,7 +14,7 @@ use crate::osd::TvOsd;
 use crate::plex::PlexManager;
 use crate::provider::{self, ActiveWatch, ArtworkImage, Channel, ChannelKind, MediaItem, TuneTarget};
 use crate::retro::{self, RetroManager, RetroPlayer};
-use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, PhosphorSet, QualityMode, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
+use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, PhosphorSet, QualityMode, RemoteTheme, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
 use crate::sim::Sim;
 use crate::splash::{SplashEvent, SplashState};
 use crate::teletext::{self, TeletextInfo, TeletextMode, TeletextRenderer};
@@ -474,6 +474,7 @@ pub struct CrtApp {
     welcome_rect: Option<egui::Rect>,
     remote_open: bool,
     remote_rect: Option<egui::Rect>,
+    remote_ir_flash_at: Option<std::time::Instant>,
     sys_check: crate::sys_check::SystemCheck,
     sys_check_msg: String,
     updater: UpdateManager,
@@ -882,6 +883,7 @@ impl CrtApp {
             welcome_rect: None,
             remote_open: false,
             remote_rect: None,
+            remote_ir_flash_at: None,
             sys_check: crate::sys_check::SystemCheck::default(),
             sys_check_msg: String::new(),
             updater: UpdateManager::new(),
@@ -5994,6 +5996,19 @@ impl CrtApp {
                 sl(ui, &mut s.exposure, 0.3..=3.0, "Viewing exposure", "");
                 sl(ui, &mut s.eye_ms, 0.0..=60.0, "Eye / camera integration (ms)", "How long your eye (or a camera) blends successive fields. 0 = a fast shutter.");
                 ui.checkbox(&mut s.show_bezel, "Show cabinet bezel");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("TV Remote theme");
+                    let mut rt = self.app_cfg.remote_theme;
+                    for theme in RemoteTheme::ALL.iter().copied() {
+                        if ui.selectable_label(rt == theme, theme.label()).clicked() {
+                            rt = theme;
+                        }
+                    }
+                    if rt != self.app_cfg.remote_theme {
+                        self.app_cfg.remote_theme = rt;
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
                 ui.separator();
                 let hdr_active = self.hdr_status.active_mode.is_hdr();
                 ui.checkbox(&mut s.hdr_mode, "Native HDR output (OLED / HDR)")
@@ -7453,6 +7468,195 @@ impl CrtApp {
             self.remote_rect = None;
             return;
         }
+        if self.app_cfg.remote_theme == RemoteTheme::Basic {
+            self.show_basic_remote_window(ctx);
+            return;
+        }
+        let st = crate::remote_ui::RemoteViewState {
+            theme: self.app_cfg.remote_theme,
+            power_on: self.sim.power_on,
+            muted: self.muted,
+            guide_active: self.guide.active,
+            crop_43: self.crop,
+            chaos: self.s.chaos,
+            vcr_shuttle_speed: self.vcr_shuttle_speed,
+            ir_flash: crate::remote_ui::ir_flash_intensity(self.remote_ir_flash_at),
+        };
+        let (rect, actions) = crate::remote_ui::show_skeuomorphic_remote(ctx, st);
+        self.remote_rect = rect;
+        for act in actions {
+            self.handle_remote_action(act);
+        }
+    }
+
+    fn handle_remote_action(&mut self, act: crate::remote_ui::RemoteAction) {
+        use crate::remote_ui::RemoteAction;
+        match act {
+            RemoteAction::Close => {
+                self.remote_open = false;
+                return;
+            }
+            RemoteAction::CycleTheme(delta) => {
+                self.app_cfg.remote_theme = if delta < 0 {
+                    self.app_cfg.remote_theme.prev()
+                } else {
+                    self.app_cfg.remote_theme.next()
+                };
+                let _ = settings::save_app_config(&self.app_cfg);
+                return;
+            }
+            _ => {
+                self.remote_ir_flash_at = Some(std::time::Instant::now());
+            }
+        }
+        match act {
+            RemoteAction::Close | RemoteAction::CycleTheme(_) => {}
+            RemoteAction::Power => {
+                let on = !self.sim.power_on;
+                self.sim.set_power(on);
+            }
+            RemoteAction::Mute => self.toggle_mute(),
+            RemoteAction::Info => self.show_info_osd(),
+            RemoteAction::Digit(ch) => {
+                if let Some(ch_num) = self.osd.push_digit(ch) {
+                    self.tune_channel(ch_num);
+                }
+            }
+            RemoteAction::Favorite => self.toggle_current_favorite(),
+            RemoteAction::Ok => {
+                if let Some(ch_num) = self.osd.commit_digits() {
+                    self.tune_channel(ch_num);
+                } else if self.guide.active {
+                    if let Some((pch_num, sel_idx)) = self.guide.picker_selected() {
+                        if let Some(item) = self.guide_picker_items(pch_num).get(sel_idx).cloned() {
+                            self.tune_specific(pch_num, item, false);
+                        }
+                    } else if let Some(n) = self
+                        .guide_visible_channels()
+                        .get(self.guide.selected_idx)
+                        .map(|c| c.number)
+                    {
+                        if n == 1 {
+                            self.toggle_guide();
+                        } else {
+                            self.tune_channel(n);
+                        }
+                    }
+                }
+            }
+            RemoteAction::Guide => self.toggle_guide(),
+            RemoteAction::List => {
+                if self.guide.active {
+                    if self.guide.picker_channel().is_some() {
+                        self.guide.close_picker();
+                    } else if let Some(n) = self
+                        .guide_visible_channels()
+                        .get(self.guide.selected_idx)
+                        .map(|c| c.number)
+                        .filter(|&n| n > 1)
+                    {
+                        self.open_episode_picker(n);
+                    }
+                } else if let Some(cur) = self.current_channel.filter(|&n| n > 1) {
+                    self.open_episode_picker(cur);
+                }
+            }
+            RemoteAction::Search => {
+                if !self.guide.active {
+                    self.toggle_guide();
+                }
+                self.guide.start_search();
+            }
+            RemoteAction::VolDelta(d) => self.adjust_volume(d),
+            RemoteAction::ChDelta(d) => self.surf_channel(d as isize),
+            RemoteAction::NavUp => {
+                if self.guide.active {
+                    if let Some((pch, _)) = self.guide.picker_selected() {
+                        let len = self.guide_picker_items(pch).len();
+                        self.guide.picker_move(-1, len);
+                    } else {
+                        let len = self.guide_visible_channels().len();
+                        self.guide.move_selection(-1, len);
+                    }
+                } else {
+                    self.seek_video_rel(60.0);
+                }
+            }
+            RemoteAction::NavDown => {
+                if self.guide.active {
+                    if let Some((pch, _)) = self.guide.picker_selected() {
+                        let len = self.guide_picker_items(pch).len();
+                        self.guide.picker_move(1, len);
+                    } else {
+                        let len = self.guide_visible_channels().len();
+                        self.guide.move_selection(1, len);
+                    }
+                } else {
+                    self.seek_video_rel(-60.0);
+                }
+            }
+            RemoteAction::NavLeft => {
+                if self.guide.active {
+                    if let Some((pch, _)) = self.guide.picker_selected() {
+                        let items = self.guide_picker_items(pch);
+                        self.guide.picker_jump_season(-1, &items);
+                    } else {
+                        self.guide.shift_time(-1);
+                    }
+                } else {
+                    self.seek_video_rel(-5.0);
+                }
+            }
+            RemoteAction::NavRight => {
+                if self.guide.active {
+                    if let Some((pch, _)) = self.guide.picker_selected() {
+                        let items = self.guide_picker_items(pch);
+                        self.guide.picker_jump_season(1, &items);
+                    } else {
+                        self.guide.shift_time(1);
+                    }
+                } else {
+                    self.seek_video_rel(5.0);
+                }
+            }
+            RemoteAction::VcrRewind => self.cycle_vcr_shuttle(-1.0),
+            RemoteAction::VcrPlayPause => {
+                if self.vcr_shuttle_speed != 0.0 {
+                    self.set_vcr_shuttle(0.0);
+                } else if let Some(p) = &self.player {
+                    p.toggle_pause();
+                }
+            }
+            RemoteAction::VcrFastForward => self.cycle_vcr_shuttle(1.0),
+            RemoteAction::Restart => {
+                if let Some(p) = &self.player {
+                    p.seek_abs(0.0);
+                    self.osd.show_action("RESTART 0:00");
+                }
+            }
+            RemoteAction::PrevEpisode => self.step_episode(-1),
+            RemoteAction::NextEpisode => self.step_episode(1),
+            RemoteAction::ToggleSeen => {
+                if self.active_watch.is_some() {
+                    self.toggle_current_watched();
+                }
+            }
+            RemoteAction::ToggleCrop => self.toggle_crop(),
+            RemoteAction::PixelPerfect => self.pixel_perfect_req = true,
+            RemoteAction::Degauss => {
+                self.sim.degauss();
+                if self.s.magnetization > 0.0 {
+                    self.degauss_mag_start = Some(self.s.magnetization);
+                }
+            }
+            RemoteAction::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            RemoteAction::Whack => {
+                let _ = self.sim.whack();
+            }
+        }
+    }
+
+    fn show_basic_remote_window(&mut self, ctx: &egui::Context) {
         let mut open = self.remote_open;
         let win_resp = egui::Window::new("TV Remote  (?)")
             .id(egui::Id::unique("victr_remote_win"))
@@ -7464,6 +7668,25 @@ impl CrtApp {
                 // Exact 222px content grid: 3x70+2x6 = 222, 4x51+3x6 = 222, 53+6+104+6+53 = 222
                 ui.set_max_width(222.0);
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                // Theme picker so the user can switch back to any skeuomorphic remote anytime
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Theme").weak().small());
+                    let mut rt = self.app_cfg.remote_theme;
+                    egui::ComboBox::from_id_salt("basic_remote_theme_cb")
+                        .width(148.0)
+                        .selected_text(rt.label())
+                        .show_ui(ui, |ui| {
+                            for theme in RemoteTheme::ALL.iter().copied() {
+                                ui.selectable_value(&mut rt, theme, theme.label());
+                            }
+                        });
+                    if rt != self.app_cfg.remote_theme {
+                        self.app_cfg.remote_theme = rt;
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
+                ui.separator();
 
                 // Helper to draw a crisp font-independent directional arrow button
                 let arrow_btn = |ui: &mut egui::Ui, dir: u8, tip: &str| -> bool {
