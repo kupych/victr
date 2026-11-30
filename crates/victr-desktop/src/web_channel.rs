@@ -369,6 +369,23 @@ impl WebPlayer {
     }
 }
 
+#[cfg(unix)]
+fn browser_is_runnable(path: &Path) -> bool {
+    Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn browser_is_runnable(path: &Path) -> bool {
+    path.is_file()
+}
+
 pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
     if let Some(env_bin) = std::env::var_os("VICTR_BROWSER").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_bin);
@@ -376,6 +393,7 @@ pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let mut found_all: Vec<PathBuf> = Vec::new();
     let candidates: &[&str] = &[
         "chromium",
         "chromium-browser",
@@ -388,7 +406,7 @@ pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
     ];
     for bin in candidates {
         if let Some(found) = which_in_path(bin) {
-            return Some(found);
+            found_all.push(found);
         }
     }
     #[cfg(target_os = "macos")]
@@ -398,7 +416,7 @@ pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
         "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
     ] {
         if Path::new(p).is_file() {
-            return Some(PathBuf::from(p));
+            found_all.push(PathBuf::from(p));
         }
     }
     #[cfg(target_os = "windows")]
@@ -409,10 +427,15 @@ pub(crate) fn find_chromium_binary() -> Option<PathBuf> {
         r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
     ] {
         if Path::new(p).is_file() {
-            return Some(PathBuf::from(p));
+            found_all.push(PathBuf::from(p));
         }
     }
-    None
+    // Prefer the first candidate that actually launches cleanly (skips e.g. an AUR chromium
+    // broken by a shared-library soname bump when google-chrome-stable is installed beside it).
+    if let Some(ok) = found_all.iter().find(|p| browser_is_runnable(p)) {
+        return Some(ok.clone());
+    }
+    found_all.into_iter().next()
 }
 
 pub(crate) fn which_in_path(name: &str) -> Option<PathBuf> {
@@ -486,10 +509,16 @@ fn run_web_channel(
 
     // Wait for `DevTools listening on ws://127.0.0.1:PORT/...` on stderr
     let port_box: Arc<Mutex<Option<u16>>> = Arc::new(Mutex::new(None));
+    let last_stderr: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let port_bg = port_box.clone();
+    let err_bg = last_stderr.clone();
     std::thread::spawn(move || {
         let reader = BufReader::new(stderr);
         for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                *err_bg.lock().unwrap() = trimmed.to_string();
+            }
             if let Some(pos) = line.find("ws://127.0.0.1:") {
                 let rest = &line[pos + "ws://127.0.0.1:".len()..];
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -515,7 +544,13 @@ fn run_web_channel(
             .and_then(|c| c.try_wait().ok().flatten())
             .is_some()
         {
-            return Err("Web browser exited early (if Browser Settings is open, close it and re-tune).".into());
+            std::thread::sleep(Duration::from_millis(25));
+            let detail = last_stderr.lock().unwrap().clone();
+            if detail.is_empty() {
+                return Err("Web browser exited early (if Browser Settings is open, close it and re-tune).".into());
+            } else {
+                return Err(format!("Web browser exited early: {detail}"));
+            }
         }
         if Instant::now() >= deadline {
             return Err("Timed out waiting for headless browser DevTools.".into());
