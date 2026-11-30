@@ -529,7 +529,192 @@ function ensureAudioGraph() {
   soundPill.classList.add("hidden");
 }
 
+let shuttleSpeed = 0; // 0 = normal 1x, positive = FF (2/4/8), negative = RW (-2/-4/-8)
+let shuttleTimer = null;
+let seekDragging = false;
+
+function formatTimecode(secs) {
+  if (!Number.isFinite(secs) || secs < 0) return "00:00";
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function getSeekBounds() {
+  if (currentSource.type === "pattern" || currentSource.type === "mirror" || !video || video.readyState < 1) {
+    return null;
+  }
+  if (Number.isFinite(video.duration) && video.duration > 1) {
+    return { start: 0, end: video.duration, liveDvr: false };
+  }
+  if (video.seekable && video.seekable.length > 0) {
+    const start = video.seekable.start(0);
+    const end = video.seekable.end(video.seekable.length - 1);
+    if (Number.isFinite(start) && Number.isFinite(end) && end - start > 10) {
+      return { start, end, liveDvr: true };
+    }
+  }
+  return null;
+}
+
+function isVideoSeekable() {
+  return getSeekBounds() !== null;
+}
+
+function stopShuttle(resumePlay = false) {
+  const wasShuttle = shuttleSpeed !== 0;
+  shuttleSpeed = 0;
+  if (shuttleTimer) {
+    clearInterval(shuttleTimer);
+    shuttleTimer = null;
+  }
+  if (video) {
+    try { video.playbackRate = 1.0; } catch {}
+    if (resumePlay && wasShuttle && video.paused && (video.src || video.srcObject)) {
+      video.play().catch(() => {});
+    }
+  }
+  syncTransportUi();
+  return wasShuttle;
+}
+
+function seekRelative(deltaSecs) {
+  const bounds = getSeekBounds();
+  if (!bounds || !victr) return;
+  stopShuttle(false);
+  const next = Math.max(bounds.start, Math.min(bounds.end - 0.25, (video.currentTime || 0) + deltaSecs));
+  try {
+    video.currentTime = next;
+  } catch {
+    return;
+  }
+  const arrow = deltaSecs < 0 ? "<<" : ">>";
+  const sign = deltaSecs < 0 ? "" : "+";
+  const label = bounds.liveDvr
+    ? `${arrow} ${sign}${Math.round(deltaSecs)}S`
+    : `${arrow} ${sign}${Math.round(deltaSecs)}S  ${formatTimecode(next)}`;
+  victr.show_osd_action(label);
+  syncTransportUi();
+}
+
+function cycleShuttle(dir) {
+  const bounds = getSeekBounds();
+  if (!bounds || !victr) return;
+  const steps = [2, 4, 8];
+  const curDir = Math.sign(shuttleSpeed);
+  let mag = steps[0];
+  if (curDir === dir) {
+    const idx = steps.indexOf(Math.abs(shuttleSpeed));
+    mag = steps[(idx + 1) % steps.length];
+  }
+  stopShuttle(false);
+  shuttleSpeed = dir * mag;
+  if (dir > 0) {
+    // Forward shuttle: use native playbackRate up to 4x, stepped jump for 8x so audio/video stays smooth
+    if (mag <= 4) {
+      try { video.playbackRate = mag; } catch {}
+      if (video.paused) video.play().catch(() => {});
+    } else {
+      video.pause();
+      shuttleTimer = setInterval(() => {
+        const b = getSeekBounds();
+        if (!b || shuttleSpeed <= 0) { stopShuttle(false); return; }
+        const t = (video.currentTime || 0) + mag * 0.25;
+        if (t >= b.end - 0.5) {
+          video.currentTime = Math.max(b.start, b.end - 0.5);
+          stopShuttle(true);
+          victr.show_osd_action("PLAY >");
+        } else {
+          video.currentTime = t;
+        }
+        syncTransportUi();
+      }, 250);
+    }
+    victr.show_osd_action(`>> FF ${mag}X`);
+  } else {
+    // Rewind shuttle: browsers don't support negative playbackRate, so step backwards smoothly
+    video.pause();
+    shuttleTimer = setInterval(() => {
+      const b = getSeekBounds();
+      if (!b || shuttleSpeed >= 0) { stopShuttle(false); return; }
+      const t = (video.currentTime || 0) - mag * 0.25;
+      if (t <= b.start + 0.1) {
+        video.currentTime = b.start;
+        stopShuttle(true);
+        victr.show_osd_action("PLAY >");
+      } else {
+        video.currentTime = t;
+      }
+      syncTransportUi();
+    }, 250);
+    victr.show_osd_action(`<< RW ${mag}X`);
+  }
+  syncTransportUi();
+}
+
+function togglePlayPause() {
+  if (!(video.src || video.srcObject)) return;
+  if (stopShuttle(true)) {
+    victr?.show_osd_action("PLAY >");
+    return;
+  }
+  if (video.paused) {
+    video.play().catch(() => {});
+    victr?.show_osd_action("PLAY >");
+  } else {
+    video.pause();
+    victr?.show_osd_action("PAUSE ||");
+  }
+  syncTransportUi();
+}
+
+function syncTransportUi() {
+  const sec = $("transport-section");
+  const rem = $("remote-transport");
+  const bounds = getSeekBounds();
+  const visible = bounds !== null;
+  if (sec) sec.classList.toggle("hidden", !visible);
+  if (rem) rem.classList.toggle("hidden", !visible);
+  if (!visible) return;
+
+  const slider = $("sl-seek");
+  const timeEl = $("transport-time");
+  const rwBtn = $("btn-rw");
+  const ffBtn = $("btn-ff");
+  const ppBtn = $("btn-playpause");
+  const cur = Math.max(bounds.start, Math.min(bounds.end, video.currentTime || bounds.start));
+
+  if (slider && !seekDragging) {
+    slider.min = String(bounds.start);
+    slider.max = String(bounds.end);
+    slider.value = String(cur);
+  }
+  if (timeEl) {
+    if (bounds.liveDvr) {
+      const behind = Math.max(0, Math.round(bounds.end - cur));
+      timeEl.textContent = behind <= 3 ? "LIVE" : `-${formatTimecode(behind)} LIVE`;
+    } else {
+      timeEl.textContent = `${formatTimecode(cur)} / ${formatTimecode(bounds.end)}`;
+    }
+  }
+  if (rwBtn) {
+    rwBtn.classList.toggle("active", shuttleSpeed < 0);
+    rwBtn.textContent = shuttleSpeed < 0 ? `« ${Math.abs(shuttleSpeed)}x` : "« RW";
+  }
+  if (ffBtn) {
+    ffBtn.classList.toggle("active", shuttleSpeed > 0);
+    ffBtn.textContent = shuttleSpeed > 0 ? `${shuttleSpeed}x »` : "FF »";
+  }
+  if (ppBtn) {
+    ppBtn.textContent = shuttleSpeed !== 0 ? "▶ 1x" : video.paused ? "▶ Play" : "❚❚ Pause";
+  }
+}
+
 function stopCurrentStream() {
+  stopShuttle(false);
   if (hls) {
     hls.destroy();
     hls = null;
@@ -542,6 +727,7 @@ function stopCurrentStream() {
   video.srcObject = null;
   video.removeAttribute("src");
   video.load();
+  syncTransportUi();
 }
 
 function isImageUrl(url) {
@@ -1413,6 +1599,45 @@ function wireControls() {
   $("btn-mute").addEventListener("click", () => { ensureAudioGraph(); victr.toggle_mute(); syncUiFromEngine(); });
   $("sl-vol").addEventListener("input", (e) => { ensureAudioGraph(); victr.set_volume(parseFloat(e.target.value)); syncUiFromEngine(); });
 
+  $("btn-rw")?.addEventListener("click", () => { ensureAudioGraph(); cycleShuttle(-1); });
+  $("btn-back10")?.addEventListener("click", () => { ensureAudioGraph(); seekRelative(-10); });
+  $("btn-playpause")?.addEventListener("click", () => { ensureAudioGraph(); togglePlayPause(); });
+  $("btn-fwd10")?.addEventListener("click", () => { ensureAudioGraph(); seekRelative(10); });
+  $("btn-ff")?.addEventListener("click", () => { ensureAudioGraph(); cycleShuttle(1); });
+
+  const seekSlider = $("sl-seek");
+  if (seekSlider) {
+    seekSlider.addEventListener("pointerdown", () => { seekDragging = true; });
+    seekSlider.addEventListener("input", () => {
+      seekDragging = true;
+      const bounds = getSeekBounds();
+      const timeEl = $("transport-time");
+      if (bounds && timeEl) {
+        const v = parseFloat(seekSlider.value);
+        timeEl.textContent = bounds.liveDvr
+          ? `-${formatTimecode(Math.max(0, bounds.end - v))} LIVE`
+          : `${formatTimecode(v)} / ${formatTimecode(bounds.end)}`;
+      }
+    });
+    const commitSeek = () => {
+      if (!seekDragging) return;
+      seekDragging = false;
+      const bounds = getSeekBounds();
+      if (!bounds) return;
+      stopShuttle(false);
+      const target = Math.max(bounds.start, Math.min(bounds.end - 0.25, parseFloat(seekSlider.value)));
+      try { video.currentTime = target; } catch {}
+      victr.show_osd_action(`SEEK ${formatTimecode(target)}`);
+      syncTransportUi();
+    };
+    seekSlider.addEventListener("change", commitSeek);
+    seekSlider.addEventListener("pointerup", commitSeek);
+  }
+  video.addEventListener("loadedmetadata", syncTransportUi);
+  video.addEventListener("durationchange", syncTransportUi);
+  video.addEventListener("play", syncTransportUi);
+  video.addEventListener("pause", syncTransportUi);
+
   remoteEl.querySelectorAll("[data-act]").forEach((btn) => {
     btn.addEventListener("click", () => {
       ensureAudioGraph();
@@ -1436,8 +1661,19 @@ function wireControls() {
         case "vol-down": victr.adjust_volume(-0.05); syncUiFromEngine(); break;
         case "vol-up": victr.adjust_volume(0.05); syncUiFromEngine(); break;
         case "play":
-          if (video.paused) { video.play().catch(() => {}); victr.show_osd_action("PLAY >"); }
-          else { video.pause(); victr.show_osd_action("PAUSE ||"); }
+          togglePlayPause();
+          break;
+        case "rw":
+          cycleShuttle(-1);
+          break;
+        case "seek-back":
+          seekRelative(-10);
+          break;
+        case "seek-fwd":
+          seekRelative(10);
+          break;
+        case "ff":
+          cycleShuttle(1);
           break;
         case "retry":
           if (currentSource.type === "url") tuneUrl(currentSource.url, currentSource);
@@ -1630,12 +1866,27 @@ function wireControls() {
       case "f": case "F":
         toggleFullscreen();
         break;
+      case "ArrowLeft":
+        if (isVideoSeekable()) { e.preventDefault(); seekRelative(e.shiftKey ? -30 : -10); }
+        break;
+      case "ArrowRight":
+        if (isVideoSeekable()) { e.preventDefault(); seekRelative(e.shiftKey ? 30 : 10); }
+        break;
+      case "j": case "J":
+        if (isVideoSeekable()) { e.preventDefault(); seekRelative(-10); }
+        break;
+      case "l": case "L":
+        if (isVideoSeekable()) { e.preventDefault(); seekRelative(10); }
+        break;
+      case ",": case "<":
+        if (isVideoSeekable()) { e.preventDefault(); cycleShuttle(-1); }
+        break;
+      case ".": case ">":
+        if (isVideoSeekable()) { e.preventDefault(); cycleShuttle(1); }
+        break;
       case " ":
         e.preventDefault();
-        if (video.src || video.srcObject) {
-          if (video.paused) { video.play().catch(() => {}); victr.show_osd_action("PLAY >"); }
-          else { video.pause(); victr.show_osd_action("PAUSE ||"); }
-        }
+        togglePlayPause();
         break;
     }
   });
@@ -1861,6 +2112,7 @@ async function boot() {
     }
   }
 
+  let lastTransportSync = 0;
   function frame(now) {
     const dt = (now - lastTs) / 1000;
     lastTs = now;
@@ -1871,6 +2123,10 @@ async function boot() {
 
     if (!victr.is_guide_active() && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && !video.ended) {
       victr.upload_video_frame(video);
+    }
+    if (now - lastTransportSync > 250) {
+      lastTransportSync = now;
+      syncTransportUi();
     }
     if (currentSource.hasItems && currentSource.itemId && !video.paused && Number.isFinite(video.duration) && now - lastResumeSave > 15000) {
       lastResumeSave = now;

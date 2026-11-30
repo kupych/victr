@@ -127,6 +127,22 @@
           </div>
         </section>
 
+        <!-- Seek / VCR Transport (auto-shown when current video/DVR is seekable) -->
+        <section id="transport-section" class="group hidden">
+          <div class="group-title">
+            <span>PLAYBACK &amp; VCR</span>
+            <span id="transport-time" class="transport-time">00:00 / 00:00</span>
+          </div>
+          <input id="sl-seek" class="seek-slider" type="range" min="0" max="100" step="0.5" value="0" aria-label="Seek position" />
+          <div class="row transport-row">
+            <button id="btn-rw" type="button" class="btn sm" title="Rewind shuttle 2x/4x/8x (< or ,)">&laquo; RW</button>
+            <button id="btn-back10" type="button" class="btn sm" title="Skip back 10s (Left / J)">-10s</button>
+            <button id="btn-playpause" type="button" class="btn sm accent" title="Play / Pause (Space)">&#9654; / &#10074;&#10074;</button>
+            <button id="btn-fwd10" type="button" class="btn sm" title="Skip ahead 10s (Right / L)">+10s</button>
+            <button id="btn-ff" type="button" class="btn sm" title="Fast-forward shuttle 2x/4x/8x (> or .)">FF &raquo;</button>
+          </div>
+        </section>
+
         <!-- Receiver Quick Actions -->
         <section class="group">
           <div class="group-title">RECEIVER</div>
@@ -255,6 +271,12 @@
       <button class="rbtn" data-act="vol-down">VOL -</button>
       <button class="rbtn" data-act="retry">RETRY (R)</button>
       <button class="rbtn" data-act="vol-up">VOL +</button>
+    </div>
+    <div id="remote-transport" class="rem-grid cols-4 hidden">
+      <button class="rbtn" data-act="rw" title="Rewind shuttle">&laquo; RW</button>
+      <button class="rbtn" data-act="seek-back" title="Back 10s">-10s</button>
+      <button class="rbtn" data-act="seek-fwd" title="Forward 10s">+10s</button>
+      <button class="rbtn" data-act="ff" title="Fast-forward shuttle">FF &raquo;</button>
     </div>
     <div class="rem-sep"></div>
     <div class="rem-grid cols-3">

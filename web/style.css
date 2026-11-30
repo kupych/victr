@@ -659,6 +659,10 @@ input[type="range"] {
   grid-template-columns: repeat(3, 1fr);
 }
 
+.rem-grid.cols-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
 .rem-grid.cols-2 {
   grid-template-columns: repeat(2, 1fr);
 }
@@ -712,4 +716,36 @@ input[type="range"] {
 
 .bookmarklet-pill:active {
   cursor: grabbing;
+}
+
+#transport-section .group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.transport-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+.seek-slider {
+  width: 100%;
+  accent-color: var(--gold);
+  cursor: pointer;
+}
+
+.transport-row {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+}
+
+.transport-row .btn {
+  padding: 5px 2px;
+  text-align: center;
+  white-space: nowrap;
 }
