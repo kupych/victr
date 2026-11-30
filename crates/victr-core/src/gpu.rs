@@ -296,6 +296,12 @@ struct Target {
     h: u32,
 }
 
+impl Drop for Target {
+    fn drop(&mut self) {
+        self._tex.destroy();
+    }
+}
+
 struct ViewTargets {
     w: u32,
     h: u32,
@@ -1230,24 +1236,39 @@ impl Gpu {
         }
 
         // Upload new user image or video frame if changed.
+        // Reuse `self.img_tex` in-place whenever dimensions match (avoids 60 texture allocations/sec
+        // and prevents WebGPU VK_ERROR_OUT_OF_DEVICE_MEMORY when GC lags behind frame uploads).
         if let Some((id, img)) = &fi.image {
             if *id != self.img_id {
                 self.img_id = *id;
                 let (w, h, data) = &**img;
                 let w = (*w as u32).max(1);
                 let h = (*h as u32).max(1);
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("img_tex"),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
+                let cur = self.img_tex.size();
+                if cur.width != w || cur.height != h {
+                    let usage = if cfg!(target_arch = "wasm32") {
+                        wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    } else {
+                        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+                    };
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("img_tex"),
+                        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage,
+                        view_formats: &[],
+                    });
+                    self.img_tex.destroy();
+                    self.img_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    self.img_tex = tex;
+                }
                 queue.write_texture(
-                    tex.as_image_copy(),
+                    self.img_tex.as_image_copy(),
                     data,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
@@ -1256,8 +1277,6 @@ impl Gpu {
                     },
                     wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 );
-                self.img_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                self.img_tex = tex;
                 self.img_aspect = w as f32 / h as f32;
                 self.has_img = true;
             }
@@ -1485,6 +1504,7 @@ impl Gpu {
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
+            self.img_tex.destroy();
             self.img_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.img_tex = tex;
         }

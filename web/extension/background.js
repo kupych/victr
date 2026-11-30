@@ -50,6 +50,7 @@ async function detectPageMediaUrl() {
                 AudioCodec: "aac",
                 Protocol: "hls",
                 MaxAudioChannels: "2",
+                CopyTimestamps: true,
                 BreakOnNonKeyFrames: true,
                 Context: "Streaming",
               },
@@ -61,7 +62,7 @@ async function detectPageMediaUrl() {
         const data = await resp.json();
         const ms = data?.MediaSources?.[0];
         if (ms?.TranscodingUrl) {
-          const sep = ms.TranscodingUrl.includes("api_key=") ? "" : `&api_key=${encodeURIComponent(token)}`;
+          const sep = /[?&]api_?key=/i.test(ms.TranscodingUrl) ? "" : `&api_key=${encodeURIComponent(token)}`;
           return { url: `${location.origin}${ms.TranscodingUrl}${sep}`, title };
         }
         if (ms?.Id) {
