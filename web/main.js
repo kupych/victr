@@ -1646,10 +1646,10 @@ function wireControls() {
 
   const REMOTE_THEMES = [
     { id: "sorry", bezel: "sorry_90s", label: "Sorry '90s", wordmark: "S O R R Y", model: "RM-Y95 REMOTE COMMANDER" },
-    { id: "woodgrain", bezel: "woodgrain_70s", label: "70s Woodgrain", wordmark: "ViCTR", model: "COMMANDER 74" },
-    { id: "silver", bezel: "silver_2000s", label: "2000s Silver", wordmark: "ViCTR", model: "WEGA-02" },
+    { id: "woodgrain", bezel: "woodgrain_70s", label: "70s Woodgrain", wordmark: "Z E R O T H", model: "SPACE COMMAND 74" },
+    { id: "silver", bezel: "silver_2000s", label: "2000s Silver", wordmark: "Panic", model: "TAU-02 INFRARED" },
     { id: "pvm", bezel: "studio_pvm", label: "Studio PVM", wordmark: "ViCTR", model: "BKM-90 CONTROLLER" },
-    { id: "atomic", bezel: "atomic_98", label: "Atomic '98", wordmark: "ViCTR", model: "ATOMIC '98 EDITION" },
+    { id: "atomic", bezel: "atomic_98", label: "Atomic '98", wordmark: "R U OK", model: "ATOMIC '98 EDITION" },
     { id: "basic", bezel: "woodgrain_70s", label: "Basic", wordmark: "ViCTR", model: "" },
   ];
   const REMOTE_THEME_KEY = "victr_web_remote_theme_v1";

@@ -850,9 +850,11 @@ input[type="range"] {
 .rem-wordmark {
   font-size: 14px;
   font-weight: 800;
-  letter-spacing: 0.24em;
+  letter-spacing: 0.26em;
   color: #e8ecf2;
-  font-family: Georgia, "Times New Roman", serif;
+  font-family: "Clarendon", "Rockwell", "Georgia", "Times New Roman", serif;
+  display: inline-block;
+  transform: scaleX(1.14);
 }
 
 .rem-model {
@@ -903,10 +905,16 @@ input[type="range"] {
 }
 
 .remote[data-theme="woodgrain"] .rem-wordmark {
-  color: #3a2614;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  letter-spacing: 0.16em;
+  color: #edd596;
+  background: #20140b;
+  border: 1px solid #c6aa6e;
+  border-radius: 3px;
+  padding: 2px 12px;
+  font-family: "Futura", "Century Gothic", "Trebuchet MS", sans-serif;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.22em;
+  transform: none;
 }
 
 /* Theme: Early-2000s Satin Silver WEGA */
@@ -942,10 +950,12 @@ input[type="range"] {
 }
 
 .remote[data-theme="silver"] .rem-wordmark {
-  color: #262b34;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  letter-spacing: 0.16em;
+  color: #161d2c;
+  font-family: "Arial Black", "Helvetica Neue", Helvetica, sans-serif;
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  transform: scaleX(1.1);
 }
 
 /* Theme: Studio PVM / Broadcast Control Unit */
@@ -1018,10 +1028,12 @@ input[type="range"] {
 }
 
 .remote[data-theme="atomic"] .rem-wordmark {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  letter-spacing: 0.16em;
-  color: #ecdfff;
+  font-family: "Eurostile", "Arial Black", Impact, sans-serif;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: #f0e8ff;
+  transform: scaleX(1.06);
 }
 
 /* Theme: Basic (original clean compact ViCTR remote) */

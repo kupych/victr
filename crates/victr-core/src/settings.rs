@@ -1271,10 +1271,10 @@ impl RemoteTheme {
     pub fn model_badge(self) -> &'static str {
         match self {
             RemoteTheme::Trinitron90s => "SORRY  RM-Y95",
-            RemoteTheme::Woodgrain70s => "ViCTR  COMMANDER",
-            RemoteTheme::Silver2000s => "ViCTR  WEGA-02",
+            RemoteTheme::Woodgrain70s => "ZEROTH  SPACE CMD",
+            RemoteTheme::Silver2000s => "Panic  TAU-02",
             RemoteTheme::BroadcastPvm => "ViCTR  BKM-90",
-            RemoteTheme::Translucent98 => "ViCTR  ATOMIC '98",
+            RemoteTheme::Translucent98 => "R U OK  ATOMIC '98",
             RemoteTheme::Basic => "ViCTR",
         }
     }

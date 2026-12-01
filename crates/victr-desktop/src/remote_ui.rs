@@ -525,41 +525,97 @@ pub fn show_skeuomorphic_remote(
 
             // 8. Bottom etched brand nameplate
             let plate_y = (body_rect.bottom() - 28.0).max(y + 12.0);
-            if st.theme == RemoteTheme::Trinitron90s {
-                // Iconic classic Sony-style wide-tracked silver wordmark on the black chin
-                let rule_y = plate_y - 16.0;
-                p.line_segment(
-                    [Pos2::new(x0, rule_y), Pos2::new(x0 + INNER_W, rule_y)],
-                    Stroke::new(0.8, Color32::from_rgb(66, 70, 78)),
-                );
-                p.text(
-                    Pos2::new(body_rect.center().x, plate_y - 3.0),
-                    Align2::CENTER_CENTER,
-                    "S O R R Y",
-                    FontId::proportional(14.5),
-                    Color32::from_rgb(232, 236, 242),
-                );
-                p.text(
-                    Pos2::new(body_rect.center().x, plate_y + 11.5),
-                    Align2::CENTER_CENTER,
-                    "RM-Y95  REMOTE COMMANDER",
-                    FontId::monospace(7.5),
-                    Color32::from_rgb(138, 144, 156),
-                );
-            } else {
-                let plate = Rect::from_center_size(
-                    Pos2::new(body_rect.center().x, plate_y),
-                    Vec2::new(152.0, 18.0),
-                );
-                p.rect_filled(plate, CornerRadius::same(4), pal.recess);
-                p.rect_stroke(plate, CornerRadius::same(4), Stroke::new(0.8, pal.body_hi), StrokeKind::Inside);
-                p.text(
-                    plate.center(),
-                    Align2::CENTER_CENTER,
-                    st.theme.model_badge(),
-                    FontId::monospace(9.5),
-                    pal.silkscreen,
-                );
+            match st.theme {
+                RemoteTheme::Trinitron90s => {
+                    let rule_y = plate_y - 16.0;
+                    p.line_segment(
+                        [Pos2::new(x0, rule_y), Pos2::new(x0 + INNER_W, rule_y)],
+                        Stroke::new(0.8, Color32::from_rgb(66, 70, 78)),
+                    );
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y - 3.0),
+                        Align2::CENTER_CENTER,
+                        "S O R R Y",
+                        FontId::proportional(14.5),
+                        Color32::from_rgb(232, 236, 242),
+                    );
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y + 11.5),
+                        Align2::CENTER_CENTER,
+                        "RM-Y95  REMOTE COMMANDER",
+                        FontId::monospace(7.5),
+                        Color32::from_rgb(138, 144, 156),
+                    );
+                }
+                RemoteTheme::Woodgrain70s => {
+                    let plate = Rect::from_center_size(
+                        Pos2::new(body_rect.center().x, plate_y + 1.0),
+                        Vec2::new(168.0, 28.0),
+                    );
+                    p.rect_filled(plate, CornerRadius::same(3), Color32::from_rgb(32, 20, 11));
+                    p.rect_stroke(plate, CornerRadius::same(3), Stroke::new(1.0, Color32::from_rgb(212, 186, 128)), StrokeKind::Inside);
+                    p.text(
+                        Pos2::new(plate.center().x, plate.center().y - 4.5),
+                        Align2::CENTER_CENTER,
+                        "Z E R O T H",
+                        FontId::proportional(12.5),
+                        Color32::from_rgb(238, 214, 154),
+                    );
+                    p.text(
+                        Pos2::new(plate.center().x, plate.center().y + 7.5),
+                        Align2::CENTER_CENTER,
+                        "SPACE COMMAND 74",
+                        FontId::monospace(7.0),
+                        Color32::from_rgb(184, 158, 108),
+                    );
+                }
+                RemoteTheme::Silver2000s => {
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y - 3.0),
+                        Align2::CENTER_CENTER,
+                        "Panic",
+                        FontId::proportional(16.0),
+                        Color32::from_rgb(26, 32, 46),
+                    );
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y + 11.5),
+                        Align2::CENTER_CENTER,
+                        "TAU-02  INFRARED",
+                        FontId::monospace(7.5),
+                        Color32::from_rgb(62, 68, 82),
+                    );
+                }
+                RemoteTheme::Translucent98 => {
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y - 3.0),
+                        Align2::CENTER_CENTER,
+                        "R U OK",
+                        FontId::proportional(14.5),
+                        Color32::from_rgb(240, 232, 255),
+                    );
+                    p.text(
+                        Pos2::new(body_rect.center().x, plate_y + 11.5),
+                        Align2::CENTER_CENTER,
+                        "ATOMIC '98  EDITION",
+                        FontId::monospace(7.5),
+                        Color32::from_rgb(188, 168, 224),
+                    );
+                }
+                RemoteTheme::BroadcastPvm | RemoteTheme::Basic => {
+                    let plate = Rect::from_center_size(
+                        Pos2::new(body_rect.center().x, plate_y),
+                        Vec2::new(152.0, 18.0),
+                    );
+                    p.rect_filled(plate, CornerRadius::same(4), pal.recess);
+                    p.rect_stroke(plate, CornerRadius::same(4), Stroke::new(0.8, pal.body_hi), StrokeKind::Inside);
+                    p.text(
+                        plate.center(),
+                        Align2::CENTER_CENTER,
+                        st.theme.model_badge(),
+                        FontId::monospace(9.5),
+                        pal.silkscreen,
+                    );
+                }
             }
 
             let _ = body_resp;

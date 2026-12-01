@@ -1077,51 +1077,310 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(acc / ws, 1.0);
 }
 
-// 5x5 bitmap wordmark helper for the classic boxy matte-black "SORRY" bezel chin.
-fn glyph_sorry_px(ch: i32, gx: i32, gy: i32) -> f32 {
-    if gx < 0 || gx > 4 || gy < 0 || gy > 4 {
-        return 0.0;
+fn boxSDF(p: vec2<f32>, half_sz: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_sz + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Resolution-independent wide Sony slab-serif analytical SDF typography for the "SORRY" bezel wordmark.
+fn sd_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn sd_box2(p: vec2<f32>, h: vec2<f32>) -> f32 {
+    let d = abs(p) - h;
+    return length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);
+}
+
+fn sd_ellipse(p: vec2<f32>, r: vec2<f32>) -> f32 {
+    let k0 = length(p / r);
+    if k0 < 1e-4 {
+        return -min(r.x, r.y);
     }
-    var bits: u32 = 0u;
-    if ch == 0 { // S
-        bits = (15u << 20u) | (16u << 15u) | (14u << 10u) | (1u << 5u) | 30u;
-    } else if ch == 1 { // O
-        bits = (14u << 20u) | (17u << 15u) | (17u << 10u) | (17u << 5u) | 14u;
-    } else if ch == 2 || ch == 3 { // R
-        bits = (30u << 20u) | (17u << 15u) | (30u << 10u) | (18u << 5u) | 17u;
-    } else if ch == 4 { // Y
-        bits = (17u << 20u) | (17u << 15u) | (10u << 10u) | (4u << 5u) | 4u;
+    let k1 = length(p / (r * r));
+    return k0 * (k0 - 1.0) / max(k1, 1e-5);
+}
+
+fn smin_sdf(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+fn sd_sorry_s(q: vec2<f32>) -> f32 {
+    // Exact C1-tangent dual modulated ellipse Sony-style 'S' (thin top/bottom arches, bold spine & swells)
+    let u1_out = sd_ellipse(q + vec2<f32>(0.0, 0.210), vec2<f32>(0.470, 0.290));
+    let u1_in = sd_ellipse(q + vec2<f32>(-0.015, 0.251), vec2<f32>(0.295, 0.171));
+    var d1 = max(u1_out, -u1_in);
+    d1 = max(d1, min(q.x - 0.012, q.y + 0.215));
+
+    let u2_out = sd_ellipse(q + vec2<f32>(0.0, -0.210), vec2<f32>(0.490, 0.290));
+    let u2_in = sd_ellipse(q + vec2<f32>(0.015, -0.251), vec2<f32>(0.305, 0.171));
+    var d2 = max(u2_out, -u2_in);
+    d2 = max(d2, min(-q.x - 0.012, 0.215 - q.y));
+
+    var d = min(d1, d2);
+    // Crisp vertical Sony slab serifs at upper-right & lower-left terminals
+    let d_ser_top = sd_box2(q - vec2<f32>(0.422, -0.355), vec2<f32>(0.036, 0.145));
+    let d_ser_bot = sd_box2(q - vec2<f32>(-0.440, 0.355), vec2<f32>(0.036, 0.145));
+    d = smin_sdf(d, d_ser_top, 0.032);
+    d = smin_sdf(d, d_ser_bot, 0.032);
+    if q.y < -0.15 {
+        d = max(d, q.x - 0.458);
     }
-    let shift = u32((4 - gy) * 5 + (4 - gx));
-    return f32((bits >> shift) & 1u);
+    if q.y > 0.15 {
+        d = max(d, -0.476 - q.x);
+    }
+    return max(d, abs(q.y) - 0.50);
+}
+
+fn sd_sorry_o(q: vec2<f32>) -> f32 {
+    // Wide extended Sony 'O' with pronounced thick vertical / thin horizontal contrast
+    return max(sd_ellipse(q, vec2<f32>(0.56, 0.50)), -sd_ellipse(q, vec2<f32>(0.365, 0.415)));
+}
+
+fn sd_sorry_r(q: vec2<f32>) -> f32 {
+    let d_stem = sd_box2(q + vec2<f32>(0.34, 0.0), vec2<f32>(0.095, 0.46));
+    let d_ser_tl = sd_box2(q + vec2<f32>(0.36, 0.462), vec2<f32>(0.21, 0.038));
+    let d_ser_bl = sd_box2(q + vec2<f32>(0.34, -0.462), vec2<f32>(0.22, 0.038));
+    let d_top = sd_box2(q + vec2<f32>(0.08, 0.460), vec2<f32>(0.26, 0.040));
+    let d_mid = sd_box2(q + vec2<f32>(0.05, -0.035), vec2<f32>(0.29, 0.040));
+
+    let bc = vec2<f32>(0.08, -0.212);
+    let d_bowl_ring = max(
+        sd_ellipse(q - bc, vec2<f32>(0.43, 0.288)),
+        -sd_ellipse(q - bc, vec2<f32>(0.245, 0.208)),
+    );
+    let d_bowl = max(d_bowl_ring, bc.x - q.x);
+    let d_leg = max(sd_seg(q, vec2<f32>(0.09, 0.04), vec2<f32>(0.47, 0.47)) - 0.092, 0.005 - q.y);
+    let d_ser_br = sd_box2(q - vec2<f32>(0.49, 0.462), vec2<f32>(0.165, 0.038));
+
+    var d = smin_sdf(d_stem, d_ser_tl, 0.05);
+    d = smin_sdf(d, d_ser_bl, 0.05);
+    d = min(d, d_top);
+    d = min(d, d_mid);
+    d = min(d, d_bowl);
+    d = min(d, d_leg);
+    d = smin_sdf(d, d_ser_br, 0.05);
+    return max(d, abs(q.y) - 0.50);
+}
+
+fn sd_sorry_y(q: vec2<f32>) -> f32 {
+    // Classic Sony 'Y': thick left arm, thinner right arm, bold center stem, wide horizontal serifs
+    let d_left = sd_seg(q, vec2<f32>(-0.45, -0.49), vec2<f32>(0.0, 0.06)) - 0.096;
+    let d_right = sd_seg(q, vec2<f32>(0.46, -0.49), vec2<f32>(0.0, 0.06)) - 0.052;
+    let d_stem = sd_box2(q - vec2<f32>(0.0, 0.25), vec2<f32>(0.096, 0.24));
+    let d_ser_tl = sd_box2(q + vec2<f32>(0.44, 0.462), vec2<f32>(0.21, 0.038));
+    let d_ser_tr = sd_box2(q - vec2<f32>(0.45, -0.462), vec2<f32>(0.19, 0.038));
+    let d_ser_bot = sd_box2(q - vec2<f32>(0.0, 0.462), vec2<f32>(0.24, 0.038));
+
+    var d = min(min(d_left, d_right), d_stem);
+    d = smin_sdf(d, d_ser_tl, 0.045);
+    d = smin_sdf(d, d_ser_tr, 0.045);
+    d = smin_sdf(d, d_ser_bot, 0.05);
+    return max(d, abs(q.y) - 0.50);
 }
 
 fn sample_sorry_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
-    // Centered on the lower chin: p is relative to logo center (0.0, 1.182)
-    let cell = 0.0082; // size of 1 glyph pixel in face coordinates
-    let step_x = 7.2 * cell; // 5px glyph + 2.2px wide Sony-style tracking
-    let total_w = 4.0 * step_x + 5.0 * cell;
-    let total_h = 5.0 * cell;
-    if abs(p.x) > total_w * 0.54 || abs(p.y) > total_h * 0.60 {
+    // Cap height = 0.044 in face coordinates, centered on the lower chin
+    let scale = 0.044;
+    if abs(p.x) > 3.7 * scale || abs(p.y) > 0.65 * scale {
         return 0.0;
     }
-    let ox = p.x + total_w * 0.5;
-    let oy = p.y + total_h * 0.5;
-    let off = min(pxw * 0.35, cell * 0.32);
-    var acc = 0.0;
-    for (var sy: i32 = 0; sy < 2; sy += 1) {
-        for (var sx: i32 = 0; sx < 2; sx += 1) {
-            let qx = ox + (f32(sx) - 0.5) * off;
-            let qy = oy + (f32(sy) - 0.5) * off;
-            let ch = i32(floor(qx / step_x));
-            if ch >= 0 && ch < 5 {
-                let lx = (qx - f32(ch) * step_x) / cell;
-                let ly = qy / cell;
-                acc += glyph_sorry_px(ch, i32(floor(lx)), i32(floor(ly)));
-            }
-        }
+    let q = p / scale;
+    var d = sd_sorry_s(q - vec2<f32>(-2.82, 0.0));
+    d = min(d, sd_sorry_o(q - vec2<f32>(-1.40, 0.0)));
+    d = min(d, sd_sorry_r(q - vec2<f32>(0.02, 0.0)));
+    d = min(d, sd_sorry_r(q - vec2<f32>(1.44, 0.0)));
+    d = min(d, sd_sorry_y(q - vec2<f32>(2.78, 0.0)));
+    let aa = max(pxw / scale * 0.72, 0.012);
+    return 1.0 - smoothstep(-aa, aa, d);
+}
+
+fn sd_rbox2(p: vec2<f32>, h: vec2<f32>, r: f32) -> f32 {
+    return sd_box2(p, h - vec2<f32>(r)) - r;
+}
+
+// 1970s Zenith-inspired bold geometric uppercase "ZEROTH" wordmark
+fn sample_zeroth_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+    let scale = 0.036;
+    if abs(p.x) > 3.6 * scale || abs(p.y) > 0.65 * scale {
+        return 0.0;
     }
-    return acc * 0.25;
+    let q = p / scale;
+
+    // Z
+    let qz = q + vec2<f32>(2.85, 0.0);
+    let dz = max(
+        min(
+            min(sd_box2(qz + vec2<f32>(0.0, 0.415), vec2<f32>(0.40, 0.085)),
+                sd_box2(qz - vec2<f32>(0.0, 0.415), vec2<f32>(0.40, 0.085))),
+            sd_seg(qz, vec2<f32>(0.275, -0.385), vec2<f32>(-0.275, 0.385)) - 0.088,
+        ),
+        max(abs(qz.y) - 0.50, abs(qz.x) - 0.40),
+    );
+
+    // E
+    let qe = q + vec2<f32>(1.72, 0.0);
+    let de = min(
+        min(sd_box2(qe + vec2<f32>(0.28, 0.0), vec2<f32>(0.09, 0.50)),
+            sd_box2(qe + vec2<f32>(0.02, 0.415), vec2<f32>(0.35, 0.085))),
+        min(sd_box2(qe + vec2<f32>(0.06, 0.01), vec2<f32>(0.29, 0.080)),
+            sd_box2(qe + vec2<f32>(0.02, -0.415), vec2<f32>(0.35, 0.085))),
+    );
+
+    // R
+    let qr = q + vec2<f32>(0.60, 0.0);
+    let bc = vec2<f32>(0.08, -0.198);
+    let dr_bowl = max(
+        max(sd_ellipse(qr - bc, vec2<f32>(0.31, 0.302)), -sd_ellipse(qr - bc, vec2<f32>(0.145, 0.135))),
+        bc.x - qr.x,
+    );
+    let dr_leg = max(sd_seg(qr, vec2<f32>(0.08, 0.02), vec2<f32>(0.36, 0.52)) - 0.088, -0.02 - qr.y);
+    let dr = max(
+        min(
+            min(sd_box2(qr + vec2<f32>(0.30, 0.0), vec2<f32>(0.09, 0.50)),
+                min(sd_box2(qr + vec2<f32>(0.09, 0.415), vec2<f32>(0.26, 0.085)),
+                    sd_box2(qr + vec2<f32>(0.09, -0.02), vec2<f32>(0.26, 0.085)))),
+            min(dr_bowl, dr_leg),
+        ),
+        abs(qr.y) - 0.50,
+    );
+
+    // O
+    let qo = q - vec2<f32>(0.56, 0.0);
+    let do_ = max(sd_ellipse(qo, vec2<f32>(0.46, 0.50)), -sd_ellipse(qo, vec2<f32>(0.275, 0.33)));
+
+    // T
+    let qt = q - vec2<f32>(1.66, 0.0);
+    let dt = min(
+        sd_box2(qt + vec2<f32>(0.0, 0.415), vec2<f32>(0.41, 0.085)),
+        sd_box2(qt, vec2<f32>(0.092, 0.50)),
+    );
+
+    // H
+    let qh = q - vec2<f32>(2.78, 0.0);
+    let dh = min(
+        min(sd_box2(qh + vec2<f32>(0.31, 0.0), vec2<f32>(0.09, 0.50)),
+            sd_box2(qh - vec2<f32>(0.31, 0.0), vec2<f32>(0.09, 0.50))),
+        sd_box2(qh, vec2<f32>(0.31, 0.082)),
+    );
+
+    let d = min(min(dz, de), min(min(dr, do_), min(dt, dh)));
+    let aa = max(pxw / scale * 0.72, 0.012);
+    return 1.0 - smoothstep(-aa, aa, d);
+}
+
+// 2000s Panasonic-inspired heavy Helvetica Black mixed-case "Panic" wordmark
+fn sample_panic_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+    let scale = 0.044;
+    if abs(p.x) > 2.4 * scale || abs(p.y) > 0.65 * scale {
+        return 0.0;
+    }
+    let q = vec2<f32>(p.x / (scale * 1.12), p.y / scale);
+
+    // P
+    let qp = q + vec2<f32>(1.56, 0.0);
+    let pbc = vec2<f32>(0.06, -0.175);
+    let dp_bowl = max(
+        max(sd_ellipse(qp - pbc, vec2<f32>(0.38, 0.325)), -sd_ellipse(qp - pbc, vec2<f32>(0.145, 0.115))),
+        pbc.x - qp.x,
+    );
+    let dp = min(
+        min(sd_box2(qp + vec2<f32>(0.26, 0.0), vec2<f32>(0.145, 0.50)),
+            sd_box2(qp + vec2<f32>(0.09, 0.382), vec2<f32>(0.24, 0.118))),
+        min(sd_box2(qp + vec2<f32>(0.09, -0.032), vec2<f32>(0.24, 0.118)), dp_bowl),
+    );
+
+    // a (overlapped stem & arch to keep zero hairline seam)
+    let qa = q + vec2<f32>(0.72, 0.0);
+    let da_stem = sd_box2(qa - vec2<f32>(0.225, 0.255), vec2<f32>(0.130, 0.245));
+    var da_arch = max(sd_ellipse(qa - vec2<f32>(0.0, 0.04), vec2<f32>(0.355, 0.245)), -sd_ellipse(qa - vec2<f32>(0.0, 0.04), vec2<f32>(0.115, 0.105)));
+    da_arch = max(da_arch, max(qa.y - 0.055, min(-qa.x - 0.06, qa.y + 0.015)));
+    let da_belly = max(
+        max(sd_ellipse(qa + vec2<f32>(0.03, -0.275), vec2<f32>(0.365, 0.225)), -sd_ellipse(qa + vec2<f32>(0.04, -0.275), vec2<f32>(0.125, 0.082))),
+        qa.x - 0.24,
+    );
+    let da = max(min(min(da_stem, da_arch), da_belly), qa.y - 0.50);
+
+    // n
+    let qn = q - vec2<f32>(0.12, 0.0);
+    let dn_l = sd_box2(qn + vec2<f32>(0.225, -0.15), vec2<f32>(0.130, 0.35));
+    let dn_r = sd_box2(qn - vec2<f32>(0.225, 0.27), vec2<f32>(0.130, 0.23));
+    let dn_arch = max(
+        max(sd_ellipse(qn - vec2<f32>(0.0, 0.07), vec2<f32>(0.355, 0.275)), -sd_ellipse(qn - vec2<f32>(0.0, 0.07), vec2<f32>(0.095, 0.115))),
+        qn.y - 0.085,
+    );
+    let dn = max(min(min(dn_l, dn_r), dn_arch), qn.y - 0.50);
+
+    // i
+    let qi = q - vec2<f32>(0.74, 0.0);
+    let di = min(
+        sd_box2(qi - vec2<f32>(0.0, 0.15), vec2<f32>(0.132, 0.35)),
+        sd_box2(qi + vec2<f32>(0.0, 0.395), vec2<f32>(0.132, 0.105)),
+    );
+
+    // c
+    let qc = q - vec2<f32>(1.36, 0.0);
+    let dc = max(
+        max(sd_ellipse(qc - vec2<f32>(0.0, 0.15), vec2<f32>(0.370, 0.355)), -sd_ellipse(qc + vec2<f32>(0.01, -0.15), vec2<f32>(0.140, 0.160))),
+        -sd_box2(qc - vec2<f32>(0.32, 0.15), vec2<f32>(0.30, 0.105)),
+    );
+
+    let d = min(min(dp, da), min(dn, min(di, dc)));
+    let aa = max(pxw / scale * 0.72, 0.012);
+    return 1.0 - smoothstep(-aa, aa, d);
+}
+
+// 1968-90s RCA-inspired chunky geometric block "R U OK" wordmark for Atomic '98
+fn sample_ruok_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+    let scale = 0.042;
+    if abs(p.x) > 3.0 * scale || abs(p.y) > 0.65 * scale {
+        return 0.0;
+    }
+    let q = p / scale;
+
+    // R
+    let qr = q + vec2<f32>(2.22, 0.0);
+    let dr_body = min(sd_rbox2(qr, vec2<f32>(0.45, 0.50), 0.12), sd_box2(qr + vec2<f32>(0.22, 0.0), vec2<f32>(0.23, 0.50)));
+    let dr = max(
+        max(dr_body, -sd_rbox2(qr + vec2<f32>(-0.01, 0.16), vec2<f32>(0.16, 0.11), 0.05)),
+        max(
+            max(-sd_box2(qr + vec2<f32>(0.02, -0.34), vec2<f32>(0.14, 0.22)),
+                -sd_box2(qr - vec2<f32>(0.40, 0.06), vec2<f32>(0.15, 0.065))),
+            abs(qr.y) - 0.50,
+        ),
+    );
+
+    // U
+    let qu = q + vec2<f32>(0.98, 0.0);
+    let du = max(
+        min(sd_rbox2(qu, vec2<f32>(0.44, 0.50), 0.20), sd_box2(qu + vec2<f32>(0.0, 0.22), vec2<f32>(0.44, 0.28))),
+        max(-sd_rbox2(qu + vec2<f32>(0.0, 0.14), vec2<f32>(0.16, 0.40), 0.08), abs(qu.y) - 0.50),
+    );
+
+    // O
+    let qo = q - vec2<f32>(0.58, 0.0);
+    let do_ = max(sd_rbox2(qo, vec2<f32>(0.45, 0.50), 0.22), -sd_rbox2(qo, vec2<f32>(0.17, 0.24), 0.09));
+
+    // K
+    let qk = q - vec2<f32>(1.66, 0.0);
+    let dk = max(
+        min(
+            sd_box2(qk + vec2<f32>(0.28, 0.0), vec2<f32>(0.15, 0.50)),
+            min(
+                max(sd_seg(qk, vec2<f32>(-0.15, 0.06), vec2<f32>(0.33, -0.52)) - 0.135, qk.y - 0.06),
+                max(sd_seg(qk, vec2<f32>(-0.06, -0.06), vec2<f32>(0.35, 0.52)) - 0.135, -0.06 - qk.y),
+            ),
+        ),
+        max(abs(qk.y) - 0.50, abs(qk.x) - 0.45),
+    );
+
+    let d = min(min(dr, du), min(do_, dk));
+    let aa = max(pxw / scale * 0.72, 0.012);
+    return 1.0 - smoothstep(-aa, aa, d);
 }
 
 // ---------------------------------------------------------------- 9. COMPOSITE (Linear HDR CRT)
@@ -1162,18 +1421,58 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let btheme = U.i1.w;
     if btheme > 0 && sdf > 0.07 - pxw {
         let d = sdf - 0.07;
-        let bw = 0.21;
         let e = 0.002;
         let grad = vec2<f32>(
             tubeSDF(f + vec2<f32>(e, 0.0), U.vp0.z) - tubeSDF(f - vec2<f32>(e, 0.0), U.vp0.z),
             tubeSDF(f + vec2<f32>(0.0, e), U.vp0.z) - tubeSDF(f - vec2<f32>(0.0, e), U.vp0.z),
         );
         let n2 = normalize(grad + vec2<f32>(1e-6));
-        let up = dot(n2, vec2<f32>(0.0, -1.0));
-        let bevel = 1.0 - smoothstep(0.0, 0.045, d);
-        let outer = smoothstep(bw - 0.032, bw, d);
-        let lightBevel = 0.5 - 0.5 * up;
-        let lightOuter = 0.5 + 0.5 * up;
+        let up_in = dot(n2, vec2<f32>(0.0, -1.0));
+
+        // Per-theme outer cabinet silhouette (true rectangular/sculpted TV casing instead of inflated tube corners)
+        var cab_half = vec2<f32>(1.56, 1.245);
+        var cab_cy = 0.015;
+        var cab_r = 0.032;
+        var outer_bevel_w = 0.034;
+        if btheme == 2 {
+            // Sorry '90s: sleek boxy Sony Trinitron with slightly deeper chin & subtle organic corner softening
+            cab_half = vec2<f32>(1.535, 1.235);
+            cab_cy = 0.035; // top -1.20, bottom +1.27
+            cab_r = 0.044;
+            outer_bevel_w = 0.048;
+        } else if btheme == 3 {
+            // 2000s Silver WEGA: clean flat-front metallic rectangle with gentle corner radius
+            cab_half = vec2<f32>(1.55, 1.24);
+            cab_cy = 0.030;
+            cab_r = 0.052;
+            outer_bevel_w = 0.040;
+        } else if btheme == 4 {
+            // Studio PVM: crisp boxy broadcast rack monitor
+            cab_half = vec2<f32>(1.55, 1.242);
+            cab_cy = 0.032;
+            cab_r = 0.018;
+            outer_bevel_w = 0.026;
+        } else if btheme == 5 {
+            // Atomic '98: organic late-90s rounded translucent polycarbonate shell
+            cab_half = vec2<f32>(1.56, 1.25);
+            cab_cy = 0.020;
+            cab_r = 0.115;
+            outer_bevel_w = 0.050;
+        }
+
+        let cf = f - vec2<f32>(0.0, cab_cy);
+        let cab_sdf = boxSDF(cf, cab_half, cab_r);
+        let cgrad = vec2<f32>(
+            boxSDF(cf + vec2<f32>(e, 0.0), cab_half, cab_r) - boxSDF(cf - vec2<f32>(e, 0.0), cab_half, cab_r),
+            boxSDF(cf + vec2<f32>(0.0, e), cab_half, cab_r) - boxSDF(cf - vec2<f32>(0.0, e), cab_half, cab_r),
+        );
+        let cn2 = normalize(cgrad + vec2<f32>(1e-6));
+        let up_out = dot(cn2, vec2<f32>(0.0, -1.0));
+
+        let bevel = 1.0 - smoothstep(0.0, 0.048, d);
+        let outer = smoothstep(-outer_bevel_w, 0.0, cab_sdf);
+        let lightBevel = 0.5 - 0.5 * up_in;
+        let lightOuter = 0.5 + 0.5 * up_out;
         var shade = mix(0.58, 1.0 + 0.85 * lightBevel, bevel);
         shade = mix(shade, 0.35 + 1.05 * lightOuter, outer);
 
@@ -1195,11 +1494,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         if btheme == 1 {
             // 1. 1970s Walnut Woodgrain + Brushed Champagne Chrome Console (classic default)
             var plastic = vec3<f32>(0.017, 0.016, 0.015) * shade * micro_grain;
-            let chromeMask = smoothstep(0.088, 0.094, d) * (1.0 - smoothstep(0.102, 0.108, d));
+            let chromeMask = smoothstep(0.084, 0.090, d) * (1.0 - smoothstep(0.098, 0.104, d));
             let brush = 0.90 + 0.10 * sin(f.y * 260.0 + f.x * 12.0);
             let chrome = vec3<f32>(0.14, 0.132, 0.118) * brush * (0.65 + 0.65 * lightOuter);
 
-            let woodMask = smoothstep(0.102, 0.110, d);
+            let woodMask = smoothstep(0.098, 0.106, d);
             let warp = 3.2 * vnoise(vec2<f32>(f.x * 2.4, f.y * 8.0)) + 1.4 * vnoise(vec2<f32>(f.x * 7.0, f.y * 20.0));
             let g1 = 0.5 + 0.5 * sin(f.y * 42.0 + warp);
             let g2 = 0.5 + 0.5 * sin(f.y * 115.0 + warp * 2.3 + f.x * 2.0);
@@ -1209,55 +1508,69 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
 
             cab = mix(plastic, walnut, woodMask);
             cab = mix(cab, chrome, chromeMask);
-            // Subtle brushed brass bottom chin nameplate
-            let plate = step(abs(f.x), 0.14) * step(abs(f.y - 1.19), 0.016);
-            cab = mix(cab, vec3<f32>(0.12, 0.092, 0.044) * brush * (0.7 + 0.5 * lightOuter), plate * 0.85);
+            // Vintage 70s dark-ebony chin nameplate with brushed champagne-gold "ZEROTH" wordmark
+            let plate = step(abs(f.x), 0.165) * step(abs(f.y - 1.192), 0.030);
+            let plate_rim = step(abs(f.x), 0.172) * step(abs(f.y - 1.192), 0.036) * (1.0 - plate);
+            let zeroth_mask = sample_zeroth_wordmark(f - vec2<f32>(0.0, 1.192), pxw);
+            cab = mix(cab, vec3<f32>(0.010, 0.008, 0.006), plate * 0.92);
+            cab = mix(cab, vec3<f32>(0.15, 0.125, 0.072) * brush, plate_rim * 0.85);
+            cab = mix(cab, vec3<f32>(0.24, 0.20, 0.115) * brush * (0.75 + 0.45 * lightOuter), zeroth_mask);
             cab *= amb_gain;
+            cab += vec3<f32>(0.024, 0.019, 0.010) * zeroth_mask * (0.3 + 0.7 * clamp(amb * 2.0, 0.0, 1.0));
 
             let bevel_refl = spill_tight * bevel * (0.04 + 0.14 * (0.45 + 0.55 * lightBevel));
             let plastic_spill = spill_wide * vec3<f32>(0.022, 0.021, 0.020) * (1.0 - woodMask) * (1.0 - chromeMask) * exp(-d * 18.0);
             let chrome_spill = spill_wide * vec3<f32>(0.085, 0.080, 0.072) * brush * chromeMask * (0.65 + 0.55 * lightOuter);
-            cab += bevel_refl + plastic_spill + chrome_spill;
+            let logo_spill = spill_wide * vec3<f32>(0.16, 0.14, 0.09) * zeroth_mask;
+            cab += bevel_refl + plastic_spill + chrome_spill + logo_spill;
 
             // Warm vintage amber pilot lamp on lower right
             let led_d = length(f - vec2<f32>(1.14, 1.19));
             let led_col = mix(vec3<f32>(0.18, 0.03, 0.01), vec3<f32>(1.15, 0.42, 0.05), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.012, led_d)) + 0.28 * exp(-led_d * 75.0) * pwr_on);
         } else if btheme == 2 {
-            // 2. "SORRY '90s" — Classic Boxy Matte-Black Sony Trinitron Cabinet
-            let step_groove = smoothstep(0.058, 0.063, d) * (1.0 - smoothstep(0.066, 0.072, d));
-            let pinstripe = smoothstep(0.070, 0.073, d) * (1.0 - smoothstep(0.076, 0.079, d));
-            var abs_black = vec3<f32>(0.016, 0.0165, 0.0185) * shade * micro_grain;
-            abs_black *= 1.0 - 0.55 * step_groove;
-            abs_black = mix(abs_black, vec3<f32>(0.045, 0.047, 0.054) * (0.65 + 0.6 * lightOuter), pinstripe);
+            // 2. "SORRY '90s" — True Jet-Black 1990s Sony Trinitron (simplified organic sculpted geometry)
+            let inner_cove = 1.0 - smoothstep(0.0, 0.062, d);
+            // Smooth organic sculpted outer shoulder contour + gentle overhead satin sheen
+            let shoulder = smoothstep(-0.048, -0.008, cab_sdf) * (1.0 - smoothstep(-0.006, 0.0, cab_sdf));
+            let top_rim = shoulder * pow(clamp(lightOuter, 0.0, 1.0), 1.6);
+            let fine_tex = 0.96 + 0.08 * hash12(floor(loc * 1.0));
+            // True deep matte-black Sony ABS (low linear albedo so it reads jet black, never gray)
+            let sony_shade = mix(0.62, 1.25 + 0.65 * lightBevel, inner_cove);
+            var abs_black = vec3<f32>(0.0038, 0.0040, 0.0045) * sony_shade * fine_tex;
+            // Subtle satin catch-light strictly along the softly sculpted outer shoulder & inner cove edge
+            abs_black += vec3<f32>(0.0075, 0.0078, 0.0088) * top_rim;
+            let cove_lip = smoothstep(0.052, 0.060, d) * (1.0 - smoothstep(0.062, 0.072, d));
+            abs_black += vec3<f32>(0.0032, 0.0034, 0.0038) * cove_lip * (0.4 + 0.6 * lightBevel);
 
-            // Stereo front-firing speaker grille slots flanking the lower chin
-            let in_spk = step(0.56, abs(f.x)) * step(abs(f.x), 1.12) * step(1.135, f.y) * step(f.y, 1.225);
-            let spk_slot = smoothstep(0.28, 0.62, sin(f.y * 340.0));
-            let spk_div = smoothstep(0.88, 0.96, abs(sin(f.x * 26.0)));
-            let slot_dark = in_spk * spk_slot * (1.0 - spk_div);
-            abs_black = mix(abs_black, vec3<f32>(0.004, 0.004, 0.005), slot_dark * 0.9);
+            // Simplified single horizontal sculpted chin reveal crease (classic Sony front panel contour)
+            let chin_span = step(abs(f.x), 1.44);
+            let chin_groove = (1.0 - smoothstep(0.0, 0.005, abs(f.y - 1.132))) * chin_span;
+            let chin_lip = (1.0 - smoothstep(0.0, 0.006, abs(f.y - 1.138))) * chin_span;
+            abs_black *= 1.0 - 0.65 * chin_groove;
+            abs_black += vec3<f32>(0.0022, 0.0023, 0.0026) * chin_lip;
 
-            // Dark ruby IR receiver window next to the power LED on bottom right
-            let ir_box = step(abs(f.x - 1.195), 0.026) * step(abs(f.y - 1.182), 0.014);
-            abs_black = mix(abs_black, vec3<f32>(0.014, 0.003, 0.004), ir_box);
+            // Minimalist dark-ruby IR sensor window tucked cleanly on lower-right chin
+            let ir_box = step(abs(f.x - 1.21), 0.022) * step(abs(f.y - 1.198), 0.011);
+            abs_black = mix(abs_black, vec3<f32>(0.007, 0.0012, 0.0016), ir_box);
 
-            // Brushed metallic-silver "S O R R Y" wordmark on bottom center chin
-            let sorry_mask = sample_sorry_wordmark(f - vec2<f32>(0.0, 1.182), pxw);
-            let silver_logo = vec3<f32>(0.24, 0.248, 0.265) * (0.7 + 0.4 * lightOuter);
+            // Crisp brushed-silver "S O R R Y" wordmark centered cleanly on the lower chin
+            let sorry_mask = sample_sorry_wordmark(f - vec2<f32>(0.0, 1.198), pxw);
+            let silver_logo = vec3<f32>(0.22, 0.228, 0.242) * (0.75 + 0.35 * lightOuter);
             cab = mix(abs_black, silver_logo, sorry_mask) * amb_gain;
-            // Subtle ambient-independent glint on the silver SORRY badge so it stays gently readable
-            cab += vec3<f32>(0.032, 0.034, 0.038) * sorry_mask * (0.35 + 0.65 * clamp(amb * 2.0, 0.0, 1.0));
+            // Subtle metallic glint so the SORRY wordmark remains delicately legible in dim rooms
+            cab += vec3<f32>(0.022, 0.023, 0.026) * sorry_mask * (0.30 + 0.70 * clamp(amb * 2.0, 0.0, 1.0));
 
-            let bevel_refl = spill_tight * bevel * (0.05 + 0.16 * (0.45 + 0.55 * lightBevel));
-            let body_spill = spill_wide * vec3<f32>(0.024, 0.024, 0.026) * exp(-d * 14.0);
-            let logo_spill = spill_wide * vec3<f32>(0.18, 0.18, 0.19) * sorry_mask;
+            // Glossy curved inner cove catches true color-accurate phosphor bounce; outer black stays deep
+            let bevel_refl = spill_tight * inner_cove * (0.045 + 0.15 * (0.42 + 0.58 * lightBevel));
+            let body_spill = spill_wide * vec3<f32>(0.010, 0.010, 0.011) * exp(-d * 18.0);
+            let logo_spill = spill_wide * vec3<f32>(0.15, 0.15, 0.16) * sorry_mask;
             cab += bevel_refl + body_spill + logo_spill;
 
-            // Classic Sony green-on / dim-red-standby power LED on bottom right
-            let led_d = length(f - vec2<f32>(1.265, 1.182));
-            let led_col = mix(vec3<f32>(0.32, 0.02, 0.015), vec3<f32>(0.12, 1.05, 0.34), pwr_on);
-            emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.25 * exp(-led_d * 80.0));
+            // Iconic tiny Sony green-on / dim-red-standby Power LED on lower right
+            let led_d = length(f - vec2<f32>(1.285, 1.198));
+            let led_col = mix(vec3<f32>(0.34, 0.02, 0.015), vec3<f32>(0.10, 1.05, 0.32), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.0035, 0.0095, led_d)) + 0.22 * exp(-led_d * 88.0));
         } else if btheme == 3 {
             // 3. 2000s Satin Metallic Silver WEGA Cabinet
             let inner_ring = 1.0 - smoothstep(0.048, 0.056, d);
@@ -1265,27 +1578,27 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let brush = 0.92 + 0.08 * sin(f.y * 320.0 + f.x * 8.0) + 0.03 * vnoise(vec2<f32>(f.x * 14.0, f.y * 120.0));
             let sheen = 0.78 + 0.38 * smoothstep(-1.4, 0.9, -f.x * 0.45 - f.y * 0.55);
             var silver = vec3<f32>(0.165, 0.175, 0.195) * brush * sheen * mix(0.66, 1.12, lightOuter);
-            let graphite = vec3<f32>(0.022, 0.024, 0.028) * shade * micro_grain;
+            let graphite = vec3<f32>(0.014, 0.015, 0.018) * shade * micro_grain;
             cab = mix(silver, graphite, inner_ring);
             cab *= 1.0 - 0.65 * seam;
 
             // Perforated dark-graphite stereo speaker louvers on lower left & right
-            let in_spk = step(0.60, abs(f.x)) * step(abs(f.x), 1.18) * step(1.138, f.y) * step(f.y, 1.222);
+            let in_spk = step(0.60, abs(f.x)) * step(abs(f.x), 1.24) * step(1.148, f.y) * step(f.y, 1.232);
             let dots = smoothstep(0.25, 0.65, sin(f.x * 165.0)) * smoothstep(0.25, 0.65, sin(f.y * 220.0));
-            cab = mix(cab, vec3<f32>(0.028, 0.031, 0.036), in_spk * dots * 0.85);
+            cab = mix(cab, vec3<f32>(0.024, 0.027, 0.032), in_spk * dots * 0.85);
 
-            // Recessed dark-chrome center chin nameplate
-            let badge = step(abs(f.x), 0.13) * step(abs(f.y - 1.182), 0.015);
-            cab = mix(cab, vec3<f32>(0.055, 0.060, 0.070) * brush, badge * 0.9);
+            // Silkscreened dark Panasonic-style "Panic" wordmark directly on the satin silver chin
+            let panic_mask = sample_panic_wordmark(f - vec2<f32>(0.0, 1.192), pxw);
+            cab = mix(cab, vec3<f32>(0.010, 0.014, 0.024), panic_mask * 0.96);
             cab *= amb_gain;
 
             let bevel_refl = spill_tight * bevel * (0.045 + 0.15 * (0.45 + 0.55 * lightBevel));
-            let silver_spill = spill_wide * vec3<f32>(0.085, 0.090, 0.098) * (1.0 - inner_ring) * brush * exp(-d * 11.0);
-            let ring_spill = spill_wide * vec3<f32>(0.025, 0.026, 0.028) * inner_ring * exp(-d * 18.0);
+            let silver_spill = spill_wide * vec3<f32>(0.085, 0.090, 0.098) * (1.0 - inner_ring) * (1.0 - panic_mask * 0.85) * brush * exp(-d * 11.0);
+            let ring_spill = spill_wide * vec3<f32>(0.020, 0.021, 0.024) * inner_ring * exp(-d * 18.0);
             cab += bevel_refl + silver_spill + ring_spill;
 
             // Ice-blue WEGA power LED (dim red in standby)
-            let led_d = length(f - vec2<f32>(1.26, 1.182));
+            let led_d = length(f - vec2<f32>(1.32, 1.192));
             let led_col = mix(vec3<f32>(0.32, 0.04, 0.03), vec3<f32>(0.18, 0.68, 1.25), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.28 * exp(-led_d * 78.0));
         } else if btheme == 4 {
@@ -1294,42 +1607,41 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let groove = smoothstep(0.047, 0.051, d) * (1.0 - smoothstep(0.053, 0.057, d));
             let coat = 0.95 + 0.10 * hash12(floor(loc * 1.1));
             var slate = vec3<f32>(0.046, 0.050, 0.056) * shade * coat;
-            let dark_mask = vec3<f32>(0.018, 0.020, 0.023) * shade * coat;
+            let dark_mask = vec3<f32>(0.014, 0.015, 0.018) * shade * coat;
             cab = mix(slate, dark_mask, inner_mask);
             cab *= 1.0 - 0.6 * groove;
 
             // Front broadcast calibration control bay along bottom chin
-            let bay = step(abs(f.x), 0.78) * step(1.132, f.y) * step(f.y, 1.228);
-            cab = mix(cab, vec3<f32>(0.026, 0.028, 0.032) * coat, bay * 0.85);
+            let bay = step(abs(f.x), 0.78) * step(1.142, f.y) * step(f.y, 1.238);
+            cab = mix(cab, vec3<f32>(0.022, 0.024, 0.028) * coat, bay * 0.85);
             // Tiny molded pushbuttons & calibration rotary knobs inside the front bay
-            let btn_zone = step(abs(f.x + 0.34), 0.36) * step(abs(f.y - 1.18), 0.015);
+            let btn_zone = step(abs(f.x + 0.34), 0.36) * step(abs(f.y - 1.19), 0.015);
             let btn_cell = smoothstep(0.15, 0.35, sin((f.x + 0.70) * 52.0));
             cab = mix(cab, vec3<f32>(0.075, 0.080, 0.090), btn_zone * btn_cell * 0.85);
             // 4 rotary pot dials on the right half of the calibration bay
             let kx = (f.x - 0.12) / 0.16;
             let k_idx = round(kx);
             if k_idx >= 0.0 && k_idx <= 3.0 {
-                let kd = length(vec2<f32>(f.x - (0.12 + k_idx * 0.16), f.y - 1.18));
-                cab = mix(cab, vec3<f32>(0.012, 0.013, 0.015), 1.0 - smoothstep(0.020, 0.024, kd));
+                let kd = length(vec2<f32>(f.x - (0.12 + k_idx * 0.16), f.y - 1.19));
+                cab = mix(cab, vec3<f32>(0.010, 0.011, 0.013), 1.0 - smoothstep(0.020, 0.024, kd));
                 cab = mix(cab, vec3<f32>(0.092, 0.098, 0.108), 1.0 - smoothstep(0.014, 0.018, kd));
-                cab = mix(cab, vec3<f32>(0.22, 0.23, 0.25), (1.0 - smoothstep(0.002, 0.005, abs(f.x - (0.12 + k_idx * 0.16)))) * step(f.y, 1.18) * step(1.164, f.y));
+                cab = mix(cab, vec3<f32>(0.22, 0.23, 0.25), (1.0 - smoothstep(0.002, 0.005, abs(f.x - (0.12 + k_idx * 0.16)))) * step(f.y, 1.19) * step(1.174, f.y));
             }
 
-            // 4 machined Phillips rack screws that follow corner radius geometry
-            let corner_r = U.vp0.z;
-            let sc_pos = vec2<f32>(4.0 / 3.0 - corner_r, 1.0 - corner_r) + vec2<f32>(0.7071) * (corner_r + 0.19);
-            let fp = abs(f) - sc_pos;
+            // 4 machined Phillips rack screws tucked neatly in the square cabinet corners
+            let sc_pos = cab_half - vec2<f32>(0.078, 0.078);
+            let fp = abs(cf) - sc_pos;
             let sd = length(fp);
             let screw_well = 1.0 - smoothstep(0.027, 0.032, sd);
             let screw_head = 1.0 - smoothstep(0.020, 0.024, sd);
             let phillips = ((1.0 - smoothstep(0.002, 0.005, abs(fp.x))) * step(abs(fp.y), 0.013))
                          + ((1.0 - smoothstep(0.002, 0.005, abs(fp.y))) * step(abs(fp.x), 0.013));
-            cab = mix(cab, vec3<f32>(0.012, 0.013, 0.015), screw_well);
+            cab = mix(cab, vec3<f32>(0.010, 0.011, 0.013), screw_well);
             cab = mix(cab, vec3<f32>(0.11, 0.115, 0.125), screw_head);
             cab = mix(cab, vec3<f32>(0.020, 0.022, 0.026), min(phillips, 1.0) * screw_head);
 
             // Top-center recessed broadcast Tally window
-            let tally = step(abs(f.x), 0.055) * step(abs(f.y + 1.175), 0.014);
+            let tally = step(abs(f.x), 0.055) * step(abs(f.y + 1.148), 0.014);
             cab = mix(cab, vec3<f32>(0.09, 0.025, 0.015), tally);
             cab *= amb_gain;
 
@@ -1338,14 +1650,14 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             cab += bevel_refl + metal_spill;
 
             // Green/amber PVM power & tally LEDs
-            let led_d = length(f - vec2<f32>(0.96, 1.18));
+            let led_d = length(f - vec2<f32>(0.96, 1.19));
             let led_col = mix(vec3<f32>(0.38, 0.16, 0.02), vec3<f32>(0.22, 1.05, 0.44), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.24 * exp(-led_d * 80.0));
             emissive += vec3<f32>(0.95, 0.58, 0.08) * tally * 0.22 * pwr_on;
         } else {
             // 5. 1998 Translucent Frosted Atomic Purple Polycarbonate Shell
             let frost = 0.94 + 0.12 * vnoise(f * 65.0);
-            let rim_gloss = smoothstep(bw - 0.026, bw - 0.004, d) * (0.45 + 0.55 * lightOuter);
+            let rim_gloss = smoothstep(-0.036, -0.005, cab_sdf) * (0.45 + 0.55 * lightOuter);
             var purple = vec3<f32>(0.062, 0.024, 0.135) * shade * frost;
             purple += vec3<f32>(0.11, 0.065, 0.20) * rim_gloss;
 
@@ -1355,7 +1667,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             purple = mix(purple, vec3<f32>(0.095, 0.046, 0.028) * coil_braid, coil * 0.42);
 
             // Subtle internal structural mold ribs & PCB traces along bottom/right interior
-            let pcb_zone = step(0.11, d) * step(d, 0.185) * (step(0.95, f.y) + step(1.36, f.x));
+            let pcb_zone = step(0.11, d) * step(cab_sdf, -0.025) * (step(0.95, f.y) + step(1.36, f.x));
             let trace_x = smoothstep(0.92, 0.98, abs(sin(f.x * 58.0)));
             let trace_y = smoothstep(0.92, 0.98, abs(sin(f.y * 58.0)));
             let traces = max(trace_x, trace_y) * min(pcb_zone, 1.0);
@@ -1365,23 +1677,29 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let rib = smoothstep(0.96, 0.995, abs(sin((f.x * 5.2 + f.y * 5.2) * PI))) * smoothstep(0.08, 0.11, d);
             purple *= 1.0 - 0.22 * rib;
 
+            // Frosted bright-silver RCA-style "R U OK" wordmark silkscreened on the lower chin
+            let ruok_mask = sample_ruok_wordmark(f - vec2<f32>(0.0, 1.192), pxw);
+            purple = mix(purple, vec3<f32>(0.24, 0.23, 0.28) * (0.8 + 0.3 * lightOuter), ruok_mask);
+
             cab = purple * amb_gain;
+            cab += vec3<f32>(0.028, 0.026, 0.034) * ruok_mask * (0.35 + 0.65 * clamp(amb * 2.0, 0.0, 1.0));
 
             // Real translucent subsurface phosphor refraction: screen colors glow softly through the purple shell!
             let bevel_refl = spill_tight * bevel * (0.06 + 0.18 * (0.45 + 0.55 * lightBevel));
             let subsurf = spill_wide * vec3<f32>(0.14, 0.085, 0.22) * exp(-d * 6.8) * frost;
             let rim_refract = spill_wide * vec3<f32>(0.16, 0.11, 0.25) * rim_gloss * 0.45;
-            cab += bevel_refl + subsurf + rim_refract;
+            let ruok_spill = spill_wide * vec3<f32>(0.18, 0.18, 0.22) * ruok_mask;
+            cab += bevel_refl + subsurf + rim_refract + ruok_spill;
 
             // Neon mint-green Atomic '98 power LED
-            let led_d = length(f - vec2<f32>(1.24, 1.182));
+            let led_d = length(f - vec2<f32>(1.24, 1.19));
             let led_col = mix(vec3<f32>(0.36, 0.04, 0.18), vec3<f32>(0.22, 1.18, 0.86), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.012, led_d)) + 0.34 * exp(-led_d * 65.0));
         }
 
         let bz_lin = (cab + emissive) * U.glass1.y;
         let a = smoothstep(0.07 - pxw, 0.07 + pxw, sdf);
-        let outside = smoothstep(bw - pxw, bw + pxw, d);
+        let outside = smoothstep(-pxw, pxw, cab_sdf);
         scene_lin = mix(scene_lin, bz_lin, a);
         scene_lin = mix(scene_lin, room, outside);
     } else if btheme == 0 && sdf > 0.07 {
