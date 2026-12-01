@@ -14,7 +14,7 @@ use crate::osd::TvOsd;
 use crate::plex::PlexManager;
 use crate::provider::{self, ActiveWatch, ArtworkImage, Channel, ChannelKind, MediaItem, TuneTarget};
 use crate::retro::{self, RetroManager, RetroPlayer};
-use crate::settings::{self, AppConfig, Input, LastWatched, Mask, Pattern, PhosphorSet, QualityMode, RemoteTheme, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
+use crate::settings::{self, AppConfig, BezelTheme, Input, LastWatched, Mask, Pattern, PhosphorSet, QualityMode, RemoteTheme, Settings, StartupDestination, StartupPreset, TapeSpeed, UserPreset};
 use crate::sim::Sim;
 use crate::splash::{SplashEvent, SplashState};
 use crate::teletext::{self, TeletextInfo, TeletextMode, TeletextRenderer};
@@ -714,6 +714,9 @@ impl CrtApp {
         if let Some(p) = pattern {
             s.pattern = Pattern::ALL[p.min(Pattern::ALL.len() - 1)];
         }
+        s.bezel_theme = app_cfg
+            .bezel_theme
+            .unwrap_or_else(|| app_cfg.remote_theme.matching_bezel());
 
         let mut sim = Sim::new();
         if screenshot.is_some() || !app_cfg.cold_power_on {
@@ -1143,6 +1146,7 @@ impl CrtApp {
             self.s.hdr_ui_nits = old.hdr_ui_nits;
             self.s.chaos = old.chaos;
             self.s.chaos_rate = old.chaos_rate;
+            self.s.bezel_theme = old.bezel_theme;
         } else if let Some(p) = &self.player {
             p.volume((self.s.volume * 100.0) as f64);
             p.audio_delay(self.s.audio_sync_ms as f64 / 1000.0);
@@ -5997,6 +6001,27 @@ impl CrtApp {
                 sl(ui, &mut s.eye_ms, 0.0..=60.0, "Eye / camera integration (ms)", "How long your eye (or a camera) blends successive fields. 0 = a fast shutter.");
                 ui.checkbox(&mut s.show_bezel, "Show cabinet bezel");
                 ui.horizontal_wrapped(|ui| {
+                    ui.label("Cabinet bezel theme");
+                    let mut bt = self.app_cfg.bezel_theme;
+                    if ui
+                        .selectable_label(bt.is_none(), "Match Remote")
+                        .on_hover_text("Automatically match the TV cabinet bezel to your selected TV Remote theme")
+                        .clicked()
+                    {
+                        bt = None;
+                    }
+                    for theme in BezelTheme::ALL.iter().copied() {
+                        if ui.selectable_label(bt == Some(theme), theme.label()).clicked() {
+                            bt = Some(theme);
+                        }
+                    }
+                    if bt != self.app_cfg.bezel_theme {
+                        self.app_cfg.bezel_theme = bt;
+                        s.bezel_theme = bt.unwrap_or_else(|| self.app_cfg.remote_theme.matching_bezel());
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
                     ui.label("TV Remote theme");
                     let mut rt = self.app_cfg.remote_theme;
                     for theme in RemoteTheme::ALL.iter().copied() {
@@ -6006,6 +6031,9 @@ impl CrtApp {
                     }
                     if rt != self.app_cfg.remote_theme {
                         self.app_cfg.remote_theme = rt;
+                        if self.app_cfg.bezel_theme.is_none() {
+                            s.bezel_theme = rt.matching_bezel();
+                        }
                         let _ = settings::save_app_config(&self.app_cfg);
                     }
                 });
@@ -7502,6 +7530,9 @@ impl CrtApp {
                 } else {
                     self.app_cfg.remote_theme.next()
                 };
+                if self.app_cfg.bezel_theme.is_none() {
+                    self.s.bezel_theme = self.app_cfg.remote_theme.matching_bezel();
+                }
                 let _ = settings::save_app_config(&self.app_cfg);
                 return;
             }
@@ -7683,6 +7714,9 @@ impl CrtApp {
                         });
                     if rt != self.app_cfg.remote_theme {
                         self.app_cfg.remote_theme = rt;
+                        if self.app_cfg.bezel_theme.is_none() {
+                            self.s.bezel_theme = rt.matching_bezel();
+                        }
                         let _ = settings::save_app_config(&self.app_cfg);
                     }
                 });

@@ -1077,6 +1077,53 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(acc / ws, 1.0);
 }
 
+// 5x5 bitmap wordmark helper for the classic boxy matte-black "SORRY" bezel chin.
+fn glyph_sorry_px(ch: i32, gx: i32, gy: i32) -> f32 {
+    if gx < 0 || gx > 4 || gy < 0 || gy > 4 {
+        return 0.0;
+    }
+    var bits: u32 = 0u;
+    if ch == 0 { // S
+        bits = (15u << 20u) | (16u << 15u) | (14u << 10u) | (1u << 5u) | 30u;
+    } else if ch == 1 { // O
+        bits = (14u << 20u) | (17u << 15u) | (17u << 10u) | (17u << 5u) | 14u;
+    } else if ch == 2 || ch == 3 { // R
+        bits = (30u << 20u) | (17u << 15u) | (30u << 10u) | (18u << 5u) | 17u;
+    } else if ch == 4 { // Y
+        bits = (17u << 20u) | (17u << 15u) | (10u << 10u) | (4u << 5u) | 4u;
+    }
+    let shift = u32((4 - gy) * 5 + (4 - gx));
+    return f32((bits >> shift) & 1u);
+}
+
+fn sample_sorry_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+    // Centered on the lower chin: p is relative to logo center (0.0, 1.182)
+    let cell = 0.0082; // size of 1 glyph pixel in face coordinates
+    let step_x = 7.2 * cell; // 5px glyph + 2.2px wide Sony-style tracking
+    let total_w = 4.0 * step_x + 5.0 * cell;
+    let total_h = 5.0 * cell;
+    if abs(p.x) > total_w * 0.54 || abs(p.y) > total_h * 0.60 {
+        return 0.0;
+    }
+    let ox = p.x + total_w * 0.5;
+    let oy = p.y + total_h * 0.5;
+    let off = min(pxw * 0.35, cell * 0.32);
+    var acc = 0.0;
+    for (var sy: i32 = 0; sy < 2; sy += 1) {
+        for (var sx: i32 = 0; sx < 2; sx += 1) {
+            let qx = ox + (f32(sx) - 0.5) * off;
+            let qy = oy + (f32(sy) - 0.5) * off;
+            let ch = i32(floor(qx / step_x));
+            if ch >= 0 && ch < 5 {
+                let lx = (qx - f32(ch) * step_x) / cell;
+                let ly = qy / cell;
+                acc += glyph_sorry_px(ch, i32(floor(lx)), i32(floor(ly)));
+            }
+        }
+    }
+    return acc * 0.25;
+}
+
 // ---------------------------------------------------------------- 9. COMPOSITE (Linear HDR CRT)
 // t0 = eye, t1 = diffuse_q, t2 = halation_q
 // Outputs pure linear scene-referred HDR light (1.0 = nominal paper white; phosphors peak 3-5x+).
@@ -1112,7 +1159,8 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     var scene_lin = lin * U.glass1.y;
     let room = vec3<f32>(0.0);
 
-    if U.i1.w == 1 && sdf > 0.07 - pxw {
+    let btheme = U.i1.w;
+    if btheme > 0 && sdf > 0.07 - pxw {
         let d = sdf - 0.07;
         let bw = 0.21;
         let e = 0.002;
@@ -1129,49 +1177,214 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         var shade = mix(0.58, 1.0 + 0.85 * lightBevel, bevel);
         shade = mix(shade, 0.35 + 1.05 * lightOuter, outer);
 
-        var plastic = vec3<f32>(0.017, 0.016, 0.015) * shade;
-        plastic *= 0.93 + 0.14 * hash12(floor(loc * 0.8));
-
-        let chromeMask = smoothstep(0.088, 0.094, d) * (1.0 - smoothstep(0.102, 0.108, d));
-        let brush = 0.90 + 0.10 * sin(f.y * 260.0 + f.x * 12.0);
-        let chrome = vec3<f32>(0.14, 0.132, 0.118) * brush * (0.65 + 0.65 * lightOuter);
-
-        let woodMask = smoothstep(0.102, 0.110, d);
-        let warp = 3.2 * vnoise(vec2<f32>(f.x * 2.4, f.y * 8.0)) + 1.4 * vnoise(vec2<f32>(f.x * 7.0, f.y * 20.0));
-        let g1 = 0.5 + 0.5 * sin(f.y * 42.0 + warp);
-        let g2 = 0.5 + 0.5 * sin(f.y * 115.0 + warp * 2.3 + f.x * 2.0);
-        let grain = g1 * 0.68 + g2 * 0.32;
-        var walnut = mix(vec3<f32>(0.022, 0.010, 0.0045), vec3<f32>(0.068, 0.031, 0.012), grain);
-        walnut *= shade * (0.94 + 0.12 * vnoise(f * 36.0));
-
-        var cab = mix(plastic, walnut, woodMask);
-        cab = mix(cab, chrome, chromeMask);
-        // Ambient room lighting scales smoothly down to true dark when Room light -> 0.
-        cab *= amb * 2.6;
-
-        // Real CRT phosphor screen spill (independent of Room light!):
-        // Sample the glowing picture just inside the nearest glass edge so the inner plastic
-        // bevel, brushed metal trim, and satin walnut catch true color-accurate reflections.
+        // Real CRT phosphor screen spill (independent of Room light):
         let duv_scale = vec2<f32>(vpx.y / vpx.x, 1.0) / max(2.0 * view.z * (1.0 + curv * r2), 0.001);
         let uv_near = clamp(uv - n2 * (d * 1.15 + 0.045) * duv_scale, vec2<f32>(0.005), vec2<f32>(0.995));
         let uv_far = clamp(uv - n2 * (d * 0.75 + 0.085) * duv_scale, vec2<f32>(0.005), vec2<f32>(0.995));
         let spill_tight = max(m_phos * textureSampleLevel(t1, s_linear, uv_near, 0.0).rgb, vec3<f32>(0.0)) * U.glass2.rgb;
         let spill_wide = max(m_phos * textureSampleLevel(t2, s_linear, uv_far, 0.0).rgb, vec3<f32>(0.0)) * U.glass2.rgb;
 
-        // Glossy mirror-like reflection strictly on the inward-facing recessed plastic bevel
-        let bevel_refl = spill_tight * bevel * (0.04 + 0.14 * (0.45 + 0.55 * lightBevel));
-        // Subtle bounce inside the dark plastic recess only (never bleeding through the opaque walnut)
-        let plastic_spill = spill_wide * vec3<f32>(0.022, 0.021, 0.020) * (1.0 - woodMask) * (1.0 - chromeMask) * exp(-d * 18.0);
-        // Tight specular glint along the brushed metal trim strip (outer walnut stays solid & opaque)
-        let chrome_spill = spill_wide * vec3<f32>(0.085, 0.080, 0.072) * brush * chromeMask * (0.65 + 0.55 * lightOuter);
+        // Power state for live physical bezel LED (active even when Room light = 0)
+        let pwr_on = clamp(U.emission.x * 1.35, 0.0, 1.0);
+        let amb_gain = amb * 2.6;
+        let micro_grain = 0.93 + 0.14 * hash12(floor(loc * 0.8));
 
-        cab += bevel_refl + plastic_spill + chrome_spill;
-        let bz_lin = cab * U.glass1.y;
+        var cab = vec3<f32>(0.0);
+        var emissive = vec3<f32>(0.0);
+
+        if btheme == 1 {
+            // 1. 1970s Walnut Woodgrain + Brushed Champagne Chrome Console (classic default)
+            var plastic = vec3<f32>(0.017, 0.016, 0.015) * shade * micro_grain;
+            let chromeMask = smoothstep(0.088, 0.094, d) * (1.0 - smoothstep(0.102, 0.108, d));
+            let brush = 0.90 + 0.10 * sin(f.y * 260.0 + f.x * 12.0);
+            let chrome = vec3<f32>(0.14, 0.132, 0.118) * brush * (0.65 + 0.65 * lightOuter);
+
+            let woodMask = smoothstep(0.102, 0.110, d);
+            let warp = 3.2 * vnoise(vec2<f32>(f.x * 2.4, f.y * 8.0)) + 1.4 * vnoise(vec2<f32>(f.x * 7.0, f.y * 20.0));
+            let g1 = 0.5 + 0.5 * sin(f.y * 42.0 + warp);
+            let g2 = 0.5 + 0.5 * sin(f.y * 115.0 + warp * 2.3 + f.x * 2.0);
+            let grain = g1 * 0.68 + g2 * 0.32;
+            var walnut = mix(vec3<f32>(0.022, 0.010, 0.0045), vec3<f32>(0.068, 0.031, 0.012), grain);
+            walnut *= shade * (0.94 + 0.12 * vnoise(f * 36.0));
+
+            cab = mix(plastic, walnut, woodMask);
+            cab = mix(cab, chrome, chromeMask);
+            // Subtle brushed brass bottom chin nameplate
+            let plate = step(abs(f.x), 0.14) * step(abs(f.y - 1.19), 0.016);
+            cab = mix(cab, vec3<f32>(0.12, 0.092, 0.044) * brush * (0.7 + 0.5 * lightOuter), plate * 0.85);
+            cab *= amb_gain;
+
+            let bevel_refl = spill_tight * bevel * (0.04 + 0.14 * (0.45 + 0.55 * lightBevel));
+            let plastic_spill = spill_wide * vec3<f32>(0.022, 0.021, 0.020) * (1.0 - woodMask) * (1.0 - chromeMask) * exp(-d * 18.0);
+            let chrome_spill = spill_wide * vec3<f32>(0.085, 0.080, 0.072) * brush * chromeMask * (0.65 + 0.55 * lightOuter);
+            cab += bevel_refl + plastic_spill + chrome_spill;
+
+            // Warm vintage amber pilot lamp on lower right
+            let led_d = length(f - vec2<f32>(1.14, 1.19));
+            let led_col = mix(vec3<f32>(0.18, 0.03, 0.01), vec3<f32>(1.15, 0.42, 0.05), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.004, 0.012, led_d)) + 0.28 * exp(-led_d * 75.0) * pwr_on);
+        } else if btheme == 2 {
+            // 2. "SORRY '90s" — Classic Boxy Matte-Black Sony Trinitron Cabinet
+            let step_groove = smoothstep(0.058, 0.063, d) * (1.0 - smoothstep(0.066, 0.072, d));
+            let pinstripe = smoothstep(0.070, 0.073, d) * (1.0 - smoothstep(0.076, 0.079, d));
+            var abs_black = vec3<f32>(0.016, 0.0165, 0.0185) * shade * micro_grain;
+            abs_black *= 1.0 - 0.55 * step_groove;
+            abs_black = mix(abs_black, vec3<f32>(0.045, 0.047, 0.054) * (0.65 + 0.6 * lightOuter), pinstripe);
+
+            // Stereo front-firing speaker grille slots flanking the lower chin
+            let in_spk = step(0.56, abs(f.x)) * step(abs(f.x), 1.12) * step(1.135, f.y) * step(f.y, 1.225);
+            let spk_slot = smoothstep(0.28, 0.62, sin(f.y * 340.0));
+            let spk_div = smoothstep(0.88, 0.96, abs(sin(f.x * 26.0)));
+            let slot_dark = in_spk * spk_slot * (1.0 - spk_div);
+            abs_black = mix(abs_black, vec3<f32>(0.004, 0.004, 0.005), slot_dark * 0.9);
+
+            // Dark ruby IR receiver window next to the power LED on bottom right
+            let ir_box = step(abs(f.x - 1.195), 0.026) * step(abs(f.y - 1.182), 0.014);
+            abs_black = mix(abs_black, vec3<f32>(0.014, 0.003, 0.004), ir_box);
+
+            // Brushed metallic-silver "S O R R Y" wordmark on bottom center chin
+            let sorry_mask = sample_sorry_wordmark(f - vec2<f32>(0.0, 1.182), pxw);
+            let silver_logo = vec3<f32>(0.24, 0.248, 0.265) * (0.7 + 0.4 * lightOuter);
+            cab = mix(abs_black, silver_logo, sorry_mask) * amb_gain;
+            // Subtle ambient-independent glint on the silver SORRY badge so it stays gently readable
+            cab += vec3<f32>(0.032, 0.034, 0.038) * sorry_mask * (0.35 + 0.65 * clamp(amb * 2.0, 0.0, 1.0));
+
+            let bevel_refl = spill_tight * bevel * (0.05 + 0.16 * (0.45 + 0.55 * lightBevel));
+            let body_spill = spill_wide * vec3<f32>(0.024, 0.024, 0.026) * exp(-d * 14.0);
+            let logo_spill = spill_wide * vec3<f32>(0.18, 0.18, 0.19) * sorry_mask;
+            cab += bevel_refl + body_spill + logo_spill;
+
+            // Classic Sony green-on / dim-red-standby power LED on bottom right
+            let led_d = length(f - vec2<f32>(1.265, 1.182));
+            let led_col = mix(vec3<f32>(0.32, 0.02, 0.015), vec3<f32>(0.12, 1.05, 0.34), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.25 * exp(-led_d * 80.0));
+        } else if btheme == 3 {
+            // 3. 2000s Satin Metallic Silver WEGA Cabinet
+            let inner_ring = 1.0 - smoothstep(0.048, 0.056, d);
+            let seam = smoothstep(0.050, 0.055, d) * (1.0 - smoothstep(0.056, 0.061, d));
+            let brush = 0.92 + 0.08 * sin(f.y * 320.0 + f.x * 8.0) + 0.03 * vnoise(vec2<f32>(f.x * 14.0, f.y * 120.0));
+            let sheen = 0.78 + 0.38 * smoothstep(-1.4, 0.9, -f.x * 0.45 - f.y * 0.55);
+            var silver = vec3<f32>(0.165, 0.175, 0.195) * brush * sheen * mix(0.66, 1.12, lightOuter);
+            let graphite = vec3<f32>(0.022, 0.024, 0.028) * shade * micro_grain;
+            cab = mix(silver, graphite, inner_ring);
+            cab *= 1.0 - 0.65 * seam;
+
+            // Perforated dark-graphite stereo speaker louvers on lower left & right
+            let in_spk = step(0.60, abs(f.x)) * step(abs(f.x), 1.18) * step(1.138, f.y) * step(f.y, 1.222);
+            let dots = smoothstep(0.25, 0.65, sin(f.x * 165.0)) * smoothstep(0.25, 0.65, sin(f.y * 220.0));
+            cab = mix(cab, vec3<f32>(0.028, 0.031, 0.036), in_spk * dots * 0.85);
+
+            // Recessed dark-chrome center chin nameplate
+            let badge = step(abs(f.x), 0.13) * step(abs(f.y - 1.182), 0.015);
+            cab = mix(cab, vec3<f32>(0.055, 0.060, 0.070) * brush, badge * 0.9);
+            cab *= amb_gain;
+
+            let bevel_refl = spill_tight * bevel * (0.045 + 0.15 * (0.45 + 0.55 * lightBevel));
+            let silver_spill = spill_wide * vec3<f32>(0.085, 0.090, 0.098) * (1.0 - inner_ring) * brush * exp(-d * 11.0);
+            let ring_spill = spill_wide * vec3<f32>(0.025, 0.026, 0.028) * inner_ring * exp(-d * 18.0);
+            cab += bevel_refl + silver_spill + ring_spill;
+
+            // Ice-blue WEGA power LED (dim red in standby)
+            let led_d = length(f - vec2<f32>(1.26, 1.182));
+            let led_col = mix(vec3<f32>(0.32, 0.04, 0.03), vec3<f32>(0.18, 0.68, 1.25), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.28 * exp(-led_d * 78.0));
+        } else if btheme == 4 {
+            // 4. Industrial Studio PVM / Broadcast Rack Monitor
+            let inner_mask = 1.0 - smoothstep(0.044, 0.050, d);
+            let groove = smoothstep(0.047, 0.051, d) * (1.0 - smoothstep(0.053, 0.057, d));
+            let coat = 0.95 + 0.10 * hash12(floor(loc * 1.1));
+            var slate = vec3<f32>(0.046, 0.050, 0.056) * shade * coat;
+            let dark_mask = vec3<f32>(0.018, 0.020, 0.023) * shade * coat;
+            cab = mix(slate, dark_mask, inner_mask);
+            cab *= 1.0 - 0.6 * groove;
+
+            // Front broadcast calibration control bay along bottom chin
+            let bay = step(abs(f.x), 0.78) * step(1.132, f.y) * step(f.y, 1.228);
+            cab = mix(cab, vec3<f32>(0.026, 0.028, 0.032) * coat, bay * 0.85);
+            // Tiny molded pushbuttons & calibration rotary knobs inside the front bay
+            let btn_zone = step(abs(f.x + 0.34), 0.36) * step(abs(f.y - 1.18), 0.015);
+            let btn_cell = smoothstep(0.15, 0.35, sin((f.x + 0.70) * 52.0));
+            cab = mix(cab, vec3<f32>(0.075, 0.080, 0.090), btn_zone * btn_cell * 0.85);
+            // 4 rotary pot dials on the right half of the calibration bay
+            let kx = (f.x - 0.12) / 0.16;
+            let k_idx = round(kx);
+            if k_idx >= 0.0 && k_idx <= 3.0 {
+                let kd = length(vec2<f32>(f.x - (0.12 + k_idx * 0.16), f.y - 1.18));
+                cab = mix(cab, vec3<f32>(0.012, 0.013, 0.015), 1.0 - smoothstep(0.020, 0.024, kd));
+                cab = mix(cab, vec3<f32>(0.092, 0.098, 0.108), 1.0 - smoothstep(0.014, 0.018, kd));
+                cab = mix(cab, vec3<f32>(0.22, 0.23, 0.25), (1.0 - smoothstep(0.002, 0.005, abs(f.x - (0.12 + k_idx * 0.16)))) * step(f.y, 1.18) * step(1.164, f.y));
+            }
+
+            // 4 machined Phillips rack screws that follow corner radius geometry
+            let corner_r = U.vp0.z;
+            let sc_pos = vec2<f32>(4.0 / 3.0 - corner_r, 1.0 - corner_r) + vec2<f32>(0.7071) * (corner_r + 0.19);
+            let fp = abs(f) - sc_pos;
+            let sd = length(fp);
+            let screw_well = 1.0 - smoothstep(0.027, 0.032, sd);
+            let screw_head = 1.0 - smoothstep(0.020, 0.024, sd);
+            let phillips = ((1.0 - smoothstep(0.002, 0.005, abs(fp.x))) * step(abs(fp.y), 0.013))
+                         + ((1.0 - smoothstep(0.002, 0.005, abs(fp.y))) * step(abs(fp.x), 0.013));
+            cab = mix(cab, vec3<f32>(0.012, 0.013, 0.015), screw_well);
+            cab = mix(cab, vec3<f32>(0.11, 0.115, 0.125), screw_head);
+            cab = mix(cab, vec3<f32>(0.020, 0.022, 0.026), min(phillips, 1.0) * screw_head);
+
+            // Top-center recessed broadcast Tally window
+            let tally = step(abs(f.x), 0.055) * step(abs(f.y + 1.175), 0.014);
+            cab = mix(cab, vec3<f32>(0.09, 0.025, 0.015), tally);
+            cab *= amb_gain;
+
+            let bevel_refl = spill_tight * bevel * (0.04 + 0.13 * (0.45 + 0.55 * lightBevel));
+            let metal_spill = spill_wide * vec3<f32>(0.035, 0.037, 0.040) * exp(-d * 14.0);
+            cab += bevel_refl + metal_spill;
+
+            // Green/amber PVM power & tally LEDs
+            let led_d = length(f - vec2<f32>(0.96, 1.18));
+            let led_col = mix(vec3<f32>(0.38, 0.16, 0.02), vec3<f32>(0.22, 1.05, 0.44), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.24 * exp(-led_d * 80.0));
+            emissive += vec3<f32>(0.95, 0.58, 0.08) * tally * 0.22 * pwr_on;
+        } else {
+            // 5. 1998 Translucent Frosted Atomic Purple Polycarbonate Shell
+            let frost = 0.94 + 0.12 * vnoise(f * 65.0);
+            let rim_gloss = smoothstep(bw - 0.026, bw - 0.004, d) * (0.45 + 0.55 * lightOuter);
+            var purple = vec3<f32>(0.062, 0.024, 0.135) * shade * frost;
+            purple += vec3<f32>(0.11, 0.065, 0.20) * rim_gloss;
+
+            // Internal braided copper degaussing coil loop visible through the translucent plastic
+            let coil = smoothstep(0.046, 0.055, d) * (1.0 - smoothstep(0.078, 0.088, d));
+            let coil_braid = 0.78 + 0.22 * sin((f.x + f.y) * 90.0);
+            purple = mix(purple, vec3<f32>(0.095, 0.046, 0.028) * coil_braid, coil * 0.42);
+
+            // Subtle internal structural mold ribs & PCB traces along bottom/right interior
+            let pcb_zone = step(0.11, d) * step(d, 0.185) * (step(0.95, f.y) + step(1.36, f.x));
+            let trace_x = smoothstep(0.92, 0.98, abs(sin(f.x * 58.0)));
+            let trace_y = smoothstep(0.92, 0.98, abs(sin(f.y * 58.0)));
+            let traces = max(trace_x, trace_y) * min(pcb_zone, 1.0);
+            purple += vec3<f32>(0.035, 0.075, 0.065) * traces * 0.55;
+
+            // Internal radial structural ribs at regular intervals
+            let rib = smoothstep(0.96, 0.995, abs(sin((f.x * 5.2 + f.y * 5.2) * PI))) * smoothstep(0.08, 0.11, d);
+            purple *= 1.0 - 0.22 * rib;
+
+            cab = purple * amb_gain;
+
+            // Real translucent subsurface phosphor refraction: screen colors glow softly through the purple shell!
+            let bevel_refl = spill_tight * bevel * (0.06 + 0.18 * (0.45 + 0.55 * lightBevel));
+            let subsurf = spill_wide * vec3<f32>(0.14, 0.085, 0.22) * exp(-d * 6.8) * frost;
+            let rim_refract = spill_wide * vec3<f32>(0.16, 0.11, 0.25) * rim_gloss * 0.45;
+            cab += bevel_refl + subsurf + rim_refract;
+
+            // Neon mint-green Atomic '98 power LED
+            let led_d = length(f - vec2<f32>(1.24, 1.182));
+            let led_col = mix(vec3<f32>(0.36, 0.04, 0.18), vec3<f32>(0.22, 1.18, 0.86), pwr_on);
+            emissive += led_col * ((1.0 - smoothstep(0.004, 0.012, led_d)) + 0.34 * exp(-led_d * 65.0));
+        }
+
+        let bz_lin = (cab + emissive) * U.glass1.y;
         let a = smoothstep(0.07 - pxw, 0.07 + pxw, sdf);
         let outside = smoothstep(bw - pxw, bw + pxw, d);
         scene_lin = mix(scene_lin, bz_lin, a);
         scene_lin = mix(scene_lin, room, outside);
-    } else if U.i1.w == 0 && sdf > 0.07 {
+    } else if btheme == 0 && sdf > 0.07 {
         scene_lin = room;
     }
     return vec4<f32>(max(scene_lin, vec3<f32>(0.0)), 1.0);

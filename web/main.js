@@ -1273,6 +1273,7 @@ function buildShareUrl() {
   if (s.vcr) out.searchParams.set("vcr", "1");
   if (s.input !== "composite") out.searchParams.set("input", s.input);
   if (!s.show_bezel) out.searchParams.set("bezel", "0");
+  if (s.bezel_theme) out.searchParams.set("bezel_theme", s.bezel_theme);
   return out.toString();
 }
 
@@ -1345,6 +1346,11 @@ async function applyUrlParamsOnBoot() {
   if (params.has("input")) patch.input = params.get("input");
   if (params.has("vcr")) patch.vcr = params.get("vcr") === "1" || params.get("vcr") === "true";
   if (params.has("bezel")) patch.show_bezel = !(params.get("bezel") === "0" || params.get("bezel") === "false");
+  if (params.has("bezel_theme")) {
+    const bt = params.get("bezel_theme");
+    patch.bezel_theme = bt;
+    if ($("sel-bezel-theme")) $("sel-bezel-theme").value = bt;
+  }
   if (params.has("chaos")) patch.chaos = params.get("chaos") === "1" || params.get("chaos") === "true";
   if (Object.keys(patch).length > 0) victr.apply_settings_patch(JSON.stringify(patch));
 
@@ -1639,20 +1645,50 @@ function wireControls() {
   video.addEventListener("pause", syncTransportUi);
 
   const REMOTE_THEMES = [
-    { id: "sorry", label: "Sorry '90s", wordmark: "S O R R Y", model: "RM-Y95 REMOTE COMMANDER" },
-    { id: "woodgrain", label: "70s Woodgrain", wordmark: "ViCTR", model: "COMMANDER 74" },
-    { id: "silver", label: "2000s Silver", wordmark: "ViCTR", model: "WEGA-02" },
-    { id: "pvm", label: "Studio PVM", wordmark: "ViCTR", model: "BKM-90 CONTROLLER" },
-    { id: "atomic", label: "Atomic '98", wordmark: "ViCTR", model: "ATOMIC '98 EDITION" },
-    { id: "basic", label: "Basic", wordmark: "ViCTR", model: "" },
+    { id: "sorry", bezel: "sorry_90s", label: "Sorry '90s", wordmark: "S O R R Y", model: "RM-Y95 REMOTE COMMANDER" },
+    { id: "woodgrain", bezel: "woodgrain_70s", label: "70s Woodgrain", wordmark: "ViCTR", model: "COMMANDER 74" },
+    { id: "silver", bezel: "silver_2000s", label: "2000s Silver", wordmark: "ViCTR", model: "WEGA-02" },
+    { id: "pvm", bezel: "studio_pvm", label: "Studio PVM", wordmark: "ViCTR", model: "BKM-90 CONTROLLER" },
+    { id: "atomic", bezel: "atomic_98", label: "Atomic '98", wordmark: "ViCTR", model: "ATOMIC '98 EDITION" },
+    { id: "basic", bezel: "woodgrain_70s", label: "Basic", wordmark: "ViCTR", model: "" },
   ];
   const REMOTE_THEME_KEY = "victr_web_remote_theme_v1";
+  const BEZEL_THEME_KEY = "victr_web_bezel_theme_v1";
   let remoteThemeIdx = 0;
   try {
     const saved = localStorage.getItem(REMOTE_THEME_KEY);
     const found = REMOTE_THEMES.findIndex((t) => t.id === saved);
     if (found >= 0) remoteThemeIdx = found;
   } catch {}
+
+  const selBezelTheme = $("sel-bezel-theme");
+  let bezelThemeMode = "match";
+  try {
+    const savedBezel = localStorage.getItem(BEZEL_THEME_KEY);
+    if (savedBezel && selBezelTheme && Array.from(selBezelTheme.options).some((o) => o.value === savedBezel)) {
+      bezelThemeMode = savedBezel;
+    }
+  } catch {}
+  if (selBezelTheme && !new URLSearchParams(window.location.search).has("bezel_theme")) {
+    selBezelTheme.value = bezelThemeMode;
+  } else if (selBezelTheme) {
+    bezelThemeMode = selBezelTheme.value || "match";
+  }
+
+  function syncBezelThemeToEngine() {
+    if (!victr) return;
+    const t = REMOTE_THEMES[remoteThemeIdx] || REMOTE_THEMES[0];
+    const resolved = bezelThemeMode === "match" ? t.bezel : bezelThemeMode;
+    victr.apply_settings_patch(JSON.stringify({ bezel_theme: resolved }));
+  }
+
+  if (selBezelTheme) {
+    selBezelTheme.addEventListener("change", () => {
+      bezelThemeMode = selBezelTheme.value || "match";
+      try { localStorage.setItem(BEZEL_THEME_KEY, bezelThemeMode); } catch {}
+      syncBezelThemeToEngine();
+    });
+  }
 
   const remoteThemeBtn = $("btn-remote-theme");
   const remoteIrLed = $("remote-ir-led");
@@ -1668,6 +1704,7 @@ function wireControls() {
     if (remoteWordmark) remoteWordmark.textContent = t.wordmark;
     if (remoteModel) remoteModel.textContent = t.model;
     try { localStorage.setItem(REMOTE_THEME_KEY, t.id); } catch {}
+    syncBezelThemeToEngine();
   }
 
   function flashRemoteIr() {

@@ -16,7 +16,7 @@ use victr_core::osd::TvOsd;
 use victr_core::provider::{
     self, Channel, ChannelKind, MediaItem, OpenChannelWatchState, TuneTarget, make_callsign,
 };
-use victr_core::settings::{self, Input, Mask, Pattern, Settings, TapeSpeed};
+use victr_core::settings::{self, BezelTheme, Input, Mask, Pattern, Settings, TapeSpeed};
 use victr_core::sim::Sim;
 use victr_core::splash::{SplashEvent, SplashState};
 use victr_core::teletext::{TeletextInfo, TeletextMode, TeletextRenderer};
@@ -41,6 +41,7 @@ struct SettingsSnapshot {
     curvature: f32,
     screen_inches: f32,
     show_bezel: bool,
+    bezel_theme: String,
     chaos: bool,
     signal_db: f32,
     sound: bool,
@@ -72,6 +73,7 @@ struct SettingsPatch {
     curvature: Option<f32>,
     screen_inches: Option<f32>,
     show_bezel: Option<bool>,
+    bezel_theme: Option<String>,
     chaos: Option<bool>,
     signal_db: Option<f32>,
     sound: Option<bool>,
@@ -963,10 +965,12 @@ impl VictrWeb {
         let keep_pat = self.s.pattern;
         let keep_vol = self.s.volume;
         let keep_sound = self.s.sound;
+        let keep_bezel_theme = self.s.bezel_theme;
         self.s = settings::preset(i);
         self.s.pattern = keep_pat;
         self.s.volume = keep_vol;
         self.s.sound = keep_sound;
+        self.s.bezel_theme = keep_bezel_theme;
         self.preset_idx = i;
         self.reset_trails = true;
         self.osd.show_action(&settings::PRESETS[i].to_ascii_uppercase());
@@ -1033,6 +1037,7 @@ impl VictrWeb {
             curvature: self.s.curvature,
             screen_inches: self.s.screen_inches,
             show_bezel: self.s.show_bezel,
+            bezel_theme: self.s.bezel_theme.as_key().into(),
             chaos: self.s.chaos,
             signal_db: self.s.signal_db,
             sound: self.s.sound,
@@ -1092,6 +1097,9 @@ impl VictrWeb {
         if let Some(v) = p.show_bezel {
             self.s.show_bezel = v;
             self.reset_trails = true;
+        }
+        if let Some(v) = p.bezel_theme.as_deref().and_then(BezelTheme::from_key) {
+            self.s.bezel_theme = v;
         }
         if let Some(v) = p.chaos {
             self.s.chaos = v;

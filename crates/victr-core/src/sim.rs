@@ -885,7 +885,7 @@ impl Sim {
             vignette: s.vignette,
             exposure: s.exposure,
             glass,
-            bezel: s.show_bezel as i32,
+            bezel: if s.show_bezel { s.bezel_theme.shader_id() } else { 0 },
             hdr_paper_white: s.hdr_paper_white,
             hdr_peak_nits: s.hdr_peak_nits,
             hdr_ui_nits: s.hdr_ui_nits,

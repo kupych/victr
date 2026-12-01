@@ -340,6 +340,7 @@ pub struct Settings {
     pub exposure: f32,
     pub eye_ms: f32,
     pub show_bezel: bool,
+    pub bezel_theme: BezelTheme,
     pub hdr_mode: bool,
     pub hdr_paper_white: f32,
     pub hdr_peak_nits: f32,
@@ -449,6 +450,7 @@ impl Default for Settings {
             exposure: 1.0,
             eye_ms: 9.0,
             show_bezel: true,
+            bezel_theme: BezelTheme::Woodgrain70s,
             hdr_mode: false,
             hdr_paper_white: 200.0,
             hdr_peak_nits: 1000.0,
@@ -740,6 +742,7 @@ impl Settings {
         let _ = writeln!(out, "exposure = {}", self.exposure);
         let _ = writeln!(out, "eye_ms = {}", self.eye_ms);
         let _ = writeln!(out, "show_bezel = {}", self.show_bezel);
+        let _ = writeln!(out, "bezel_theme = {}", self.bezel_theme.as_key());
         let _ = writeln!(out, "hdr_mode = {}", self.hdr_mode);
         let _ = writeln!(out, "hdr_paper_white = {}", self.hdr_paper_white);
         let _ = writeln!(out, "hdr_peak_nits = {}", self.hdr_peak_nits);
@@ -855,6 +858,7 @@ impl Settings {
                 "exposure" => if let Ok(x) = v.parse() { s.exposure = x; },
                 "eye_ms" => if let Ok(x) = v.parse() { s.eye_ms = x; },
                 "show_bezel" => if let Some(x) = parse_bool(v) { s.show_bezel = x; },
+                "bezel_theme" => if let Some(x) = BezelTheme::from_key(v) { s.bezel_theme = x; },
                 "hdr_mode" => if let Some(x) = parse_bool(v) { s.hdr_mode = x; },
                 "hdr_paper_white" => if let Ok(x) = v.parse() { s.hdr_paper_white = x; },
                 "hdr_peak_nits" => if let Ok(x) = v.parse() { s.hdr_peak_nits = x; },
@@ -1155,7 +1159,76 @@ impl QualityMode {
     }
 }
 
-/// Skeuomorphic handheld TV remote control themes (designed alongside future bezel themes).
+/// Physical CRT television cabinet bezel themes rendered in the GPU composite shader.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BezelTheme {
+    /// Classic boxy matte-black 1990s Sony-style Trinitron cabinet branded "SORRY".
+    Trinitron90s,
+    /// 1970s faux-walnut woodgrain console with brushed champagne-chrome trim.
+    #[default]
+    Woodgrain70s,
+    /// Early-2000s satin metallic silver WEGA cabinet with graphite inner surround.
+    Silver2000s,
+    /// Industrial slate-grey broadcast PVM monitor with machined corner rack screws.
+    BroadcastPvm,
+    /// 1998 translucent frosted Atomic Purple polycarbonate shell with internal glow.
+    Translucent98,
+}
+
+impl BezelTheme {
+    pub const ALL: &'static [BezelTheme] = &[
+        BezelTheme::Trinitron90s,
+        BezelTheme::Woodgrain70s,
+        BezelTheme::Silver2000s,
+        BezelTheme::BroadcastPvm,
+        BezelTheme::Translucent98,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BezelTheme::Trinitron90s => "Sorry '90s",
+            BezelTheme::Woodgrain70s => "70s Woodgrain",
+            BezelTheme::Silver2000s => "2000s Silver",
+            BezelTheme::BroadcastPvm => "Studio PVM",
+            BezelTheme::Translucent98 => "Atomic '98",
+        }
+    }
+
+    /// Shader uniform ID passed in `U.i1.w` (`0` = bezel hidden, `1..=5` = themed bezel).
+    pub fn shader_id(self) -> i32 {
+        match self {
+            BezelTheme::Woodgrain70s => 1,
+            BezelTheme::Trinitron90s => 2,
+            BezelTheme::Silver2000s => 3,
+            BezelTheme::BroadcastPvm => 4,
+            BezelTheme::Translucent98 => 5,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            BezelTheme::Trinitron90s => "sorry_90s",
+            BezelTheme::Woodgrain70s => "woodgrain_70s",
+            BezelTheme::Silver2000s => "silver_2000s",
+            BezelTheme::BroadcastPvm => "studio_pvm",
+            BezelTheme::Translucent98 => "atomic_98",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sorry_90s" | "trinitron_90s" | "trinitron90s" | "sorry" => Some(BezelTheme::Trinitron90s),
+            "woodgrain_70s" | "woodgrain70s" | "woodgrain" | "classic" => Some(BezelTheme::Woodgrain70s),
+            "silver_2000s" | "silver2000s" | "silver" | "wega" => Some(BezelTheme::Silver2000s),
+            "studio_pvm" | "broadcast_pvm" | "broadcastpvm" | "pvm" => Some(BezelTheme::BroadcastPvm),
+            "atomic_98" | "translucent_98" | "translucent98" | "atomic" => Some(BezelTheme::Translucent98),
+            _ => None,
+        }
+    }
+}
+
+/// Skeuomorphic handheld TV remote control themes (paired with `BezelTheme`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteTheme {
@@ -1215,6 +1288,18 @@ impl RemoteTheme {
         let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
         Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
+
+    /// Matching physical CRT television cabinet bezel theme for this remote.
+    pub fn matching_bezel(self) -> BezelTheme {
+        match self {
+            RemoteTheme::Trinitron90s => BezelTheme::Trinitron90s,
+            RemoteTheme::Woodgrain70s => BezelTheme::Woodgrain70s,
+            RemoteTheme::Silver2000s => BezelTheme::Silver2000s,
+            RemoteTheme::BroadcastPvm => BezelTheme::BroadcastPvm,
+            RemoteTheme::Translucent98 => BezelTheme::Translucent98,
+            RemoteTheme::Basic => BezelTheme::Woodgrain70s,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1238,6 +1323,9 @@ pub struct AppConfig {
     /// Skeuomorphic handheld TV remote theme.
     #[serde(default)]
     pub remote_theme: RemoteTheme,
+    /// Optional explicit CRT cabinet bezel theme (`None` = automatically match `remote_theme`).
+    #[serde(default)]
+    pub bezel_theme: Option<BezelTheme>,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1262,6 +1350,7 @@ impl Default for AppConfig {
             startup_channel: default_startup_channel(),
             quality_mode: QualityMode::Auto,
             remote_theme: RemoteTheme::default(),
+            bezel_theme: None,
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1316,6 +1405,7 @@ mod tests {
         s.magnetization = 0.45;
         s.slow_mo = 250.0;
         s.show_bezel = false;
+        s.bezel_theme = BezelTheme::BroadcastPvm;
 
         let text = s.to_preset_text("My Custom VHS");
         let (name, parsed) = Settings::from_preset_text(&text).expect("preset should parse");
@@ -1334,6 +1424,7 @@ mod tests {
         assert_eq!(parsed.magnetization, s.magnetization);
         assert_eq!(parsed.slow_mo, s.slow_mo);
         assert_eq!(parsed.show_bezel, s.show_bezel);
+        assert_eq!(parsed.bezel_theme, s.bezel_theme);
         assert_eq!(parsed.to_preset_text(&name), text);
     }
 
@@ -1397,6 +1488,7 @@ mod tests {
             startup_channel: 36,
             quality_mode: QualityMode::Balanced,
             remote_theme: RemoteTheme::Woodgrain70s,
+            bezel_theme: Some(BezelTheme::Translucent98),
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1416,6 +1508,7 @@ mod tests {
         assert_eq!(loaded.startup_channel, 36);
         assert_eq!(loaded.quality_mode, QualityMode::Balanced);
         assert_eq!(loaded.remote_theme, RemoteTheme::Woodgrain70s);
+        assert_eq!(loaded.bezel_theme, Some(BezelTheme::Translucent98));
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1430,6 +1523,7 @@ mod tests {
             startup_channel: 4,
             quality_mode: QualityMode::Low,
             remote_theme: RemoteTheme::Basic,
+            bezel_theme: None,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1444,6 +1538,7 @@ mod tests {
         assert_eq!(loaded2.startup_dest, StartupDestination::Channel);
         assert_eq!(loaded2.startup_channel, 4);
         assert_eq!(loaded2.remote_theme, RemoteTheme::Basic);
+        assert_eq!(loaded2.bezel_theme, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
