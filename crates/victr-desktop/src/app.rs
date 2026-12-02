@@ -31,7 +31,11 @@ pub struct FrameOutput {
     pub fi: FrameInput,
     pub want_hdr: bool,
     pub prefer_pq: bool,
+    pub want_transparent: bool,
     pub fullscreen_cmd: Option<bool>,
+    pub floating_cmd: Option<bool>,
+    pub always_on_top_cmd: Option<bool>,
+    pub drag_window_cmd: bool,
     pub focus_cmd: bool,
     pub close_cmd: bool,
     pub take_screenshot: Option<PathBuf>,
@@ -495,6 +499,11 @@ pub struct CrtApp {
     tv_hovered: bool,
     fullscreen: bool,
     pending_fullscreen: Option<bool>,
+    floating_tv: bool,
+    pending_floating: Option<bool>,
+    pending_always_on_top: Option<bool>,
+    pending_drag_window: bool,
+    float_bar_rect: Option<egui::Rect>,
     pending_close: bool,
     quitting_since: Option<std::time::Instant>,
     shutdown_flushes: Vec<std::thread::JoinHandle<()>>,
@@ -925,6 +934,11 @@ impl CrtApp {
             tv_hovered: false,
             fullscreen: false,
             pending_fullscreen: None,
+            floating_tv: false,
+            pending_floating: None,
+            pending_always_on_top: None,
+            pending_drag_window: false,
+            float_bar_rect: None,
             pending_close: false,
             quitting_since: None,
             shutdown_flushes: Vec::new(),
@@ -1019,6 +1033,9 @@ impl CrtApp {
         if on == self.fullscreen {
             return;
         }
+        if on && self.floating_tv {
+            self.set_floating_tv(false);
+        }
         self.fullscreen = on;
         if on {
             // Start fullscreen cleanly tucked closed; handle remains accessible on the right edge.
@@ -1028,6 +1045,25 @@ impl CrtApp {
         self.last_pointer_move = std::time::Instant::now();
         self.reset_trails = true;
         self.pending_fullscreen = Some(on);
+    }
+
+    /// Floating TV mode: borderless transparent window showing only the CRT TV over your desktop.
+    pub fn set_floating_tv(&mut self, on: bool) {
+        if on == self.floating_tv {
+            return;
+        }
+        if on && self.fullscreen {
+            self.set_fullscreen(false);
+        }
+        self.floating_tv = on;
+        if on {
+            self.sidebar_open = false;
+            self.settings_open = false;
+        }
+        self.last_pointer_move = std::time::Instant::now();
+        self.reset_trails = true;
+        self.pending_floating = Some(on);
+        self.pending_always_on_top = Some(on && self.app_cfg.floating_always_on_top);
     }
 
     pub fn wants_start_fullscreen(&self) -> bool {
@@ -6040,6 +6076,7 @@ impl CrtApp {
                 });
             });
 
+        let mut toggle_float = false;
         egui::CollapsingHeader::new(RichText::new("Cabinet & Remote (independent of presets)").strong())
             .id_salt("cabinet_remote_section")
             .default_open(true)
@@ -6105,6 +6142,30 @@ impl CrtApp {
                         let _ = settings::save_app_config(&self.app_cfg);
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let fl_lbl = if self.floating_tv {
+                        "Exit Floating TV (Alt+F)"
+                    } else {
+                        "Float TV over desktop (Alt+F)"
+                    };
+                    if ui
+                        .add(egui::Button::new(fl_lbl).selected(self.floating_tv))
+                        .on_hover_text("Hide the window frame & background so only the glowing CRT floats over your desktop — drag anywhere on the TV to move it.")
+                        .clicked()
+                    {
+                        toggle_float = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.app_cfg.floating_always_on_top, "Always on top")
+                        .on_hover_text("Pin the Floating TV above other desktop windows")
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                        if self.floating_tv {
+                            self.pending_always_on_top = Some(self.app_cfg.floating_always_on_top);
+                        }
+                    }
+                });
                 ui.label(
                     RichText::new("Saved separately from CRT presets — switching channels or presets keeps your chosen TV cabinet & remote.")
                         .weak()
@@ -6153,6 +6214,9 @@ impl CrtApp {
                 });
                 ui.label(RichText::new("Tip: set Room light to 0 for true 0.000 OLED pure blacks.").weak().small());
             });
+        if toggle_float {
+            self.set_floating_tv(!self.floating_tv);
+        }
     }
 
     fn system_check_controls(&mut self, ui: &mut egui::Ui) {
@@ -8699,9 +8763,12 @@ impl CrtApp {
             }
         }
 
-        // fullscreen: F11 toggles, Esc leaves; Ctrl+1 snaps screen size; Ctrl+Q cleanly saves progress & quits
+        // fullscreen: F11 toggles, Alt+F toggles borderless transparent Floating TV, Esc leaves
         let f11 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11));
+        let alt_f = !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F));
         let esc = (self.fullscreen
+            || self.floating_tv
             || self.save_preset_open
             || self.welcome_open
             || self.phone_qr_open
@@ -8723,6 +8790,8 @@ impl CrtApp {
         }
         if f11 {
             self.set_fullscreen(!self.fullscreen);
+        } else if alt_f {
+            self.set_floating_tv(!self.floating_tv);
         } else if esc {
             if self.save_preset_open {
                 self.save_preset_open = false;
@@ -8742,6 +8811,8 @@ impl CrtApp {
                 } else {
                     self.toggle_guide();
                 }
+            } else if self.floating_tv {
+                self.set_floating_tv(false);
             } else {
                 self.set_fullscreen(false);
             }
@@ -9467,7 +9538,7 @@ impl CrtApp {
         self.update_audio();
 
         let mut go_fullscreen = false;
-        if !self.fullscreen {
+        if !self.fullscreen && !self.floating_tv {
             egui::Panel::top("top")
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 0)))
                 .show(ui, |ui| {
@@ -9611,6 +9682,13 @@ impl CrtApp {
                                     });
 
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui
+                                        .button("Float")
+                                        .on_hover_text("Borderless transparent Floating TV over your desktop (Alt+F)")
+                                        .clicked()
+                                    {
+                                        self.set_floating_tv(true);
+                                    }
                                     if self.has_channels() {
                                         let guide_lbl = if self.guide.active {
                                             RichText::new("Guide").color(Color32::from_rgb(248, 206, 72)).strong()
@@ -9758,6 +9836,10 @@ impl CrtApp {
                     && self
                         .phone_qr_rect
                         .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(6.0).contains(p)));
+                let over_float_bar = self.floating_tv
+                    && self
+                        .float_bar_rect
+                        .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(8.0).contains(p)));
                 let over_welcome = self.welcome_open
                     && self
                         .welcome_rect
@@ -9768,6 +9850,7 @@ impl CrtApp {
                     || self.save_preset_open
                     || self.welcome_open
                     || over_welcome
+                    || over_float_bar
                     || over_phone_qr
                     || over_remote
                     || over_settings;
@@ -9917,7 +10000,14 @@ impl CrtApp {
                         }
                     }
                 }
-                if resp.dragged() && !overlay_active {
+                if self.floating_tv
+                    && !overlay_active
+                    && !self.guide.active
+                    && self.zoom <= 1.01
+                    && resp.drag_started_by(egui::PointerButton::Primary)
+                {
+                    self.pending_drag_window = true;
+                } else if resp.dragged() && !overlay_active {
                     let d = resp.drag_delta();
                     let k = 2.0 * h / rect.height();
                     self.pan[0] -= d.x * k;
@@ -10232,7 +10322,7 @@ impl CrtApp {
             // and slowly fades completely away once the mouse goes idle.
             let pointer_idle = self.last_pointer_move.elapsed().as_secs_f32();
             let drawer_visible = self.sidebar_open || self.sidebar_anim > 0.01;
-            let show_handle = drawer_visible || (pointer_idle < 2.0 && !self.save_preset_open);
+            let show_handle = drawer_visible || (!self.floating_tv && pointer_idle < 2.0 && !self.save_preset_open);
             let vis_target = if show_handle { 1.0 } else { 0.0 };
             let vis_step = dt_ui / if show_handle { 0.18 } else { 1.4 };
             if self.handle_vis < vis_target {
@@ -10394,6 +10484,76 @@ impl CrtApp {
             self.sidebar_resizing = false;
         }
 
+        // Auto-hiding mini pill when hovering in borderless Floating TV mode
+        let over_prev_pill = self
+            .float_bar_rect
+            .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(12.0).contains(p)));
+        self.float_bar_rect = None;
+        if self.floating_tv && !self.save_preset_open {
+            let idle = if over_prev_pill { 0.0 } else { self.last_pointer_move.elapsed().as_secs_f32() };
+            if idle < 2.2 {
+                let fade_a = if idle > 1.7 { ((2.2 - idle) / 0.5).clamp(0.0, 1.0) } else { 1.0 };
+                let bg = Color32::from_rgba_unmultiplied(18, 20, 24, (215.0 * fade_a) as u8);
+                let stroke = egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(92, 98, 112, (200.0 * fade_a) as u8));
+                let area = egui::Area::new(egui::Id::unique("victr_floating_hud_pill"))
+                    .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(14))
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Remote").small()).selected(self.remote_open))
+                                        .on_hover_text("Toggle TV Remote (?)")
+                                        .clicked()
+                                    {
+                                        self.remote_open = !self.remote_open;
+                                    }
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Guide").small()).selected(self.guide.active))
+                                        .on_hover_text("Toggle Cable Guide (G)")
+                                        .clicked()
+                                    {
+                                        self.toggle_guide();
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new("Pin").small())
+                                                .selected(self.app_cfg.floating_always_on_top),
+                                        )
+                                        .on_hover_text("Toggle Always on Top")
+                                        .clicked()
+                                    {
+                                        self.app_cfg.floating_always_on_top = !self.app_cfg.floating_always_on_top;
+                                        self.pending_always_on_top = Some(self.app_cfg.floating_always_on_top);
+                                        let _ = settings::save_app_config(&self.app_cfg);
+                                    }
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Settings").small()).selected(self.settings_open))
+                                        .on_hover_text("Open Settings")
+                                        .clicked()
+                                    {
+                                        self.settings_open = !self.settings_open;
+                                    }
+                                    if ui
+                                        .button(RichText::new("Dock").small().color(Color32::from_rgb(248, 206, 128)))
+                                        .on_hover_text("Exit Floating TV mode back to normal window (Alt+F or Esc)")
+                                        .clicked()
+                                    {
+                                        self.set_floating_tv(false);
+                                    }
+                                });
+                            });
+                    });
+                self.float_bar_rect = Some(area.response.rect);
+            }
+        }
+
         // Floating tabbed full-controls window, clickable TV Remote, LAN Phone QR & Welcome guide
         self.poll_phone_remote(&ctx);
         self.show_settings_window(&ctx);
@@ -10470,7 +10630,11 @@ impl CrtApp {
             fi: frame_fi,
             want_hdr: self.s.hdr_mode,
             prefer_pq: self.hdr_prefer_pq,
+            want_transparent: self.floating_tv,
             fullscreen_cmd: self.pending_fullscreen.take(),
+            floating_cmd: self.pending_floating.take(),
+            always_on_top_cmd: self.pending_always_on_top.take(),
+            drag_window_cmd: std::mem::take(&mut self.pending_drag_window),
             focus_cmd,
             close_cmd: self.pending_close,
             take_screenshot,

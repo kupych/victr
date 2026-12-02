@@ -1418,6 +1418,9 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     var scene_lin = lin * U.glass1.y;
     let room = vec3<f32>(0.0);
 
+    let transparent_bg = U.cutoff.w > 0.5;
+    var tv_alpha = 1.0;
+
     let btheme = U.i1.w;
     if btheme > 0 && sdf > 0.07 - pxw {
         let d = sdf - 0.07;
@@ -1698,10 +1701,26 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         let outside = smoothstep(-pxw, pxw, cab_sdf);
         scene_lin = mix(scene_lin, bz_lin, a);
         scene_lin = mix(scene_lin, room, outside);
-    } else if btheme == 0 && sdf > 0.07 {
-        scene_lin = room;
+        if transparent_bg {
+            // Solid cabinet alpha (with subtle frosted translucency on Atomic '98 outer shell!)
+            // plus a delicate soft drop shadow right outside the floating TV casing.
+            var cab_a = 1.0;
+            if btheme == 5 {
+                cab_a = mix(0.86, 1.0, 1.0 - smoothstep(0.0, 0.048, d));
+            }
+            let shadow_a = 0.36 * exp(-max(cab_sdf, 0.0) * 28.0) * step(0.0, cab_sdf);
+            let bezel_a = mix(cab_a, shadow_a, outside);
+            tv_alpha = mix(1.0, bezel_a, a);
+        }
+    } else if btheme == 0 && sdf > 0.07 - pxw {
+        let out_g = smoothstep(0.07 - pxw, 0.07 + pxw, sdf);
+        scene_lin = mix(scene_lin, room, out_g);
+        if transparent_bg {
+            let shadow_a = 0.32 * exp(-max(sdf - 0.07, 0.0) * 28.0) * step(0.07, sdf);
+            tv_alpha = mix(1.0, shadow_a, out_g);
+        }
     }
-    return vec4<f32>(max(scene_lin, vec3<f32>(0.0)), 1.0);
+    return vec4<f32>(max(scene_lin, vec3<f32>(0.0)), tv_alpha);
 }
 
 // ---------------------------------------------------------------- 10. PRESENT (Swapchain HDR / SDR + UI)
@@ -1755,9 +1774,12 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     let pos = in.pos.xy;
     let r = U.crt_rect;
     var crt_lin = vec3<f32>(0.0);
+    var crt_a = 0.0;
     if pos.x >= r.x && pos.y >= r.y && pos.x < r.x + r.z && pos.y < r.y + r.w {
         let crt_uv = (pos - r.xy) / max(r.zw, vec2<f32>(1.0));
-        crt_lin = textureSampleLevel(t0, s_linear, crt_uv, 0.0).rgb;
+        let s = textureSampleLevel(t0, s_linear, crt_uv, 0.0);
+        crt_lin = s.rgb;
+        crt_a = clamp(s.a, 0.0, 1.0);
     }
 
     // Premultiplied sRGB egui UI overlay
@@ -1769,39 +1791,58 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     let ui_lin = srgb_to_linear(ui_srgb) * ui_a;
 
     let mode = i32(U.hdr0.x + 0.5);
+    let alpha_mode = i32(U.cutoff.w + 0.5); // 0 = opaque, 1 = premultiplied transparent, 2 = postmultiplied
     let paper = U.hdr0.y;
     let peak = max(U.hdr0.z, 100.0);
     let ui_nits = U.hdr0.w;
 
+    let out_a = select(1.0, clamp(ui_a + crt_a * (1.0 - ui_a), 0.0, 1.0), alpha_mode > 0);
+    let crt_w = select(1.0, crt_a, alpha_mode > 0);
+
     if mode == 2 {
         // Native HDR scRGB (Rgba16Float, ExtendedSrgbLinear): 1.0 = 80 nits (Windows DX12 / Linux Vulkan)
         let crt_nits = hdr_rolloff(crt_lin * paper, peak);
-        let out_nits = crt_nits * (1.0 - ui_a) + ui_lin * ui_nits;
-        return vec4<f32>(out_nits / 80.0, 1.0);
+        var out_rgb = (crt_nits * crt_w * (1.0 - ui_a) + ui_lin * ui_nits) / 80.0;
+        if alpha_mode == 2 {
+            out_rgb = select(vec3<f32>(0.0), out_rgb / max(out_a, 1e-4), out_a > 1e-4);
+        }
+        return vec4<f32>(out_rgb, out_a);
     }
     if mode == 3 {
         // Native HDR Metal EDR (Rgba16Float, ExtendedSrgbLinear on macOS): 1.0 = SDR white
         let headroom = max(peak / max(paper, 1.0), 1.0);
         let crt_edr = hdr_rolloff(crt_lin, headroom);
-        let out_edr = crt_edr * (1.0 - ui_a) + ui_lin;
-        return vec4<f32>(out_edr, 1.0);
+        var out_rgb = crt_edr * crt_w * (1.0 - ui_a) + ui_lin;
+        if alpha_mode == 2 {
+            out_rgb = select(vec3<f32>(0.0), out_rgb / max(out_a, 1e-4), out_a > 1e-4);
+        }
+        return vec4<f32>(out_rgb, out_a);
     }
     if mode == 4 {
         // Native HDR10 PQ (Rgb10a2Unorm, Bt2100Pq): 10-bit ST.2084 PQ
         let crt_nits = hdr_rolloff(crt_lin * paper, peak);
-        let out_nits = crt_nits * (1.0 - ui_a) + ui_lin * ui_nits;
+        let out_nits = crt_nits * crt_w * (1.0 - ui_a) + ui_lin * ui_nits;
         let pq = linear_nits_to_pq(rec709_to_rec2020(out_nits));
-        return vec4<f32>(pq, 1.0);
+        return vec4<f32>(pq, out_a);
     }
 
     // SDR output (mode 0 = *Unorm gamma-encoded, mode 1 = *Srgb linear-encoded)
     let crt_sdr = pow(clamp(tonemap_sdr(crt_lin), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-    var col = crt_sdr * (1.0 - ui_a) + ui_raw.rgb;
+    var col = crt_sdr * crt_w * (1.0 - ui_a) + ui_raw.rgb;
     let dn = rnd3(u32(pos.x), u32(pos.y), U.u0.x) - 0.5;
-    col += (dn / 255.0) * step(1.0 / 512.0, max(col.r, max(col.g, col.b)));
-    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
-    if mode == 1 {
-        return vec4<f32>(srgb_to_linear(col), 1.0);
+    let dither_mask = step(1.0 / 512.0, max(col.r, max(col.g, col.b))) * step(0.02, out_a);
+    col += (dn / 255.0) * dither_mask;
+    if alpha_mode == 1 {
+        // Strict premultiplied invariant: rgb <= alpha so transparent regions are 100% invisible
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(out_a));
+    } else if alpha_mode == 2 {
+        col = select(vec3<f32>(0.0), clamp(col / max(out_a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0)), out_a > 1e-4);
+    } else {
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    return vec4<f32>(col, 1.0);
+    if mode == 1 {
+        let lin_col = srgb_to_linear(col);
+        return vec4<f32>(select(lin_col, min(lin_col, vec3<f32>(out_a)), alpha_mode == 1), out_a);
+    }
+    return vec4<f32>(col, out_a);
 }

@@ -42,6 +42,7 @@ struct CliArgs {
     pattern: Option<usize>,
     mpv_src: Option<(String, f64)>,
     fullscreen: bool,
+    floating: bool,
     sidebar_open: bool,
     pixel_perfect: bool,
     open_guide: bool,
@@ -57,6 +58,7 @@ fn parse_args() -> CliArgs {
     let mut mpv_src: Option<String> = None;
     let mut start: f64 = 0.0;
     let fullscreen = args.iter().any(|a| a == "--fullscreen");
+    let floating = args.iter().any(|a| a == "--floating");
     let sidebar_open = args.iter().any(|a| a == "--sidebar");
     let pixel_perfect = args.iter().any(|a| a == "--pixel-perfect");
     let open_guide = args.iter().any(|a| a == "--guide");
@@ -72,7 +74,7 @@ fn parse_args() -> CliArgs {
         } else if args[i] == "--preset" && i + 1 < args.len() {
             preset = args[i + 1].parse().ok();
             i += 1;
-        } else if args[i] == "--fullscreen" || args[i] == "--sidebar" || args[i] == "--pixel-perfect" || args[i] == "--guide" {
+        } else if args[i] == "--fullscreen" || args[i] == "--floating" || args[i] == "--sidebar" || args[i] == "--pixel-perfect" || args[i] == "--guide" {
             // handled above
         } else if args[i] == "--degauss" && i + 1 < args.len() {
             i += 1;
@@ -103,6 +105,7 @@ fn parse_args() -> CliArgs {
         pattern,
         mpv_src: mpv_src.map(|s| (s, start)),
         fullscreen,
+        floating,
         sidebar_open,
         pixel_perfect,
         open_guide,
@@ -133,8 +136,20 @@ impl Runtime {
     fn init(event_loop: &ActiveEventLoop, cli: CliArgs) -> Result<Self, String> {
         let mut attrs = Window::default_attributes()
             .with_title("ViCTR — Virtual CRT Television Receiver")
-            .with_inner_size(LogicalSize::new(1440.0, 900.0))
-            .with_min_inner_size(LogicalSize::new(900.0, 600.0));
+            .with_transparent(true)
+            .with_inner_size(if cli.floating {
+                LogicalSize::new(680.0, 540.0)
+            } else {
+                LogicalSize::new(1440.0, 900.0)
+            })
+            .with_min_inner_size(if cli.floating {
+                LogicalSize::new(320.0, 260.0)
+            } else {
+                LogicalSize::new(900.0, 600.0)
+            });
+        if cli.floating {
+            attrs = attrs.with_decorations(false);
+        }
         if let Ok(icon) = Icon::from_rgba(about::icon_rgba(64), 64, 64) {
             attrs = attrs.with_window_icon(Some(icon));
         }
@@ -208,7 +223,9 @@ impl Runtime {
         if let Some(t) = cli.degauss_at {
             app.set_degauss_time(t);
         }
-        if cli.fullscreen || (!shot && app.wants_start_fullscreen()) {
+        if cli.floating && !shot {
+            app.set_floating_tv(true);
+        } else if cli.fullscreen || (!shot && app.wants_start_fullscreen()) {
             app.start_fullscreen(!shot);
         }
 
@@ -330,6 +347,26 @@ impl Runtime {
             self.window
                 .set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
         }
+        if let Some(fl) = out.floating_cmd {
+            self.window.set_decorations(!fl);
+            self.window.set_min_inner_size(Some(if fl {
+                LogicalSize::new(320.0, 260.0)
+            } else {
+                LogicalSize::new(900.0, 600.0)
+            }));
+            self.gpu.set_transparent(fl);
+            self.needs_reconfigure = true;
+        }
+        if let Some(top) = out.always_on_top_cmd {
+            self.window.set_window_level(if top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            });
+        }
+        if out.drag_window_cmd {
+            let _ = self.window.drag_window();
+        }
         if out.focus_cmd {
             self.window.focus_window();
         }
@@ -339,7 +376,11 @@ impl Runtime {
             event_loop.exit();
             return;
         }
-        if out.want_hdr != self.gpu.want_hdr() || out.prefer_pq != self.gpu.prefer_pq() {
+        if out.want_hdr != self.gpu.want_hdr()
+            || out.prefer_pq != self.gpu.prefer_pq()
+            || out.want_transparent != self.gpu.want_transparent()
+        {
+            self.gpu.set_transparent(out.want_transparent);
             self.needs_reconfigure = true;
         }
 

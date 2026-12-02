@@ -372,6 +372,7 @@ pub struct Gpu {
     has_pq: bool,
     want_hdr: bool,
     prefer_pq: bool,
+    want_transparent: bool,
     backend_name: String,
     adapter_name: String,
     device_type_kind: wgpu::DeviceType,
@@ -445,6 +446,7 @@ fn choose_surface_config(
     height: u32,
     want_hdr: bool,
     prefer_pq: bool,
+    want_transparent: bool,
 ) -> (wgpu::SurfaceConfiguration, SurfaceMode, bool, bool) {
     let caps = surface.get_capabilities(adapter);
     let backend = adapter.get_info().backend;
@@ -483,7 +485,17 @@ fn choose_surface_config(
     } else {
         caps.present_modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
     };
-    let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+    let alpha_mode = if want_transparent {
+        if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+            wgpu::CompositeAlphaMode::PreMultiplied
+        } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
+            wgpu::CompositeAlphaMode::PostMultiplied
+        } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Inherit) {
+            wgpu::CompositeAlphaMode::Inherit
+        } else {
+            caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        }
+    } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
         wgpu::CompositeAlphaMode::Opaque
     } else {
         caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
@@ -541,7 +553,7 @@ impl Gpu {
         .to_string();
 
         let (surface_config, surface_mode, has_scrgb, has_pq) =
-            choose_surface_config(surface, adapter, width, height, want_hdr, prefer_pq);
+            choose_surface_config(surface, adapter, width, height, want_hdr, prefer_pq, false);
         let hdr_supported = has_scrgb || has_pq;
         surface.configure(device, &surface_config);
 
@@ -876,6 +888,7 @@ impl Gpu {
             has_pq,
             want_hdr,
             prefer_pq,
+            want_transparent: false,
             backend_name,
             adapter_name: info.name,
             device_type_kind,
@@ -944,6 +957,14 @@ impl Gpu {
         self.prefer_pq
     }
 
+    pub fn want_transparent(&self) -> bool {
+        self.want_transparent
+    }
+
+    pub fn set_transparent(&mut self, transparent: bool) {
+        self.want_transparent = transparent;
+    }
+
     pub fn telemetry(&self) -> (crate::settings::QualityMode, [u32; 2], [u32; 2]) {
         (self.active_quality, self.crt_internal_px, self.crt_window_px)
     }
@@ -968,7 +989,15 @@ impl Gpu {
     ) {
         let w = width.max(1);
         let h = height.max(1);
-        let (cfg, mode, has_scrgb, has_pq) = choose_surface_config(surface, adapter, w, h, want_hdr, prefer_pq);
+        let (cfg, mode, has_scrgb, has_pq) = choose_surface_config(
+            surface,
+            adapter,
+            w,
+            h,
+            want_hdr,
+            prefer_pq,
+            self.want_transparent,
+        );
         self.surface_config = cfg;
         self.surface_mode = mode;
         self.has_scrgb = has_scrgb;
@@ -1130,6 +1159,15 @@ impl Gpu {
         let p = &u.phos;
 
         let eff_aspect = if fi.crop_43 { -self.img_aspect.abs() } else { self.img_aspect.abs() };
+        let transparent_shader_mode = if !self.want_transparent {
+            0.0
+        } else {
+            match self.surface_config.alpha_mode {
+                wgpu::CompositeAlphaMode::Opaque => 0.0,
+                wgpu::CompositeAlphaMode::PostMultiplied => 2.0,
+                _ => 1.0, // PreMultiplied / Inherit / Auto
+            }
+        };
         GpuUniforms {
             p0: [u.time, u.field_phase, eff_aspect, burn_rate_eff],
             u0: [u.frame, u.pattern.max(0) as u32, u.src_w.max(1) as u32, u.src_h.max(1) as u32],
@@ -1154,7 +1192,7 @@ impl Gpu {
             degauss_abl: [u.degauss[0], u.degauss[1], u.degauss[2], u.abl],
             focus: [u.focus[0], u.focus[1], u.focus[2], if fast_beam { 1.0 } else { 0.0 }],
             emission: [u.emission[0], u.emission[1], u.emission[2], 0.0],
-            cutoff: [u.cutoff[0], u.cutoff[1], u.cutoff[2], 0.0],
+            cutoff: [u.cutoff[0], u.cutoff[1], u.cutoff[2], transparent_shader_mode],
             imax: [u.imax[0], u.imax[1], u.imax[2], 0.0],
             collapse: u.collapse,
             pers0: [u.decay[0], u.decay[1], u.decay[2], u.eye_k],

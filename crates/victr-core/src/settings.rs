@@ -1331,6 +1331,9 @@ pub struct AppConfig {
     /// Automatically start the local LAN Phone Remote web server on launch.
     #[serde(default)]
     pub phone_remote_autostart: bool,
+    /// Keep the window always-on-top while in borderless transparent Floating TV mode.
+    #[serde(default = "default_true")]
+    pub floating_always_on_top: bool,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1358,6 +1361,7 @@ impl Default for AppConfig {
             remote_theme: RemoteTheme::default(),
             bezel_theme: None,
             phone_remote_autostart: false,
+            floating_always_on_top: true,
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1496,6 +1500,7 @@ mod tests {
             remote_theme: RemoteTheme::Woodgrain70s,
             bezel_theme: Some(BezelTheme::Translucent98),
             phone_remote_autostart: true,
+            floating_always_on_top: false,
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1518,6 +1523,7 @@ mod tests {
         assert_eq!(loaded.remote_theme, RemoteTheme::Woodgrain70s);
         assert_eq!(loaded.bezel_theme, Some(BezelTheme::Translucent98));
         assert!(loaded.phone_remote_autostart);
+        assert!(!loaded.floating_always_on_top);
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1535,6 +1541,7 @@ mod tests {
             remote_theme: RemoteTheme::Basic,
             bezel_theme: None,
             phone_remote_autostart: false,
+            floating_always_on_top: true,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1552,6 +1559,7 @@ mod tests {
         assert_eq!(loaded2.remote_theme, RemoteTheme::Basic);
         assert_eq!(loaded2.bezel_theme, None);
         assert!(!loaded2.phone_remote_autostart);
+        assert!(loaded2.floating_always_on_top);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
