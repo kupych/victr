@@ -312,6 +312,12 @@
     <div class="rem-tip">Drop any video/image &middot; Mirror any tab via Quick Menu</div>
   </div>
 
+  <!-- Hidden iOS 17.4+ native WebKit switch for real iPhone Taptic Engine haptics -->
+  <input id="haptic-sw" type="checkbox" switch aria-hidden="true" tabindex="-1"
+    style="position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;margin:0;z-index:-1;" />
+  <label id="haptic-lbl" for="haptic-sw" aria-hidden="true"
+    style="position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;margin:0;z-index:-1;"></label>
+
   <script type="module" src="/main.js"></script>
 </body>
 </html>

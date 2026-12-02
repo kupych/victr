@@ -1093,6 +1093,12 @@ const PHONE_REMOTE_HTML: &str = r#"<!doctype html>
   </div>
 </div>
 
+<!-- Hidden iOS 17.4+ native WebKit switch for real iPhone Taptic Engine haptic clicks -->
+<input id="haptic-sw" type="checkbox" switch aria-hidden="true" tabindex="-1"
+  style="position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;margin:0;z-index:-1;" />
+<label id="haptic-lbl" for="haptic-sw" aria-hidden="true"
+  style="position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;margin:0;z-index:-1;"></label>
+
 <script>
 const BRANDS = {
   sorry:     { label: "Sorry '90s",    wm: "S O R R Y",   mdl: "RM-Y95 REMOTE COMMANDER" },
@@ -1109,7 +1115,30 @@ const lcd = document.getElementById("lcd");
 const btnTheme = document.getElementById("btn-theme");
 const wm = document.getElementById("wm");
 const mdl = document.getElementById("mdl");
+const hapticLbl = document.getElementById("haptic-lbl");
+const hasVibrate = typeof navigator.vibrate === "function";
 let ledTimer = 0;
+
+function hapticMsFor(act) {
+  if (act === "power" || act === "degauss" || act === "whack") return [18, 24, 12];
+  if (act === "ok" || act === "guide") return 16;
+  if (act === "vol+" || act === "vol-" || act === "ch+" || act === "ch-") return 10;
+  return 13;
+}
+
+function triggerHapticDown(act) {
+  if (hasVibrate) {
+    try { navigator.vibrate(hapticMsFor(act)); } catch {}
+  }
+}
+
+function triggerHapticClick() {
+  // iOS 17.4+ Safari: toggling a native <input type="checkbox" switch> inside a direct click
+  // fires a genuine Taptic Engine haptic click without audio.
+  if (!hasVibrate && hapticLbl) {
+    try { hapticLbl.click(); } catch {}
+  }
+}
 
 function flashLed() {
   led.classList.remove("flash");
@@ -1149,7 +1178,6 @@ async function pollState() {
 
 async function sendAct(act) {
   flashLed();
-  if (navigator.vibrate) try { navigator.vibrate(12); } catch {}
   try {
     const r = await fetch("/api/act?k=" + encodeURIComponent(key), {
       method: "POST",
@@ -1165,7 +1193,11 @@ async function sendAct(act) {
 }
 
 document.querySelectorAll("[data-act]").forEach((el) => {
-  el.addEventListener("click", () => sendAct(el.dataset.act));
+  el.addEventListener("pointerdown", () => triggerHapticDown(el.dataset.act), { passive: true });
+  el.addEventListener("click", () => {
+    triggerHapticClick();
+    sendAct(el.dataset.act);
+  });
 });
 pollState();
 setInterval(pollState, 1500);

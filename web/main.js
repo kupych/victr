@@ -1762,8 +1762,24 @@ function wireControls() {
     remoteDragHdr.addEventListener("pointercancel", endRemDrag);
   }
 
+  const hapticLbl = $("haptic-lbl");
+  const hasVibrate = typeof navigator.vibrate === "function";
+  function remoteHapticDown(act) {
+    if (!hasVibrate) return;
+    const pat = (act === "power" || act === "degauss") ? [18, 24, 12]
+      : (act === "vol-up" || act === "vol-down" || act === "ch-next" || act === "ch-prev") ? 10 : 13;
+    try { navigator.vibrate(pat); } catch {}
+  }
+  function remoteHapticClick() {
+    if (!hasVibrate && hapticLbl) {
+      try { hapticLbl.click(); } catch {}
+    }
+  }
+
   remoteEl.querySelectorAll("[data-act]").forEach((btn) => {
+    btn.addEventListener("pointerdown", () => remoteHapticDown(btn.dataset.act), { passive: true });
     btn.addEventListener("click", () => {
+      remoteHapticClick();
       ensureAudioGraph();
       flashRemoteIr();
       switch (btn.dataset.act) {
