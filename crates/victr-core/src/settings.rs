@@ -742,7 +742,6 @@ impl Settings {
         let _ = writeln!(out, "exposure = {}", self.exposure);
         let _ = writeln!(out, "eye_ms = {}", self.eye_ms);
         let _ = writeln!(out, "show_bezel = {}", self.show_bezel);
-        let _ = writeln!(out, "bezel_theme = {}", self.bezel_theme.as_key());
         let _ = writeln!(out, "hdr_mode = {}", self.hdr_mode);
         let _ = writeln!(out, "hdr_paper_white = {}", self.hdr_paper_white);
         let _ = writeln!(out, "hdr_peak_nits = {}", self.hdr_peak_nits);
@@ -858,7 +857,7 @@ impl Settings {
                 "exposure" => if let Ok(x) = v.parse() { s.exposure = x; },
                 "eye_ms" => if let Ok(x) = v.parse() { s.eye_ms = x; },
                 "show_bezel" => if let Some(x) = parse_bool(v) { s.show_bezel = x; },
-                "bezel_theme" => if let Some(x) = BezelTheme::from_key(v) { s.bezel_theme = x; },
+                "bezel_theme" => { /* bezel theme is saved separately in AppConfig */ }
                 "hdr_mode" => if let Some(x) = parse_bool(v) { s.hdr_mode = x; },
                 "hdr_paper_white" => if let Ok(x) = v.parse() { s.hdr_paper_white = x; },
                 "hdr_peak_nits" => if let Ok(x) = v.parse() { s.hdr_peak_nits = x; },
@@ -1320,12 +1319,18 @@ pub struct AppConfig {
     /// GPU Quality / Performance tuner (`Auto`, `Low`, `Balanced`, `High`, `Ultra`).
     #[serde(default)]
     pub quality_mode: QualityMode,
-    /// Skeuomorphic handheld TV remote theme.
+    /// Show the physical CRT cabinet bezel around the glass (saved independently of presets).
+    #[serde(default = "default_true")]
+    pub show_bezel: bool,
+    /// Skeuomorphic handheld TV remote theme (saved independently of presets).
     #[serde(default)]
     pub remote_theme: RemoteTheme,
     /// Optional explicit CRT cabinet bezel theme (`None` = automatically match `remote_theme`).
     #[serde(default)]
     pub bezel_theme: Option<BezelTheme>,
+    /// Automatically start the local LAN Phone Remote web server on launch.
+    #[serde(default)]
+    pub phone_remote_autostart: bool,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1349,8 +1354,10 @@ impl Default for AppConfig {
             startup_dest: StartupDestination::Guide,
             startup_channel: default_startup_channel(),
             quality_mode: QualityMode::Auto,
+            show_bezel: true,
             remote_theme: RemoteTheme::default(),
             bezel_theme: None,
+            phone_remote_autostart: false,
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1405,7 +1412,6 @@ mod tests {
         s.magnetization = 0.45;
         s.slow_mo = 250.0;
         s.show_bezel = false;
-        s.bezel_theme = BezelTheme::BroadcastPvm;
 
         let text = s.to_preset_text("My Custom VHS");
         let (name, parsed) = Settings::from_preset_text(&text).expect("preset should parse");
@@ -1424,7 +1430,6 @@ mod tests {
         assert_eq!(parsed.magnetization, s.magnetization);
         assert_eq!(parsed.slow_mo, s.slow_mo);
         assert_eq!(parsed.show_bezel, s.show_bezel);
-        assert_eq!(parsed.bezel_theme, s.bezel_theme);
         assert_eq!(parsed.to_preset_text(&name), text);
     }
 
@@ -1487,8 +1492,10 @@ mod tests {
             startup_dest: StartupDestination::LastWatched,
             startup_channel: 36,
             quality_mode: QualityMode::Balanced,
+            show_bezel: false,
             remote_theme: RemoteTheme::Woodgrain70s,
             bezel_theme: Some(BezelTheme::Translucent98),
+            phone_remote_autostart: true,
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1507,8 +1514,10 @@ mod tests {
         assert_eq!(loaded.startup_dest, StartupDestination::LastWatched);
         assert_eq!(loaded.startup_channel, 36);
         assert_eq!(loaded.quality_mode, QualityMode::Balanced);
+        assert!(!loaded.show_bezel);
         assert_eq!(loaded.remote_theme, RemoteTheme::Woodgrain70s);
         assert_eq!(loaded.bezel_theme, Some(BezelTheme::Translucent98));
+        assert!(loaded.phone_remote_autostart);
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1522,8 +1531,10 @@ mod tests {
             startup_dest: StartupDestination::Channel,
             startup_channel: 4,
             quality_mode: QualityMode::Low,
+            show_bezel: true,
             remote_theme: RemoteTheme::Basic,
             bezel_theme: None,
+            phone_remote_autostart: false,
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1537,8 +1548,10 @@ mod tests {
         assert!(!loaded2.start_fullscreen);
         assert_eq!(loaded2.startup_dest, StartupDestination::Channel);
         assert_eq!(loaded2.startup_channel, 4);
+        assert!(loaded2.show_bezel);
         assert_eq!(loaded2.remote_theme, RemoteTheme::Basic);
         assert_eq!(loaded2.bezel_theme, None);
+        assert!(!loaded2.phone_remote_autostart);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

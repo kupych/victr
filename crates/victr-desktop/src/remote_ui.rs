@@ -19,6 +19,7 @@ use victr_core::settings::RemoteTheme;
 pub enum RemoteAction {
     Close,
     CycleTheme(i32),
+    TogglePhoneQr,
     Power,
     Mute,
     Info,
@@ -290,10 +291,10 @@ pub fn show_skeuomorphic_remote(
             // 1. Paint physical remote shell, texture, IR emitter window & top bar
             paint_remote_shell(&p, body_rect, st, &pal);
 
-            // Top bar interactive controls: Theme pill (left) + Close (right)
+            // Top bar interactive controls: Theme pill (left) + Phone QR & Close (right)
             let theme_rect = Rect::from_min_size(
                 Pos2::new(body_rect.left() + 14.0, body_rect.top() + 14.0),
-                Vec2::new(108.0, 20.0),
+                Vec2::new(104.0, 20.0),
             );
             let theme_resp = ui
                 .interact(theme_rect, ui.scope_id().with("rem_theme"), Sense::click())
@@ -303,6 +304,18 @@ pub fn show_skeuomorphic_remote(
                 actions.push(RemoteAction::CycleTheme(1));
             } else if theme_resp.secondary_clicked() {
                 actions.push(RemoteAction::CycleTheme(-1));
+            }
+
+            let qr_rect = Rect::from_min_size(
+                Pos2::new(body_rect.right() - 64.0, body_rect.top() + 14.0),
+                Vec2::new(26.0, 20.0),
+            );
+            let qr_resp = ui
+                .interact(qr_rect, ui.scope_id().with("rem_phone_qr"), Sense::click())
+                .on_hover_text("Open Phone Remote QR code (control ViCTR from your phone on LAN)");
+            paint_qr_badge(&p, qr_rect, qr_resp.hovered(), &pal);
+            if qr_resp.clicked() {
+                actions.push(RemoteAction::TogglePhoneQr);
             }
 
             let close_rect = Rect::from_min_size(
@@ -808,6 +821,15 @@ fn paint_pill_tag(p: &egui::Painter, r: Rect, label: &str, hovered: bool, pal: &
         fg,
         Stroke::NONE,
     ));
+}
+
+fn paint_qr_badge(p: &egui::Painter, r: Rect, hovered: bool, pal: &Palette) {
+    let fill = if hovered { pal.key_hi } else { pal.recess };
+    let cr = if pal.key_radius <= 3.0 { CornerRadius::same(4) } else { CornerRadius::same(8) };
+    p.rect_filled(r, cr, fill);
+    p.rect_stroke(r, cr, Stroke::new(0.9, pal.border), StrokeKind::Inside);
+    let fg = if hovered { pal.key_text } else { pal.silkscreen };
+    p.text(r.center(), Align2::CENTER_CENTER, "QR", FontId::monospace(9.5), fg);
 }
 
 fn paint_close_dot(p: &egui::Painter, r: Rect, hovered: bool, pal: &Palette) {

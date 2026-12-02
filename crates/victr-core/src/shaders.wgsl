@@ -1429,34 +1429,30 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
         let n2 = normalize(grad + vec2<f32>(1e-6));
         let up_in = dot(n2, vec2<f32>(0.0, -1.0));
 
-        // Per-theme outer cabinet silhouette (true rectangular/sculpted TV casing instead of inflated tube corners)
-        var cab_half = vec2<f32>(1.56, 1.245);
-        var cab_cy = 0.015;
+        // Uniform outer cabinet footprint across themes (only corner softness & subtle chin offset vary)
+        var cab_half = vec2<f32>(1.55, 1.245);
+        var cab_cy = 0.025;
         var cab_r = 0.032;
         var outer_bevel_w = 0.034;
         if btheme == 2 {
             // Sorry '90s: sleek boxy Sony Trinitron with slightly deeper chin & subtle organic corner softening
-            cab_half = vec2<f32>(1.535, 1.235);
-            cab_cy = 0.035; // top -1.20, bottom +1.27
+            cab_cy = 0.032;
             cab_r = 0.044;
             outer_bevel_w = 0.048;
         } else if btheme == 3 {
-            // 2000s Silver WEGA: clean flat-front metallic rectangle with gentle corner radius
-            cab_half = vec2<f32>(1.55, 1.24);
-            cab_cy = 0.030;
+            // 2000s Silver Panic: clean flat-front metallic rectangle with gentle corner radius
+            cab_cy = 0.028;
             cab_r = 0.052;
             outer_bevel_w = 0.040;
         } else if btheme == 4 {
             // Studio PVM: crisp boxy broadcast rack monitor
-            cab_half = vec2<f32>(1.55, 1.242);
-            cab_cy = 0.032;
+            cab_cy = 0.028;
             cab_r = 0.018;
             outer_bevel_w = 0.026;
         } else if btheme == 5 {
             // Atomic '98: organic late-90s rounded translucent polycarbonate shell
-            cab_half = vec2<f32>(1.56, 1.25);
-            cab_cy = 0.020;
-            cab_r = 0.115;
+            cab_cy = 0.025;
+            cab_r = 0.110;
             outer_bevel_w = 0.050;
         }
 

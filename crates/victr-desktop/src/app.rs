@@ -475,6 +475,10 @@ pub struct CrtApp {
     remote_open: bool,
     remote_rect: Option<egui::Rect>,
     remote_ir_flash_at: Option<std::time::Instant>,
+    phone_remote: Option<crate::phone_remote::PhoneRemoteServer>,
+    phone_remote_err: String,
+    phone_qr_open: bool,
+    phone_qr_rect: Option<egui::Rect>,
     sys_check: crate::sys_check::SystemCheck,
     sys_check_msg: String,
     updater: UpdateManager,
@@ -714,6 +718,8 @@ impl CrtApp {
         if let Some(p) = pattern {
             s.pattern = Pattern::ALL[p.min(Pattern::ALL.len() - 1)];
         }
+        // Cabinet bezel visibility & theme are independent of CRT presets (saved in AppConfig).
+        s.show_bezel = app_cfg.show_bezel;
         s.bezel_theme = app_cfg
             .bezel_theme
             .unwrap_or_else(|| app_cfg.remote_theme.matching_bezel());
@@ -731,6 +737,18 @@ impl CrtApp {
         let screenshot_mode = screenshot.is_some();
         let cli_has_media = mpv_src.is_some() || pattern.is_some();
         let show_splash = app_cfg.splash_screen && !screenshot_mode && !cli_has_media;
+        let phone_remote_init = if app_cfg.phone_remote_autostart && !screenshot_mode {
+            crate::phone_remote::PhoneRemoteServer::start(
+                egui_ctx.clone(),
+                crate::phone_remote::PhoneRemoteSnapshot {
+                    theme: app_cfg.remote_theme,
+                    ..Default::default()
+                },
+            )
+            .ok()
+        } else {
+            None
+        };
         let startup_dest_pending =
             !screenshot_mode && !cli_has_media && app_cfg.startup_dest != StartupDestination::DefaultPattern;
         let (badge_http_tx, badge_http_rx) = std::sync::mpsc::channel();
@@ -887,6 +905,10 @@ impl CrtApp {
             remote_open: false,
             remote_rect: None,
             remote_ir_flash_at: None,
+            phone_remote: phone_remote_init,
+            phone_remote_err: String::new(),
+            phone_qr_open: false,
+            phone_qr_rect: None,
             sys_check: crate::sys_check::SystemCheck::default(),
             sys_check_msg: String::new(),
             updater: UpdateManager::new(),
@@ -1081,7 +1103,8 @@ impl CrtApp {
     }
 
     /// Automatically switches to the TV profile mapped for `channel_type` (or `profile_override`),
-    /// preserving active video playback, master sound volume/mute, A/V sync, and HDR display preferences.
+    /// preserving active video playback, physical TV size/geometry & cabinet bezel, master sound,
+    /// A/V sync, and HDR display preferences so switching channels never resizes the TV.
     fn apply_channel_profile(&mut self, channel_type: &str, profile_override: Option<&str>) {
         let Some(profile_name) = self.channels_file.resolve_profile(channel_type, profile_override) else {
             return;
@@ -1099,6 +1122,18 @@ impl CrtApp {
         let saved_pw = self.s.hdr_paper_white;
         let saved_peak = self.s.hdr_peak_nits;
         let saved_ui = self.s.hdr_ui_nits;
+        // Preserve physical TV size, geometry & cabinet appearance across channel changes
+        let saved_screen_inches = self.s.screen_inches;
+        let saved_curv = self.s.curvature;
+        let saved_corner = self.s.corner;
+        let saved_hsize = self.s.h_size;
+        let saved_vsize = self.s.v_size;
+        let saved_hpos = self.s.h_pos;
+        let saved_vpos = self.s.v_pos;
+        let saved_pin = self.s.pincushion;
+        let saved_overscan = self.s.overscan;
+        let saved_show_bezel = self.s.show_bezel;
+        let saved_bezel_theme = self.s.bezel_theme;
         self.apply_preset(sel);
         self.s.sound = saved_sound;
         self.s.volume = saved_vol;
@@ -1107,6 +1142,17 @@ impl CrtApp {
         self.s.hdr_paper_white = saved_pw;
         self.s.hdr_peak_nits = saved_peak;
         self.s.hdr_ui_nits = saved_ui;
+        self.s.screen_inches = saved_screen_inches;
+        self.s.curvature = saved_curv;
+        self.s.corner = saved_corner;
+        self.s.h_size = saved_hsize;
+        self.s.v_size = saved_vsize;
+        self.s.h_pos = saved_hpos;
+        self.s.v_pos = saved_vpos;
+        self.s.pincushion = saved_pin;
+        self.s.overscan = saved_overscan;
+        self.s.show_bezel = saved_show_bezel;
+        self.s.bezel_theme = saved_bezel_theme;
         if let Some(p) = &self.player {
             p.volume(if self.muted { 0.0 } else { (self.s.volume * 100.0) as f64 });
             p.audio_delay(self.s.audio_sync_ms as f64 / 1000.0);
@@ -1131,6 +1177,12 @@ impl CrtApp {
         if old.pattern == Pattern::Image || old.pattern == Pattern::Video {
             self.s.pattern = old.pattern;
         }
+        // Cabinet bezel & remote theme are divorced from presets (always sourced from AppConfig).
+        self.s.show_bezel = self.app_cfg.show_bezel;
+        self.s.bezel_theme = self
+            .app_cfg
+            .bezel_theme
+            .unwrap_or_else(|| self.app_cfg.remote_theme.matching_bezel());
         // keep the user's sound, HDR, and chaos novelty preferences when switching built-in presets
         if matches!(sel, PresetSel::BuiltIn(_)) {
             self.s.sound = old.sound;
@@ -1146,7 +1198,6 @@ impl CrtApp {
             self.s.hdr_ui_nits = old.hdr_ui_nits;
             self.s.chaos = old.chaos;
             self.s.chaos_rate = old.chaos_rate;
-            self.s.bezel_theme = old.bezel_theme;
         } else if let Some(p) = &self.player {
             p.volume((self.s.volume * 100.0) as f64);
             p.audio_delay(self.s.audio_sync_ms as f64 / 1000.0);
@@ -5989,17 +6040,14 @@ impl CrtApp {
                 });
             });
 
-        egui::CollapsingHeader::new(RichText::new("Room, glass & eye").strong())
-            .default_open(false)
+        egui::CollapsingHeader::new(RichText::new("Cabinet & Remote (independent of presets)").strong())
+            .id_salt("cabinet_remote_section")
+            .default_open(true)
             .show(ui, |ui| {
-                sl(ui, &mut s.ambient, 0.0..=1.5, "Room light", "Light falling on the screen: raises blacks and adds reflections.");
-                sl(ui, &mut s.reflection, 0.0..=1.5, "Glass reflection", "");
-                sl(ui, &mut s.halation, 0.0..=0.6, "Halation", "Light scattered inside the thick faceplate glass: wide glow around bright areas.");
-                sl(ui, &mut s.diffusion, 0.0..=0.8, "Glass diffusion", "Short-range light spread in the glass and phosphor layer.");
-                sl(ui, &mut s.vignette, 0.0..=1.0, "Corner falloff", "Beams hit the corners at a slant: less light there.");
-                sl(ui, &mut s.exposure, 0.3..=3.0, "Viewing exposure", "");
-                sl(ui, &mut s.eye_ms, 0.0..=60.0, "Eye / camera integration (ms)", "How long your eye (or a camera) blends successive fields. 0 = a fast shutter.");
-                ui.checkbox(&mut s.show_bezel, "Show cabinet bezel");
+                if ui.checkbox(&mut s.show_bezel, "Show cabinet bezel").changed() {
+                    self.app_cfg.show_bezel = s.show_bezel;
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Cabinet bezel theme");
                     let mut bt = self.app_cfg.bezel_theme;
@@ -6037,6 +6085,43 @@ impl CrtApp {
                         let _ = settings::save_app_config(&self.app_cfg);
                     }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    let lbl = if self.phone_remote.is_some() {
+                        "Phone Remote QR (LAN active)"
+                    } else {
+                        "Phone Remote QR (Control from phone)"
+                    };
+                    if ui
+                        .add(egui::Button::new(lbl).selected(self.phone_qr_open || self.phone_remote.is_some()))
+                        .on_hover_text("Open a local LAN web remote and QR code so your phone can control ViCTR over Wi-Fi")
+                        .clicked()
+                    {
+                        self.phone_qr_open = !self.phone_qr_open;
+                    }
+                    if ui
+                        .checkbox(&mut self.app_cfg.phone_remote_autostart, "Auto-start on launch")
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
+                ui.label(
+                    RichText::new("Saved separately from CRT presets — switching channels or presets keeps your chosen TV cabinet & remote.")
+                        .weak()
+                        .small(),
+                );
+            });
+
+        egui::CollapsingHeader::new(RichText::new("Room, glass & eye").strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                sl(ui, &mut s.ambient, 0.0..=1.5, "Room light", "Light falling on the screen: raises blacks and adds reflections.");
+                sl(ui, &mut s.reflection, 0.0..=1.5, "Glass reflection", "");
+                sl(ui, &mut s.halation, 0.0..=0.6, "Halation", "Light scattered inside the thick faceplate glass: wide glow around bright areas.");
+                sl(ui, &mut s.diffusion, 0.0..=0.8, "Glass diffusion", "Short-range light spread in the glass and phosphor layer.");
+                sl(ui, &mut s.vignette, 0.0..=1.0, "Corner falloff", "Beams hit the corners at a slant: less light there.");
+                sl(ui, &mut s.exposure, 0.3..=3.0, "Viewing exposure", "");
+                sl(ui, &mut s.eye_ms, 0.0..=60.0, "Eye / camera integration (ms)", "How long your eye (or a camera) blends successive fields. 0 = a fast shutter.");
                 ui.separator();
                 let hdr_active = self.hdr_status.active_mode.is_hdr();
                 ui.checkbox(&mut s.hdr_mode, "Native HDR output (OLED / HDR)")
@@ -7524,6 +7609,10 @@ impl CrtApp {
                 self.remote_open = false;
                 return;
             }
+            RemoteAction::TogglePhoneQr => {
+                self.phone_qr_open = !self.phone_qr_open;
+                return;
+            }
             RemoteAction::CycleTheme(delta) => {
                 self.app_cfg.remote_theme = if delta < 0 {
                     self.app_cfg.remote_theme.prev()
@@ -7541,7 +7630,7 @@ impl CrtApp {
             }
         }
         match act {
-            RemoteAction::Close | RemoteAction::CycleTheme(_) => {}
+            RemoteAction::Close | RemoteAction::CycleTheme(_) | RemoteAction::TogglePhoneQr => {}
             RemoteAction::Power => {
                 let on = !self.sim.power_on;
                 self.sim.set_power(on);
@@ -7700,12 +7789,12 @@ impl CrtApp {
                 ui.set_max_width(222.0);
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
 
-                // Theme picker so the user can switch back to any skeuomorphic remote anytime
+                // Theme picker + Phone QR button so you can switch themes or pair a phone anytime
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Theme").weak().small());
                     let mut rt = self.app_cfg.remote_theme;
                     egui::ComboBox::from_id_salt("basic_remote_theme_cb")
-                        .width(148.0)
+                        .width(120.0)
                         .selected_text(rt.label())
                         .show_ui(ui, |ui| {
                             for theme in RemoteTheme::ALL.iter().copied() {
@@ -7718,6 +7807,13 @@ impl CrtApp {
                             self.s.bezel_theme = rt.matching_bezel();
                         }
                         let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("QR").small()).selected(self.phone_qr_open))
+                        .on_hover_text("Control TV from your phone (LAN QR code)")
+                        .clicked()
+                    {
+                        self.phone_qr_open = !self.phone_qr_open;
                     }
                 });
                 ui.separator();
@@ -8102,6 +8198,163 @@ impl CrtApp {
         self.remote_rect = win_resp.map(|r| r.response.rect);
         self.remote_open = open;
     }
+
+    fn phone_remote_snapshot(&self) -> crate::phone_remote::PhoneRemoteSnapshot {
+        let channel_label = if !self.sim.power_on {
+            "STANDBY".to_string()
+        } else if self.guide.active {
+            "CH 01 · PREVUE GUIDE".to_string()
+        } else if let Some(w) = &self.active_watch {
+            if w.title.is_empty() {
+                format!("CH {:02} · {}", w.channel_number, w.callsign)
+            } else {
+                format!("CH {:02} · {}", w.channel_number, w.title)
+            }
+        } else if let Some(cur) = self.current_channel {
+            format!("CH {:02}", cur)
+        } else {
+            "ViCTR CRT".to_string()
+        };
+        crate::phone_remote::PhoneRemoteSnapshot {
+            theme: self.app_cfg.remote_theme,
+            channel_label,
+            power_on: self.sim.power_on,
+            muted: self.muted,
+            guide_active: self.guide.active,
+            crop_43: self.crop,
+            chaos: self.s.chaos,
+            vcr_shuttle_speed: self.vcr_shuttle_speed,
+        }
+    }
+
+    fn poll_phone_remote(&mut self, ctx: &egui::Context) {
+        if self.phone_qr_open && self.phone_remote.is_none() && self.phone_remote_err.is_empty() {
+            let snap = self.phone_remote_snapshot();
+            match crate::phone_remote::PhoneRemoteServer::start(ctx.clone(), snap) {
+                Ok(srv) => {
+                    self.phone_remote = Some(srv);
+                    self.phone_remote_err.clear();
+                }
+                Err(e) => {
+                    self.phone_remote_err = e;
+                }
+            }
+        }
+        let actions = if let Some(srv) = &self.phone_remote {
+            srv.update_snapshot(self.phone_remote_snapshot());
+            srv.drain_actions()
+        } else {
+            return;
+        };
+        for act in actions {
+            self.handle_remote_action(act);
+        }
+    }
+
+    fn show_phone_qr_window(&mut self, ctx: &egui::Context) {
+        if !self.phone_qr_open {
+            self.phone_qr_rect = None;
+            return;
+        }
+        let mut open = self.phone_qr_open;
+        let mut stop_now = false;
+        let mut retry_now = false;
+        let win_resp = egui::Window::new("Phone Remote (LAN)")
+            .id(egui::Id::unique("victr_phone_qr_win"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(276.0);
+                ui.vertical_centered(|ui| {
+                    if let Some(srv) = &self.phone_remote {
+                        ui.label(RichText::new("Scan with your phone's camera").strong());
+                        ui.label(
+                            RichText::new("Phone must be on the same Wi-Fi / LAN as this computer.")
+                                .weak()
+                                .small(),
+                        );
+                        ui.add_space(8.0);
+                        crate::phone_remote::paint_qr_widget(ui, &srv.qr, 212.0);
+                        ui.add_space(8.0);
+
+                        ui.label(RichText::new(&srv.url).monospace().small().color(Color32::from_rgb(168, 224, 192)));
+                        ui.add_space(4.0);
+
+                        let (status_txt, status_col) = if srv.recent_client_connected() {
+                            (
+                                format!("● Connected · {} commands received", srv.total_commands()),
+                                Color32::from_rgb(122, 236, 156),
+                            )
+                        } else if srv.lan_ip == "127.0.0.1" {
+                            (
+                                "⚠ No LAN IP detected — check Wi-Fi/Ethernet".to_string(),
+                                Color32::from_rgb(246, 182, 104),
+                            )
+                        } else {
+                            (
+                                format!("● Listening on {}:{}", srv.lan_ip, srv.port),
+                                Color32::from_rgb(176, 196, 224),
+                            )
+                        };
+                        ui.label(RichText::new(status_txt).small().color(status_col));
+                        ui.add_space(8.0);
+
+                        ui.horizontal(|ui| {
+                            if ui.button("Copy URL").clicked() {
+                                ctx.copy_text(srv.url.clone());
+                                self.status_toast = Some((
+                                    "Copied Phone Remote URL".to_string(),
+                                    std::time::Instant::now(),
+                                ));
+                            }
+                            if ui
+                                .button("Stop Server")
+                                .on_hover_text("Shut down the local LAN web remote server")
+                                .clicked()
+                            {
+                                stop_now = true;
+                            }
+                        });
+                    } else if !self.phone_remote_err.is_empty() {
+                        ui.label(
+                            RichText::new(&self.phone_remote_err)
+                                .color(Color32::from_rgb(246, 138, 108)),
+                        );
+                        ui.add_space(6.0);
+                        if ui.button("Retry").clicked() {
+                            retry_now = true;
+                        }
+                    } else {
+                        ui.label("Starting local LAN remote server…");
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                if ui
+                    .checkbox(&mut self.app_cfg.phone_remote_autostart, "Auto-start Phone Remote on launch")
+                    .changed()
+                {
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
+                ui.label(
+                    RichText::new("Tip: you can close this QR window — the server keeps running until you click Stop Server or quit ViCTR.")
+                        .weak()
+                        .small(),
+                );
+            });
+
+        if stop_now {
+            self.phone_remote = None;
+            self.phone_remote_err.clear();
+            open = false;
+        } else if retry_now {
+            self.phone_remote_err.clear();
+        }
+        self.phone_qr_rect = win_resp.map(|r| r.response.rect);
+        self.phone_qr_open = open;
+    }
 }
 
 /// Paints a procedural 1970s faux walnut woodgrain finish inside `rect`.
@@ -8451,6 +8704,7 @@ impl CrtApp {
         let esc = (self.fullscreen
             || self.save_preset_open
             || self.welcome_open
+            || self.phone_qr_open
             || self.remote_open
             || self.settings_open
             || self.guide.active)
@@ -8474,6 +8728,8 @@ impl CrtApp {
                 self.save_preset_open = false;
             } else if self.welcome_open {
                 self.dismiss_welcome();
+            } else if self.phone_qr_open {
+                self.phone_qr_open = false;
             } else if self.remote_open {
                 self.remote_open = false;
             } else if self.settings_open {
@@ -9498,6 +9754,10 @@ impl CrtApp {
                     && self
                         .remote_rect
                         .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(6.0).contains(p)));
+                let over_phone_qr = self.phone_qr_open
+                    && self
+                        .phone_qr_rect
+                        .is_some_and(|r| ptr_pos.is_some_and(|p| r.expand(6.0).contains(p)));
                 let over_welcome = self.welcome_open
                     && self
                         .welcome_rect
@@ -9508,6 +9768,7 @@ impl CrtApp {
                     || self.save_preset_open
                     || self.welcome_open
                     || over_welcome
+                    || over_phone_qr
                     || over_remote
                     || over_settings;
 
@@ -10133,9 +10394,11 @@ impl CrtApp {
             self.sidebar_resizing = false;
         }
 
-        // Floating tabbed full-controls window, clickable TV Remote & first-run Welcome guide
+        // Floating tabbed full-controls window, clickable TV Remote, LAN Phone QR & Welcome guide
+        self.poll_phone_remote(&ctx);
         self.show_settings_window(&ctx);
         self.show_remote_window(&ctx);
+        self.show_phone_qr_window(&ctx);
         self.show_welcome_window(&ctx);
 
         // Save-preset modal dialog
