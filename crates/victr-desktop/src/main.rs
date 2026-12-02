@@ -11,6 +11,7 @@ mod capture;
 mod channels_file;
 mod custom_provider;
 mod folders;
+mod hyprland;
 mod idle;
 mod jellyfin;
 mod link;
@@ -125,6 +126,8 @@ struct Runtime {
     egui_renderer: egui_wgpu::Renderer,
     app: CrtApp,
     needs_reconfigure: bool,
+    pre_float_size: Option<LogicalSize<f64>>,
+    startup_floating_pending: bool,
 }
 
 struct Host {
@@ -135,10 +138,14 @@ struct Host {
 impl Runtime {
     fn init(event_loop: &ActiveEventLoop, cli: CliArgs) -> Result<Self, String> {
         let mut attrs = Window::default_attributes()
-            .with_title("ViCTR — Virtual CRT Television Receiver")
+            .with_title(if cli.floating {
+                "ViCTR — Floating TV"
+            } else {
+                "ViCTR — Virtual CRT Television Receiver"
+            })
             .with_transparent(true)
             .with_inner_size(if cli.floating {
-                LogicalSize::new(680.0, 540.0)
+                LogicalSize::new(623.0, 500.0)
             } else {
                 LogicalSize::new(1440.0, 900.0)
             })
@@ -274,6 +281,8 @@ impl Runtime {
             egui_renderer,
             app,
             needs_reconfigure: false,
+            pre_float_size: None,
+            startup_floating_pending: cli.floating && !shot,
         })
     }
 
@@ -348,12 +357,45 @@ impl Runtime {
                 .set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
         }
         if let Some(fl) = out.floating_cmd {
+            let wait_for_map = std::mem::take(&mut self.startup_floating_pending);
+            self.window.set_title(if fl {
+                "ViCTR — Floating TV"
+            } else {
+                "ViCTR — Virtual CRT Television Receiver"
+            });
             self.window.set_decorations(!fl);
             self.window.set_min_inner_size(Some(if fl {
                 LogicalSize::new(320.0, 260.0)
             } else {
                 LogicalSize::new(900.0, 600.0)
             }));
+            if fl {
+                let cur_logical = self
+                    .window
+                    .inner_size()
+                    .to_logical::<f64>(self.window.scale_factor());
+                let target = if wait_for_map {
+                    (623, 500)
+                } else {
+                    self.pre_float_size = Some(cur_logical);
+                    hyprland::floating_size_for(cur_logical.height.round().max(1.0) as u32)
+                };
+                if !hyprland::is_hyprland() && !wait_for_map {
+                    let _ = self
+                        .window
+                        .request_inner_size(LogicalSize::new(target.0 as f64, target.1 as f64));
+                }
+                hyprland::set_floating(true, out.always_on_top_cmd.unwrap_or(false), target, wait_for_map);
+            } else {
+                hyprland::set_floating(false, false, (0, 0), false);
+                if !hyprland::is_hyprland() {
+                    if let Some(prev) = self.pre_float_size.take() {
+                        let _ = self.window.request_inner_size(prev);
+                    }
+                } else {
+                    self.pre_float_size = None;
+                }
+            }
             self.gpu.set_transparent(fl);
             self.needs_reconfigure = true;
         }
@@ -363,6 +405,9 @@ impl Runtime {
             } else {
                 winit::window::WindowLevel::Normal
             });
+            if out.floating_cmd.is_none() {
+                hyprland::set_pinned(top);
+            }
         }
         if out.drag_window_cmd {
             let _ = self.window.drag_window();
