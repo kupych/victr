@@ -326,6 +326,8 @@ struct RawItem {
     #[serde(default)]
     is_folder: bool,
     #[serde(default)]
+    recursive_item_count: Option<u32>,
+    #[serde(default)]
     user_data: Option<RawUserData>,
 }
 
@@ -586,10 +588,10 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
 
     // 2. All TV Series (prefer Jellyfin 10.9+ `/Items?userId=`, fallback to legacy `/Users/{uid}/Items`)
     let series_v2_url = format!(
-        "{base}/Items?userId={uid}&IncludeItemTypes=Series&Recursive=true&Fields=Overview,Genres,UserData&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
+        "{base}/Items?userId={uid}&IncludeItemTypes=Series&Recursive=true&Fields=Overview,Genres,UserData,RecursiveItemCount&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
     );
     let series_legacy_url = format!(
-        "{base}/Users/{uid}/Items?IncludeItemTypes=Series&Recursive=true&Fields=Overview,Genres,UserData&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
+        "{base}/Users/{uid}/Items?IncludeItemTypes=Series&Recursive=true&Fields=Overview,Genres,UserData,RecursiveItemCount&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
     );
     let raw_series: RawItemsResp = get_json(&agent, &series_v2_url, key)
         .or_else(|_| get_json(&agent, &series_legacy_url, key))?;
@@ -636,10 +638,14 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
         let next_ep = next_up_by_series.remove(&s.id);
         let next_ep_id = next_ep.as_ref().map(|e| e.id.clone());
         // Pre-fetch full episodes for top 8 series right away so the initial guide grid is rich!
-        let (episodes, loaded) = if i < 8 {
+        // If Jellyfin already reports 0 playable items, mark loaded with an empty list so the
+        // lineup auto-hides the empty show immediately without wasting an extra HTTP round-trip.
+        let (episodes, loaded) = if s.recursive_item_count == Some(0) && next_ep.is_none() {
+            (Vec::new(), true)
+        } else if i < 8 {
             match fetch_series_episodes(&base, key, uid, &s.id) {
-                Ok(eps) if !eps.is_empty() => (eps, true),
-                _ => (next_ep.into_iter().collect(), false),
+                Ok(eps) => (eps, true),
+                Err(_) => (next_ep.into_iter().collect(), false),
             }
         } else {
             (next_ep.into_iter().collect(), false)

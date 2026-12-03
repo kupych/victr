@@ -146,6 +146,10 @@ pub struct ChannelOverride {
     pub favorite: Option<bool>,
     #[serde(default)]
     pub hidden: bool,
+    /// Human-readable channel name cached when hiding (purely for display in the Hidden list;
+    /// does not rename the channel when restored).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Optional pre-broadcast TV network corner bug ("DOG") stamped onto matching channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<NetworkBadge>,
@@ -830,7 +834,7 @@ pub fn build_block_channels(cfg: &ChannelsFileConfig, source_channels: &[Channel
     res
 }
 
-fn rule_matches_channel(rule: &ChannelOverride, ch: &Channel) -> bool {
+pub fn rule_matches_channel(rule: &ChannelOverride, ch: &Channel) -> bool {
     if !rule.provider.trim().is_empty() && !ch.provider_id.eq_ignore_ascii_case(rule.provider.trim()) {
         return false;
     }
@@ -1331,7 +1335,13 @@ impl ChannelsFileManager {
         self.save_to_disk()
     }
 
-    pub fn set_channel_hidden(&mut self, match_text: &str, provider: &str, hidden: bool) -> Result<(), String> {
+    pub fn set_channel_hidden(
+        &mut self,
+        match_text: &str,
+        provider: &str,
+        hidden: bool,
+        display_name: Option<&str>,
+    ) -> Result<(), String> {
         let key_m = match_text.trim().to_ascii_lowercase();
         let key_p = provider.trim().to_ascii_lowercase();
         let mut rule = self
@@ -1349,6 +1359,11 @@ impl ChannelsFileManager {
                 ..Default::default()
             });
         rule.hidden = hidden;
+        if hidden {
+            if let Some(dn) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+                rule.display_name = dn.to_string();
+            }
+        }
         self.upsert_override(rule)
     }
 

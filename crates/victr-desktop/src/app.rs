@@ -436,6 +436,8 @@ pub struct CrtApp {
     startup_dest_pending: bool,
     current_channel: Option<u16>,
     pending_tune_channel: Option<u16>,
+    pending_tune_key: Option<(String, String)>,
+    pending_surf_delta: Option<isize>,
     open_guide_on_connect: bool,
     notify_guide_synced: bool,
     last_ended_item: Option<String>,
@@ -874,6 +876,8 @@ impl CrtApp {
             startup_dest_pending,
             current_channel: None,
             pending_tune_channel: None,
+            pending_tune_key: None,
+            pending_surf_delta: None,
             open_guide_on_connect: false,
             notify_guide_synced: false,
             last_ended_item: None,
@@ -1581,6 +1585,55 @@ impl CrtApp {
         self.jellyfin.busy || self.plex.busy || self.folders.busy || self.m3u.busy || self.custom.busy
     }
 
+    fn raw_provider_channels(&self) -> Vec<&Channel> {
+        let mut out = Vec::with_capacity(
+            self.channels_file.channels.len()
+                + self.jellyfin.channels.len()
+                + self.plex.channels.len()
+                + self.folders.channels.len()
+                + self.m3u.channels.len()
+                + self.custom.channels.len()
+                + 1,
+        );
+        out.extend(self.channels_file.channels.iter());
+        if let Some(rc) = &self.retro.channel {
+            out.push(rc);
+        }
+        out.extend(self.jellyfin.channels.iter());
+        out.extend(self.plex.channels.iter());
+        out.extend(self.folders.channels.iter());
+        out.extend(self.m3u.channels.iter());
+        out.extend(self.custom.channels.iter());
+        out
+    }
+
+    /// True when a channel is known to have zero playable episodes/items and should be auto-hidden.
+    fn is_empty_channel(ch: &Channel) -> bool {
+        match &ch.kind {
+            ChannelKind::Series { episodes, loaded_episodes: true, .. } => episodes.is_empty(),
+            ChannelKind::Block { items, pending_loads: false, .. } => items.is_empty(),
+            ChannelKind::MovieGenre { movies, .. } => movies.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn resolve_hidden_rule_label(&self, rule: &channels_file::ChannelOverride) -> String {
+        for ch in self.raw_provider_channels() {
+            if channels_file::rule_matches_channel(rule, ch) && !ch.name.trim().is_empty() {
+                return ch.name.clone();
+            }
+        }
+        if let Some(ref custom_name) = rule.name {
+            if !custom_name.trim().is_empty() {
+                return custom_name.trim().to_string();
+            }
+        }
+        if !rule.display_name.trim().is_empty() {
+            return rule.display_name.trim().to_string();
+        }
+        rule.match_text.clone()
+    }
+
     fn rebuild_lineup(&mut self) {
         self.badge_images.clear();
         self.badge_cache_key = None;
@@ -1620,6 +1673,7 @@ impl CrtApp {
             }
         }
         channels_file::apply_overrides(&mut raw, &self.channels_file.cfg);
+        raw.retain(|ch| !Self::is_empty_channel(ch));
         provider::apply_open_watch_state(
             &mut raw,
             &self.channels_file.watch_state,
@@ -2175,6 +2229,8 @@ impl CrtApp {
     fn apply_tune_target(&mut self, target: TuneTarget) {
         self.finish_active_watch();
         self.pending_tune_channel = None;
+        self.pending_tune_key = None;
+        self.pending_surf_delta = None;
         self.last_ended_item = None;
         self.current_channel = Some(target.channel_number);
         if let Some(ch) = self.channel_by_number(target.channel_number).cloned() {
@@ -2288,10 +2344,17 @@ impl CrtApp {
     }
 
     fn tune_channel(&mut self, number: u16) {
+        self.tune_channel_inner(number, None);
+    }
+
+    fn tune_channel_inner(&mut self, number: u16, surf_delta: Option<isize>) {
         if !self.has_channels() {
             return;
         }
         if number == 1 {
+            self.pending_tune_channel = None;
+            self.pending_tune_key = None;
+            self.pending_surf_delta = None;
             self.guide.active = true;
             self.sim.switch_channel();
             self.reset_trails = true;
@@ -2299,6 +2362,9 @@ impl CrtApp {
             return;
         }
         let Some(ch) = self.channel_by_number(number).cloned() else {
+            self.pending_tune_channel = None;
+            self.pending_tune_key = None;
+            self.pending_surf_delta = None;
             self.osd.show_action(&format!("NO CH {:02}", number));
             return;
         };
@@ -2307,6 +2373,8 @@ impl CrtApp {
                 self.ensure_channel_episodes(&ch);
                 if episodes.is_empty() {
                     self.pending_tune_channel = Some(number);
+                    self.pending_tune_key = Some((ch.provider_id.clone(), ch.source_key.clone()));
+                    self.pending_surf_delta = surf_delta;
                     self.sim.switch_channel();
                     self.osd.show_channel(number, &ch.callsign, "TUNING...", self.s.mono);
                     return;
@@ -2315,6 +2383,8 @@ impl CrtApp {
         } else if let ChannelKind::Block { ref items, pending_loads, .. } = ch.kind {
             if items.is_empty() && pending_loads {
                 self.pending_tune_channel = Some(number);
+                self.pending_tune_key = Some((ch.provider_id.clone(), ch.source_key.clone()));
+                self.pending_surf_delta = surf_delta;
                 self.sim.switch_channel();
                 self.osd.show_channel(number, &ch.callsign, "LOADING BLOCK...", self.s.mono);
                 return;
@@ -2322,6 +2392,11 @@ impl CrtApp {
         }
         let now_unix = chrono::Utc::now().timestamp();
         let Some(target) = ch.resolve_now(now_unix) else {
+            self.pending_tune_channel = None;
+            self.pending_tune_key = None;
+            self.pending_surf_delta = None;
+            // Advance current_channel past the off-air slot so pressing CH+/CH- again never loops back to it.
+            self.current_channel = Some(number);
             self.osd.show_action(&format!("CH {:02} OFF AIR", number));
             return;
         };
@@ -2332,15 +2407,28 @@ impl CrtApp {
         if !self.has_channels() {
             return;
         }
-        let nums: Vec<u16> = self.visible_channels().iter().map(|c| c.number).collect();
+        let vis: Vec<&Channel> = self.visible_channels();
+        let nums: Vec<u16> = vis.iter().map(|c| c.number).collect();
         if nums.is_empty() {
             return;
         }
-        let cur = if self.guide.active { Some(1) } else { self.current_channel };
+        let cur = if self.guide.active {
+            Some(1)
+        } else {
+            self.pending_tune_channel.or(self.current_channel)
+        };
         let cur_idx = cur.and_then(|n| nums.iter().position(|&x| x == n)).unwrap_or(0);
         let len = nums.len() as isize;
-        let next_idx = ((cur_idx as isize + delta) % len + len) as usize % nums.len();
-        self.tune_channel(nums[next_idx]);
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let mut next_idx = ((cur_idx as isize + delta) % len + len) as usize % nums.len();
+        // Skip any channel already known to have 0 playable items so surfing never stalls.
+        for _ in 0..nums.len() {
+            if !Self::is_empty_channel(vis[next_idx]) {
+                break;
+            }
+            next_idx = ((next_idx as isize + step) % len + len) as usize % nums.len();
+        }
+        self.tune_channel_inner(nums[next_idx], Some(step));
     }
 
     fn adjust_volume(&mut self, delta: f32) {
@@ -3115,7 +3203,22 @@ impl CrtApp {
 
         // ---- Visual Channel Lineup Manager (Pin #, Rename, Assign TV Look, Hide/Unhide)
         let ch_count = self.lineup.iter().filter(|c| c.number > 1).count();
-        let hidden_count = self.channels_file.cfg.overrides.iter().filter(|r| r.hidden).count();
+        let hidden_manual_count = self.channels_file.cfg.overrides.iter().filter(|r| r.hidden).count();
+        let empty_auto_hidden: Vec<(String, String)> = self
+            .raw_provider_channels()
+            .into_iter()
+            .filter(|ch| {
+                Self::is_empty_channel(ch)
+                    && !self
+                        .channels_file
+                        .cfg
+                        .overrides
+                        .iter()
+                        .any(|r| r.hidden && channels_file::rule_matches_channel(r, ch))
+            })
+            .map(|ch| (ch.name.clone(), ch.provider_id.clone()))
+            .collect();
+        let hidden_count = hidden_manual_count + empty_auto_hidden.len();
         let mgr_hdr = if hidden_count > 0 {
             format!("Manage Channel Lineup ({ch_count} active · {hidden_count} hidden)")
         } else {
@@ -3154,7 +3257,7 @@ impl CrtApp {
                     .collect();
 
                 let mut tune_req: Option<u16> = None;
-                let mut hide_req: Option<(String, String)> = None;
+                let mut hide_req: Option<(String, String, String)> = None;
                 let mut unhide_req: Option<(String, String)> = None;
                 let mut save_edit = false;
                 let mut delete_inline_req: Option<usize> = None;
@@ -3226,7 +3329,7 @@ impl CrtApp {
                                         .on_hover_text("Hide this channel from your Guide")
                                         .clicked()
                                     {
-                                        hide_req = Some((ch.source_key.clone(), ch.provider_id.clone()));
+                                        hide_req = Some((ch.source_key.clone(), ch.provider_id.clone(), ch.name.clone()));
                                     }
                                     if ui
                                         .add(egui::Button::new(if is_editing { "Close" } else { "Edit" }).selected(is_editing).small())
@@ -3362,24 +3465,61 @@ impl CrtApp {
 
                         if self.ch_mgr.show_hidden && hidden_count > 0 {
                             ui.separator();
-                            ui.label(RichText::new("Hidden channels").weak().small().strong());
-                            let hidden_rules: Vec<(String, String)> = self
-                                .channels_file
-                                .cfg
-                                .overrides
-                                .iter()
-                                .filter(|r| r.hidden)
-                                .map(|r| (r.match_text.clone(), r.provider.clone()))
-                                .collect();
-                            for (m, p) in hidden_rules {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("{m}  [{p}]")).weak().small());
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("Unhide").clicked() {
-                                            unhide_req = Some((m, p));
+                            if hidden_manual_count > 0 {
+                                ui.label(RichText::new("Hidden channels").weak().small().strong());
+                                let hidden_rules: Vec<(String, String, String)> = self
+                                    .channels_file
+                                    .cfg
+                                    .overrides
+                                    .iter()
+                                    .filter(|r| r.hidden)
+                                    .map(|r| {
+                                        let label = self.resolve_hidden_rule_label(r);
+                                        (r.match_text.clone(), r.provider.clone(), label)
+                                    })
+                                    .collect();
+                                for (m, p, label) in hidden_rules {
+                                    let prov_badge = if p.trim().is_empty() {
+                                        "Any".to_string()
+                                    } else {
+                                        provider::source_badge(&p).to_string()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let lbl = ui.label(
+                                            RichText::new(format!("{label}  [{prov_badge}]")).weak().small(),
+                                        );
+                                        if label != m {
+                                            lbl.on_hover_text(format!("Match ID: {m}"));
                                         }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("Unhide").clicked() {
+                                                unhide_req = Some((m, p));
+                                            }
+                                        });
                                     });
-                                });
+                                }
+                            }
+                            if !empty_auto_hidden.is_empty() {
+                                if hidden_manual_count > 0 {
+                                    ui.add_space(4.0);
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Auto-hidden (0 episodes available · {})",
+                                        empty_auto_hidden.len()
+                                    ))
+                                    .weak()
+                                    .small()
+                                    .strong(),
+                                );
+                                for (name, prov) in &empty_auto_hidden {
+                                    let prov_badge = provider::source_badge(prov);
+                                    ui.label(
+                                        RichText::new(format!("{name}  [{prov_badge} · 0 episodes]"))
+                                            .weak()
+                                            .small(),
+                                    );
+                                }
                             }
                         }
                     });
@@ -3387,13 +3527,13 @@ impl CrtApp {
                 if let Some(n) = tune_req {
                     self.tune_channel(n);
                 }
-                if let Some((m, p)) = hide_req {
-                    let _ = self.channels_file.set_channel_hidden(&m, &p, true);
+                if let Some((m, p, dn)) = hide_req {
+                    let _ = self.channels_file.set_channel_hidden(&m, &p, true, Some(&dn));
                     self.rebuild_lineup();
                     self.osd.show_action("CHANNEL HIDDEN");
                 }
                 if let Some((m, p)) = unhide_req {
-                    let _ = self.channels_file.set_channel_hidden(&m, &p, false);
+                    let _ = self.channels_file.set_channel_hidden(&m, &p, false, None);
                     self.rebuild_lineup();
                     self.osd.show_action("CHANNEL RESTORED");
                 }
@@ -3441,6 +3581,7 @@ impl CrtApp {
                             profile: prof,
                             favorite: None,
                             hidden: self.ch_mgr.edit_hidden,
+                            display_name: String::new(),
                             badge: self.ch_mgr.edit_badge.to_opt(),
                         };
                         let _ = self.channels_file.upsert_override(rule);
@@ -8762,15 +8903,46 @@ impl CrtApp {
             self.apply_startup_destination();
         }
         if let Some(pending) = self.pending_tune_channel {
-            if let Some(ch) = self.channel_by_number(pending) {
+            let matched = if let Some((ref prov, ref sk)) = self.pending_tune_key {
+                self.lineup
+                    .iter()
+                    .find(|c| c.provider_id == *prov && c.source_key == *sk)
+            } else {
+                self.channel_by_number(pending)
+            };
+            if let Some(ch) = matched {
+                let target_num = ch.number;
+                let empty = Self::is_empty_channel(ch);
                 let ready = match &ch.kind {
                     ChannelKind::Series { loaded_episodes: true, .. } => true,
                     ChannelKind::Block { items, pending_loads, .. } => !items.is_empty() || !pending_loads,
                     _ => false,
                 };
-                if ready {
+                if empty {
                     self.pending_tune_channel = None;
-                    self.tune_channel(pending);
+                    self.pending_tune_key = None;
+                    let surf = self.pending_surf_delta.take();
+                    if let Some(d) = surf {
+                        self.surf_channel(d);
+                    } else {
+                        self.osd.show_action(&format!("CH {:02} OFF AIR", target_num));
+                    }
+                } else if ready {
+                    self.pending_tune_channel = None;
+                    self.pending_tune_key = None;
+                    let surf = self.pending_surf_delta.take();
+                    self.tune_channel_inner(target_num, surf);
+                }
+            } else {
+                // Pending channel disappeared from the active lineup (e.g. finished loading with 0 episodes
+                // and got auto-hidden): skip smoothly when surfing instead of stalling on NO CH.
+                self.pending_tune_channel = None;
+                self.pending_tune_key = None;
+                let surf = self.pending_surf_delta.take();
+                if let Some(d) = surf {
+                    self.surf_channel(d);
+                } else {
+                    self.osd.show_action(&format!("CH {:02} OFF AIR", pending));
                 }
             }
         }

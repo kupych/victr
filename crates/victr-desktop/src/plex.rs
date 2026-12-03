@@ -268,6 +268,8 @@ struct PlexMetadata {
     view_offset: Option<i64>,
     #[serde(rename = "viewCount", default)]
     view_count: Option<i64>,
+    #[serde(rename = "leafCount", default)]
+    leaf_count: Option<u32>,
     #[serde(default)]
     art: Option<String>,
     #[serde(default)]
@@ -453,10 +455,12 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         let next_ep = next_up_by_series.remove(&s.rating_key);
         let next_ep_id = next_ep.as_ref().map(|e| e.id.clone());
         let art = s.preferred_art("");
-        let (episodes, loaded) = if i < 8 {
+        let (episodes, loaded) = if s.leaf_count == Some(0) && next_ep.is_none() {
+            (Vec::new(), true)
+        } else if i < 8 {
             match fetch_series_episodes(&base, tok, &s.rating_key) {
-                Ok(eps) if !eps.is_empty() => (eps, true),
-                _ => (next_ep.into_iter().collect(), false),
+                Ok(eps) => (eps, true),
+                Err(_) => (next_ep.into_iter().collect(), false),
             }
         } else {
             (next_ep.into_iter().collect(), false)
