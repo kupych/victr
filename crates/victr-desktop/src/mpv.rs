@@ -763,6 +763,7 @@ fn run_libmpv(
         let mut last_resync = Instant::now() - Duration::from_secs(10);
         let mut shuttle_active = false;
         let mut was_paused = false;
+        let mut file_ended_event = false;
         'outer: loop {
             // Drain pending commands and coalesce consecutive relative seeks so remote HTTP streams
             // never accumulate a backlog of overlapping range requests.
@@ -914,6 +915,7 @@ fn run_libmpv(
                 match (*ev).event_id {
                     EV_SHUTDOWN => break 'outer,
                     EV_FILE_LOADED => {
+                        file_ended_event = false;
                         let mut s = sh.lock().unwrap();
                         s.status = "Playing".into();
                         s.ended = false;
@@ -930,6 +932,7 @@ fn run_libmpv(
                         }
                     }
                     EV_END_FILE => {
+                        file_ended_event = true;
                         let mut s = sh.lock().unwrap();
                         s.ended = true;
                         s.seeking = false;
@@ -960,6 +963,7 @@ fn run_libmpv(
                 let dur = get_f64("duration");
                 let paused = get_flag("pause");
                 let seeking = get_flag("seeking");
+                let eof_reached = get_flag("eof-reached").unwrap_or(false);
                 let avsync = get_f64("avsync").unwrap_or(0.0);
                 let audio_pts = get_f64("audio-pts");
                 let is_paused = paused.unwrap_or(was_paused);
@@ -1067,6 +1071,15 @@ fn run_libmpv(
                 }
                 if let Some(sk) = seeking {
                     s.seeking = sk;
+                }
+                // Because `keep-open=yes` holds the final frame instead of emitting EV_END_FILE,
+                // watch mpv's `eof-reached` flag so episode auto-advance triggers cleanly at EOF.
+                if eof_reached && !is_seeking && s.frame_no > 0 {
+                    s.ended = true;
+                    s.status = "Finished.".into();
+                } else if !file_ended_event && s.ended && !eof_reached {
+                    s.ended = false;
+                    s.status = "Playing".into();
                 }
                 if verbose_log && last_log.elapsed() >= Duration::from_secs(1) {
                     let dt_s = last_log.elapsed().as_secs_f64().max(0.001);
@@ -1595,5 +1608,41 @@ mod tests {
         kill_child(&mut child);
         println!("route {:?}, samples in ring: {got}", route == Route::Host);
         assert!(got > 2000);
+    }
+
+    #[test]
+    fn libmpv_keep_open_sets_ended_at_eof() {
+        let player = Player::start(
+            "av://lavfi:color=c=blue:s=160x120:d=0.4:r=15",
+            StartOpts {
+                volume: 0.0,
+                crop: false,
+                start: 0.0,
+                user_config: false,
+                audio_delay: 0.0,
+            },
+            None,
+        );
+        let t = Instant::now();
+        let mut saw_frame = false;
+        let mut saw_ended = false;
+        while t.elapsed() < Duration::from_secs(6) {
+            let sh = player.shared.lock().unwrap();
+            if sh.frame_no > 0 {
+                saw_frame = true;
+            }
+            if sh.ended {
+                saw_ended = true;
+                break;
+            }
+            if !sh.running {
+                break;
+            }
+            drop(sh);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if saw_frame {
+            assert!(saw_ended, "keep-open=yes playback must set ended=true when eof-reached fires");
+        }
     }
 }

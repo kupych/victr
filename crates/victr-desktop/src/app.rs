@@ -1429,6 +1429,13 @@ impl CrtApp {
                 {
                     let _ = settings::save_app_config(&self.app_cfg);
                 }
+                if ui
+                    .checkbox(&mut self.app_cfg.autoplay_next, "Autoplay next episode")
+                    .on_hover_text("Automatically advance to the next episode or program when the current one finishes.")
+                    .changed()
+                {
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
                 self.render_startup_destination_picker(ui, "startup_dest_modal");
                 ui.separator();
 
@@ -2170,6 +2177,9 @@ impl CrtApp {
         self.pending_tune_channel = None;
         self.last_ended_item = None;
         self.current_channel = Some(target.channel_number);
+        if let Some(ch) = self.channel_by_number(target.channel_number).cloned() {
+            self.ensure_channel_episodes(&ch);
+        }
         self.guide.active = false;
         self.guide.close_picker();
         self.sim.switch_channel();
@@ -6656,6 +6666,13 @@ impl CrtApp {
                 {
                     let _ = settings::save_app_config(&self.app_cfg);
                 }
+                if ui
+                    .checkbox(&mut self.app_cfg.autoplay_next, "Autoplay next episode")
+                    .on_hover_text("Automatically advance to the next episode or program when the current one finishes.")
+                    .changed()
+                {
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
             });
     }
 
@@ -9491,7 +9508,7 @@ impl CrtApp {
             if rebuild_after_tick {
                 self.rebuild_lineup();
             }
-            if ended {
+            if ended && self.app_cfg.autoplay_next && self.video_frame_no > 0 {
                 if let Some(w) = &self.active_watch {
                     if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                         let ch_num = w.channel_number;
@@ -9502,6 +9519,8 @@ impl CrtApp {
                         }
                     }
                 }
+            } else if !ended && self.last_ended_item.is_some() {
+                self.last_ended_item = None;
             }
         } else if let Some(wp) = &self.web_player {
             let sh = wp.shared.lock().unwrap();
