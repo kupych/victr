@@ -608,6 +608,132 @@ pub fn render_image_badge(badge: &NetworkBadge, img_w: usize, img_h: usize, img_
     blit_sprite_to_frame(img_w, img_h, img_rgba, dst_w, dst_h, badge.corner, badge.opacity, tint)
 }
 
+/// Composites an authentic 1980s/90s MTV bottom-left music-video lower-third credit block
+/// (Artist / `"Song Title"` / optional Album · Year) onto an existing 640×480 premultiplied
+/// RGBA8 pre-broadcast badge canvas so the credits pass through real NTSC chroma bleed,
+/// scanlines, shadow mask, and phosphor glow.
+pub fn stamp_mtv_chyron(
+    frame_rgba: &mut [u8],
+    artist: &str,
+    title: &str,
+    subline: &str,
+    alpha: f32,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.004 || frame_rgba.len() < BADGE_W * BADGE_H * 4 {
+        return;
+    }
+
+    let artist = artist.trim();
+    let title = title.trim();
+    let subline = subline.trim();
+    if artist.is_empty() && title.is_empty() {
+        return;
+    }
+
+    let trunc = |s: &str, max_chars: usize| -> String {
+        let mut out = String::new();
+        for (i, ch) in s.chars().enumerate() {
+            if i >= max_chars {
+                out.pop();
+                out.push('.');
+                out.push('.');
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    };
+
+    let mut lines: Vec<(String, i32, [f32; 3])> = Vec::new();
+    if !artist.is_empty() {
+        lines.push((trunc(artist, 26), 2, [0.98, 0.98, 0.99]));
+    }
+    if !title.is_empty() {
+        let quoted = format!("\"{}\"", trunc(title, 28));
+        lines.push((quoted, 2, [0.95, 0.94, 0.90]));
+    }
+    if !subline.is_empty() {
+        lines.push((trunc(subline, 36), 1, [0.82, 0.83, 0.85]));
+    }
+
+    let x0 = SAFE_MARGIN_X as i32 + 4;
+    let total_h: i32 = lines
+        .iter()
+        .map(|(_, sc, _)| 8 * *sc + if *sc >= 2 { 6 } else { 4 })
+        .sum();
+    let mut y = BADGE_H as i32 - SAFE_MARGIN_Y as i32 - total_h;
+
+    let blend_px = |buf: &mut [u8], px: i32, py: i32, rgb: [f32; 3], a: f32| {
+        if px < 0 || py < 0 || px >= BADGE_W as i32 || py >= BADGE_H as i32 || a <= 0.001 {
+            return;
+        }
+        let idx = (py as usize * BADGE_W + px as usize) * 4;
+        let da = buf[idx + 3] as f32 / 255.0;
+        let dr = buf[idx] as f32 / 255.0;
+        let dg = buf[idx + 1] as f32 / 255.0;
+        let db = buf[idx + 2] as f32 / 255.0;
+        let sr = rgb[0] * a;
+        let sg = rgb[1] * a;
+        let sb = rgb[2] * a;
+        let inv = 1.0 - a;
+        let oa = (a + da * inv).clamp(0.0, 1.0);
+        buf[idx] = ((sr + dr * inv).clamp(0.0, oa) * 255.0).round() as u8;
+        buf[idx + 1] = ((sg + dg * inv).clamp(0.0, oa) * 255.0).round() as u8;
+        buf[idx + 2] = ((sb + db * inv).clamp(0.0, oa) * 255.0).round() as u8;
+        buf[idx + 3] = (oa * 255.0).round() as u8;
+    };
+
+    for (text, sc, col) in lines {
+        let step_x = 8 * sc;
+        let shadow_off = sc.max(1);
+        for (ci, ch) in text.chars().enumerate() {
+            let g = glyph_8x8(ch);
+            let gx = x0 + ci as i32 * step_x;
+            for (row, &bits) in g.iter().enumerate() {
+                for col_i in 0..8 {
+                    if (bits >> (7 - col_i)) & 1 == 0 {
+                        continue;
+                    }
+                    let bx = gx + col_i * sc;
+                    let by = y + row as i32 * sc;
+                    for sy in 0..sc {
+                        for sx in 0..sc {
+                            blend_px(frame_rgba, bx + sx + shadow_off, by + sy + shadow_off, [0.0, 0.0, 0.0], 0.85 * alpha);
+                            blend_px(frame_rgba, bx + sx - 1, by + sy, [0.0, 0.0, 0.0], 0.45 * alpha);
+                            blend_px(frame_rgba, bx + sx + 1, by + sy, [0.0, 0.0, 0.0], 0.45 * alpha);
+                            blend_px(frame_rgba, bx + sx, by + sy - 1, [0.0, 0.0, 0.0], 0.45 * alpha);
+                            blend_px(frame_rgba, bx + sx, by + sy + 1, [0.0, 0.0, 0.0], 0.45 * alpha);
+                        }
+                    }
+                }
+            }
+        }
+        for (ci, ch) in text.chars().enumerate() {
+            let g = glyph_8x8(ch);
+            let gx = x0 + ci as i32 * step_x;
+            for (row, &bits) in g.iter().enumerate() {
+                for col_i in 0..8 {
+                    if (bits >> (7 - col_i)) & 1 == 0 {
+                        continue;
+                    }
+                    let bx = gx + col_i * sc;
+                    let by = y + row as i32 * sc;
+                    for sy in 0..sc {
+                        for sx in 0..sc {
+                            blend_px(frame_rgba, bx + sx, by + sy, col, 0.96 * alpha);
+                            if sc >= 2 {
+                                blend_px(frame_rgba, bx + sx + 1, by + sy, col, 0.55 * alpha);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        y += 8 * sc + if sc >= 2 { 6 } else { 4 };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,5 +822,23 @@ mod tests {
         assert_eq!(buf.len(), BADGE_W * BADGE_H * 4);
         let max_a = buf.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
         assert!((max_a as i32 - 128).abs() <= 2, "expected ~50% alpha, got {max_a}");
+    }
+
+    #[test]
+    fn mtv_chyron_stamps_premultiplied_bottom_left_pixels() {
+        let mut frame = vec![0u8; BADGE_W * BADGE_H * 4];
+        stamp_mtv_chyron(&mut frame, "Nirvana", "Smells Like Teen Spirit", "Nevermind · 1991", 0.9);
+        let mut bl_lit = 0usize;
+        for y in (BADGE_H * 2 / 3)..BADGE_H {
+            for x in 0..(BADGE_W / 2) {
+                let i = (y * BADGE_W + x) * 4;
+                let a = frame[i + 3];
+                assert!(frame[i] <= a && frame[i + 1] <= a && frame[i + 2] <= a);
+                if a > 120 {
+                    bl_lit += 1;
+                }
+            }
+        }
+        assert!(bl_lit > 200, "expected visible MTV chyron pixels in bottom-left");
     }
 }

@@ -18,6 +18,7 @@ mod link;
 mod m3u;
 mod mpv;
 mod mpv_bootstrap;
+mod mtv;
 mod phone_remote;
 mod plex;
 mod remote_ui;

@@ -1,0 +1,1507 @@
+//! MTV-style Music Video Channel Builder (Specs -> Track Discovery -> YouTube URLs -> `.m3u`).
+//!
+//! Lets the user define music-video channels by Tunebat-style specs (genre/vibe, seed artists,
+//! release year range, BPM tempo range, track count) — or paste an existing YouTube playlist URL.
+//!
+//! Pipeline (runs on a background thread with live progress):
+//! 1. **Track Discovery**: Queries free, zero-API-key metadata sources (Deezer public API with
+//!    related-artist expansion + `/track/{id}` for real BPM & release year, supplemented by the
+//!    iTunes Search API) and filters/ranks tracks to the requested era & BPM specs with per-artist
+//!    variety caps. Falls back cleanly to direct `yt-dlp` YouTube search if offline/niche.
+//! 2. **YouTube Sourcing**: Resolves each track via `yt-dlp --flat-playlist --dump-single-json`
+//!    (`ytsearch5:...`), scoring candidates to prefer official music videos / VEVO uploads matching
+//!    the track duration while rejecting lyric videos, covers, reactions, shorts, and 1-hour loops.
+//! 3. **Standard `.m3u` Output**: Writes a clean, editable `#EXTM3U` file under
+//!    `<config_dir>/victr/mtv/<slug>.m3u` containing rich `#EXTINF` metadata (`artist`, `title`,
+//!    `album`, `year`, `bpm`, `tvg-logo`) and YouTube watch URLs. Subsequent launches load the
+//!    `.m3u` instantaneously into a 24/7 broadcast or jukebox `ChannelKind::Block` with an
+//!    authentic 80s/90s MTV bottom-left track chyron and corner network bug.
+
+use crate::provider::{Channel, ChannelKind, MediaItem, make_callsign};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use victr_core::badge::{BadgeCorner, BadgeStyle, NetworkBadge};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_track_count() -> usize {
+    25
+}
+
+fn default_badge_text() -> String {
+    "MTV".into()
+}
+
+/// User-defined music video channel spec (saved in `mtv.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MtvChannelSpec {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub callsign: String,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub seed_artists: String,
+    #[serde(default)]
+    pub year_min: Option<u16>,
+    #[serde(default)]
+    pub year_max: Option<u16>,
+    #[serde(default)]
+    pub bpm_min: Option<u16>,
+    #[serde(default)]
+    pub bpm_max: Option<u16>,
+    #[serde(default = "default_track_count")]
+    pub track_count: usize,
+    /// Optional direct YouTube playlist URL (imports videos directly via `yt-dlp`).
+    #[serde(default)]
+    pub playlist_url: String,
+    /// Path to the generated (or custom) `.m3u` playlist file.
+    #[serde(default)]
+    pub m3u_path: String,
+    /// `true` = drop in mid-song on a 24/7 cable clock; `false` = start videos at 0:00.
+    #[serde(default = "default_true")]
+    pub live_clock: bool,
+    /// Burn classic 80s/90s MTV bottom-left track credits at the start & end of each video.
+    #[serde(default = "default_true")]
+    pub show_chyron: bool,
+    /// Corner network bug text (e.g. `"MTV"`, `"VTV"`, `"VH1"`, `"120M"`). Empty disables bug.
+    #[serde(default = "default_badge_text")]
+    pub badge_text: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for MtvChannelSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "MTV 90s".into(),
+            callsign: "MTV".into(),
+            genre: "90s grunge alternative rock".into(),
+            seed_artists: "Nirvana, Soundgarden, Pearl Jam, Alice in Chains, Smashing Pumpkins".into(),
+            year_min: Some(1990),
+            year_max: Some(1999),
+            bpm_min: Some(90),
+            bpm_max: Some(145),
+            track_count: 25,
+            playlist_url: String::new(),
+            m3u_path: String::new(),
+            live_clock: true,
+            show_chyron: true,
+            badge_text: "MTV".into(),
+            enabled: true,
+        }
+    }
+}
+
+impl MtvChannelSpec {
+    pub fn ensure_id_and_path(&mut self) {
+        if self.id.trim().is_empty() {
+            self.id = slugify(&self.name);
+        }
+        if self.callsign.trim().is_empty() {
+            self.callsign = make_callsign(&self.name);
+        }
+        if self.m3u_path.trim().is_empty() {
+            if let Some(dir) = mtv_playlists_dir() {
+                self.m3u_path = dir.join(format!("{}.m3u", self.id)).to_string_lossy().to_string();
+            }
+        }
+    }
+
+    pub fn resolved_m3u_path(&self) -> Option<PathBuf> {
+        let p = self.m3u_path.trim();
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+        let slug = if self.id.trim().is_empty() {
+            slugify(&self.name)
+        } else {
+            self.id.trim().to_string()
+        };
+        mtv_playlists_dir().map(|d| d.join(format!("{slug}.m3u")))
+    }
+
+    /// 1-click curated MTV-era starter specs (with Tunebat-style year & BPM ranges).
+    pub fn presets() -> Vec<(&'static str, MtvChannelSpec)> {
+        vec![
+            (
+                "MTV 90s Alt",
+                MtvChannelSpec {
+                    id: "mtv-90s-alt".into(),
+                    name: "MTV 90s Alt & Grunge".into(),
+                    callsign: "MTV90".into(),
+                    genre: "90s grunge alternative rock".into(),
+                    seed_artists: "Nirvana, Soundgarden, Pearl Jam, Smashing Pumpkins, Weezer, Radiohead".into(),
+                    year_min: Some(1990),
+                    year_max: Some(1999),
+                    bpm_min: Some(90),
+                    bpm_max: Some(145),
+                    track_count: 25,
+                    badge_text: "MTV".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "MTV 80s Pop",
+                MtvChannelSpec {
+                    id: "mtv-80s-pop".into(),
+                    name: "MTV 80s Pop & New Wave".into(),
+                    callsign: "MTV80".into(),
+                    genre: "80s new wave synthpop".into(),
+                    seed_artists: "Tears for Fears, Depeche Mode, a-ha, Talking Heads, Duran Duran, New Order".into(),
+                    year_min: Some(1980),
+                    year_max: Some(1989),
+                    bpm_min: Some(105),
+                    bpm_max: Some(140),
+                    track_count: 25,
+                    badge_text: "MTV".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Yo! MTV Raps",
+                MtvChannelSpec {
+                    id: "yo-mtv-raps".into(),
+                    name: "Yo! MTV Raps".into(),
+                    callsign: "YOMTV".into(),
+                    genre: "90s golden age hip hop".into(),
+                    seed_artists: "A Tribe Called Quest, Wu-Tang Clan, Nas, OutKast, Beastie Boys, Mobb Deep".into(),
+                    year_min: Some(1988),
+                    year_max: Some(1999),
+                    bpm_min: Some(82),
+                    bpm_max: Some(106),
+                    track_count: 25,
+                    badge_text: "MTV".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "120 Minutes",
+                MtvChannelSpec {
+                    id: "mtv-120-minutes".into(),
+                    name: "MTV 120 Minutes".into(),
+                    callsign: "120MN".into(),
+                    genre: "shoegaze indie post-punk".into(),
+                    seed_artists: "Pixies, Sonic Youth, My Bloody Valentine, Pavement, Blur, Cocteau Twins".into(),
+                    year_min: Some(1986),
+                    year_max: Some(1999),
+                    bpm_min: Some(95),
+                    bpm_max: Some(150),
+                    track_count: 25,
+                    badge_text: "120M".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Headbangers",
+                MtvChannelSpec {
+                    id: "headbangers-ball".into(),
+                    name: "Headbangers Ball".into(),
+                    callsign: "METAL".into(),
+                    genre: "thrash heavy metal".into(),
+                    seed_artists: "Metallica, Megadeth, Iron Maiden, Pantera, Slayer, Alice in Chains".into(),
+                    year_min: Some(1983),
+                    year_max: Some(1996),
+                    bpm_min: Some(105),
+                    bpm_max: Some(180),
+                    track_count: 25,
+                    badge_text: "MTV".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                "Synthwave",
+                MtvChannelSpec {
+                    id: "late-night-synthwave".into(),
+                    name: "Late Night Synthwave".into(),
+                    callsign: "SYNTH".into(),
+                    genre: "synthwave retrowave outrun".into(),
+                    seed_artists: "Kavinsky, The Midnight, Carpenter Brut, Gunship, Timecop1983".into(),
+                    year_min: Some(2010),
+                    year_max: Some(2026),
+                    bpm_min: Some(88),
+                    bpm_max: Some(130),
+                    track_count: 25,
+                    badge_text: "VTV".into(),
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MtvConfig {
+    #[serde(default)]
+    pub channels: Vec<MtvChannelSpec>,
+}
+
+/// Single resolved music video track stored in `#EXTM3U`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MtvTrack {
+    pub artist: String,
+    pub title: String,
+    pub album: String,
+    pub year: Option<u16>,
+    pub bpm: Option<u16>,
+    pub duration_secs: f64,
+    pub youtube_url: String,
+    pub thumbnail_url: String,
+}
+
+impl MtvTrack {
+    pub fn display_label(&self) -> String {
+        if self.artist.is_empty() {
+            self.title.clone()
+        } else if self.title.is_empty() {
+            self.artist.clone()
+        } else {
+            format!("{} - {}", self.artist, self.title)
+        }
+    }
+
+    pub fn chyron_subline(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.album.trim().is_empty() {
+            parts.push(self.album.trim().to_string());
+        }
+        if let Some(y) = self.year {
+            parts.push(y.to_string());
+        }
+        if parts.is_empty() {
+            if let Some(b) = self.bpm {
+                parts.push(format!("{b} BPM"));
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv.json")))
+}
+
+pub fn mtv_playlists_dir() -> Option<PathBuf> {
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv")))
+}
+
+pub fn load_config() -> MtvConfig {
+    let Some(path) = config_path() else { return MtvConfig::default() };
+    let Ok(text) = std::fs::read_to_string(&path) else { return MtvConfig::default() };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_config(cfg: &MtvConfig) -> Result<(), String> {
+    let path = config_path().ok_or_else(|| "Couldn't locate config folder.".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create config folder: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| format!("Couldn't save MTV config: {e}"))
+}
+
+pub fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "mtv-channel".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ------------------------------------------------------------------ M3U Read / Write
+
+fn escape_attr(s: &str) -> String {
+    s.replace('"', "'").replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn parse_attr(line: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=\"");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_string())
+}
+
+/// Serializes an MTV channel's resolved YouTube tracks into a standard `#EXTM3U` file.
+pub fn serialize_m3u(spec: &MtvChannelSpec, tracks: &[MtvTrack]) -> String {
+    let mut out = String::from("#EXTM3U\n");
+    if let Ok(spec_json) = serde_json::to_string(spec) {
+        out.push_str(&format!("#VICTR-MTV-SPEC:{spec_json}\n"));
+    }
+    for t in tracks {
+        let secs = t.duration_secs.round().max(1.0) as i64;
+        let mut attrs = Vec::new();
+        if !t.artist.trim().is_empty() {
+            attrs.push(format!("artist=\"{}\"", escape_attr(&t.artist)));
+        }
+        if !t.title.trim().is_empty() {
+            attrs.push(format!("title=\"{}\"", escape_attr(&t.title)));
+        }
+        if !t.album.trim().is_empty() {
+            attrs.push(format!("album=\"{}\"", escape_attr(&t.album)));
+        }
+        if let Some(y) = t.year {
+            attrs.push(format!("year=\"{y}\""));
+        }
+        if let Some(b) = t.bpm {
+            attrs.push(format!("bpm=\"{b}\""));
+        }
+        if !t.thumbnail_url.trim().is_empty() {
+            attrs.push(format!("tvg-logo=\"{}\"", escape_attr(&t.thumbnail_url)));
+        }
+        let attr_str = if attrs.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", attrs.join(" "))
+        };
+        let label = escape_attr(&t.display_label());
+        out.push_str(&format!("#EXTINF:{secs}{attr_str},{label}\n{}\n", t.youtube_url.trim()));
+    }
+    out
+}
+
+/// Parses a standard `#EXTM3U` file into `MtvTrack` entries (preserving artist/title/album/year/bpm
+/// attributes when present, and gracefully parsing plain `#EXTINF:<secs>,Artist - Title` lines).
+pub fn parse_m3u(text: &str) -> Vec<MtvTrack> {
+    let mut tracks = Vec::new();
+    let mut pending_meta: Option<(f64, String, String, String, Option<u16>, Option<u16>, String)> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let (meta_part, display_part) = rest.split_once(',').unwrap_or((rest, ""));
+            let dur_secs = meta_part
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<f64>().ok())
+                .filter(|&d| d > 10.0)
+                .unwrap_or(240.0);
+            let mut artist = parse_attr(meta_part, "artist").unwrap_or_default();
+            let mut title = parse_attr(meta_part, "title").unwrap_or_default();
+            let album = parse_attr(meta_part, "album").unwrap_or_default();
+            let year = parse_attr(meta_part, "year").and_then(|s| s.parse::<u16>().ok());
+            let bpm = parse_attr(meta_part, "bpm").and_then(|s| s.parse::<u16>().ok());
+            let logo = parse_attr(meta_part, "tvg-logo").unwrap_or_default();
+
+            if artist.is_empty() && title.is_empty() {
+                let (a, t) = split_artist_title(display_part, "");
+                artist = a;
+                title = t;
+            }
+            pending_meta = Some((dur_secs, artist, title, album, year, bpm, logo));
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let (dur, artist, title, album, year, bpm, logo) = pending_meta.take().unwrap_or_else(|| {
+            (240.0, String::new(), line.to_string(), String::new(), None, None, String::new())
+        });
+        tracks.push(MtvTrack {
+            artist,
+            title,
+            album,
+            year,
+            bpm,
+            duration_secs: dur,
+            youtube_url: line.to_string(),
+            thumbnail_url: logo,
+        });
+    }
+    tracks
+}
+
+pub fn load_m3u_file(path: &Path) -> Result<Vec<MtvTrack>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+    Ok(parse_m3u(&text))
+}
+
+pub fn save_m3u_file(path: &Path, spec: &MtvChannelSpec, tracks: &[MtvTrack]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
+    }
+    let body = serialize_m3u(spec, tracks);
+    std::fs::write(path, body).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+}
+
+// ------------------------------------------------------------------ Title / Candidate Helpers
+
+/// Strips YouTube music-video boilerplate like `(Official Music Video)`, `[4K Remaster]`, `[HD]`
+/// so the MTV chyron reads cleanly like real 1990s broadcast credits.
+pub fn clean_video_title(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    let junk_tags = [
+        "official music video",
+        "official video",
+        "official hd video",
+        "official 4k video",
+        "official lyric video",
+        "music video",
+        "official audio",
+        "remastered",
+        "4k remaster",
+        "hd remaster",
+        "hq",
+        "hd",
+        "4k",
+        "vevo",
+    ];
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        loop {
+            let mut removed = false;
+            if let Some(a) = s.rfind(open) {
+                if let Some(rel_b) = s[a..].find(close) {
+                    let b = a + rel_b;
+                    let inside = s[a + 1..b].to_ascii_lowercase();
+                    if junk_tags.iter().any(|j| inside.contains(j)) {
+                        s.replace_range(a..=b, "");
+                        s = s.trim().to_string();
+                        removed = true;
+                    }
+                }
+            }
+            if !removed {
+                break;
+            }
+        }
+    }
+    s.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '|' || c == '—')
+        .to_string()
+}
+
+/// Splits `"Artist - Song Title (Official Music Video)"` into `(Artist, Song Title)`.
+pub fn split_artist_title(raw_title: &str, fallback_uploader: &str) -> (String, String) {
+    let cleaned = clean_video_title(raw_title);
+    for sep in [" - ", " – ", " — ", " | "] {
+        if let Some((a, t)) = cleaned.split_once(sep) {
+            let a = a.trim();
+            let t = t.trim().trim_matches('"').trim();
+            if !a.is_empty() && !t.is_empty() {
+                return (a.to_string(), t.to_string());
+            }
+        }
+    }
+    let up = fallback_uploader
+        .trim()
+        .trim_end_matches("VEVO")
+        .trim_end_matches("Vevo")
+        .trim_end_matches(" - Topic")
+        .trim_end_matches(" Official")
+        .trim();
+    (up.to_string(), cleaned)
+}
+
+/// Classic 80s/90s MTV lower-third chyron alpha envelope:
+/// appears ~2.5s–11.2s into the song and again ~16s–7.8s before the end.
+pub fn chyron_alpha(pos_secs: f64, dur_secs: f64) -> f32 {
+    let fade_window = |t: f64, t_in0: f64, t_in1: f64, t_out0: f64, t_out1: f64| -> f32 {
+        if t < t_in0 || t > t_out1 {
+            0.0
+        } else if t < t_in1 {
+            ((t - t_in0) / (t_in1 - t_in0).max(0.01)) as f32
+        } else if t > t_out0 {
+            ((t_out1 - t) / (t_out1 - t_out0).max(0.01)) as f32
+        } else {
+            1.0
+        }
+    };
+    let intro = fade_window(pos_secs, 2.5, 3.1, 10.4, 11.2);
+    let outro = if dur_secs >= 45.0 {
+        let rem = dur_secs - pos_secs;
+        fade_window(rem, 7.8, 8.6, 15.4, 16.0)
+    } else {
+        0.0
+    };
+    intro.max(outro).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Debug)]
+struct CandidateTrack {
+    artist: String,
+    title: String,
+    album: String,
+    year: Option<u16>,
+    bpm: Option<u16>,
+    duration_secs: f64,
+    deezer_id: Option<u64>,
+    artwork_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct YtCandidate {
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+    pub duration_secs: Option<f64>,
+    pub thumbnail: String,
+}
+
+/// Scores a YouTube search result so official music videos win over lyric videos, covers,
+/// live bootlegs, reactions, shorts, and 1-hour loops.
+pub fn score_youtube_candidate(
+    cand: &YtCandidate,
+    artist: &str,
+    title: &str,
+    expected_dur: f64,
+) -> i32 {
+    let t_low = cand.title.to_ascii_lowercase();
+    let ch_low = cand.channel.to_ascii_lowercase();
+    let a_low = artist.to_ascii_lowercase();
+    let s_low = title.to_ascii_lowercase();
+    let mut score = 0i32;
+
+    if t_low.contains("official music video") || t_low.contains("official video") {
+        score += 45;
+    } else if t_low.contains("music video") {
+        score += 25;
+    }
+    if ch_low.contains("vevo") || (!a_low.is_empty() && ch_low.contains(&a_low)) {
+        score += 25;
+    }
+    if !a_low.is_empty() && t_low.contains(&a_low) {
+        score += 12;
+    }
+    if !s_low.is_empty() && t_low.contains(&s_low) {
+        score += 15;
+    }
+
+    for bad in [
+        "lyric",
+        "lyrics",
+        "karaoke",
+        "cover",
+        "reaction",
+        "slowed",
+        "reverb",
+        "nightcore",
+        "instrumental",
+        "1 hour",
+        "10 hour",
+        "audio only",
+        "interview",
+        "podcast",
+        "tutorial",
+        "lesson",
+        "reaction",
+        "#shorts",
+        "full album",
+        "sped up",
+    ] {
+        if t_low.contains(bad) {
+            score -= 45;
+        }
+    }
+    if t_low.contains("live at") || t_low.contains("live from") {
+        score -= 18;
+    }
+
+    if let Some(d) = cand.duration_secs {
+        if d < 75.0 || d > 720.0 {
+            score -= 55;
+        } else if expected_dur > 60.0 {
+            let diff = (d - expected_dur).abs();
+            if diff <= 35.0 {
+                score += 25;
+            } else if diff <= 85.0 {
+                // Music videos often include a 30-75s cinematic intro/outro
+                score += 14;
+            } else if diff > 160.0 {
+                score -= 25;
+            }
+        }
+    }
+    score
+}
+
+fn norm_key(artist: &str, title: &str) -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    // Strip "(Remastered ...)" / "- Remastered" suffixes when deduplicating
+    let t_base = title
+        .split('(')
+        .next()
+        .unwrap_or(title)
+        .split(" - ")
+        .next()
+        .unwrap_or(title);
+    format!("{}::{}", clean(artist), clean(t_base))
+}
+
+fn matches_spec_bounds(c: &CandidateTrack, spec: &MtvChannelSpec) -> (bool, bool) {
+    let year_ok = match (spec.year_min, spec.year_max, c.year) {
+        (None, None, _) => true,
+        (min, max, Some(y)) => min.is_none_or(|lo| y >= lo) && max.is_none_or(|hi| y <= hi),
+        (_, _, None) => false,
+    };
+    let bpm_ok = match (spec.bpm_min, spec.bpm_max, c.bpm) {
+        (None, None, _) => true,
+        (min, max, Some(b)) => min.is_none_or(|lo| b >= lo) && max.is_none_or(|hi| b <= hi),
+        (_, _, None) => false,
+    };
+    (year_ok, bpm_ok)
+}
+
+// ------------------------------------------------------------------ Network Discovery + yt-dlp
+
+fn make_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(6))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn get_json_value(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
+    let resp = agent
+        .get(url)
+        .set("User-Agent", "ViCTR/0.5 (CRT Music Video Builder)")
+        .call()
+        .ok()?;
+    if !(200..300).contains(&resp.status()) {
+        return None;
+    }
+    serde_json::from_reader(resp.into_reader()).ok()
+}
+
+fn parse_year_prefix(date_str: &str) -> Option<u16> {
+    let y: u16 = date_str.trim().get(0..4)?.parse().ok()?;
+    (1950..=2035).contains(&y).then_some(y)
+}
+
+fn deezer_push_tracks(arr: &[serde_json::Value], out: &mut Vec<CandidateTrack>, seen: &mut HashSet<String>) {
+    for item in arr {
+        let title = item.get("title_short").or_else(|| item.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        let artist = item.get("artist").and_then(|a| a.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        if title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        let key = norm_key(artist, title);
+        if !seen.insert(key) {
+            continue;
+        }
+        let album = item.get("album").and_then(|a| a.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let artwork = item
+            .get("album")
+            .and_then(|a| a.get("cover_medium").or_else(|| a.get("cover")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let dur = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(220.0);
+        let id = item.get("id").and_then(|v| v.as_u64());
+        let year = item.get("release_date").and_then(|v| v.as_str()).and_then(parse_year_prefix);
+        let bpm = item
+            .get("bpm")
+            .and_then(|v| v.as_f64())
+            .filter(|&b| b >= 45.0 && b <= 240.0)
+            .map(|b| b.round() as u16);
+        out.push(CandidateTrack {
+            artist: artist.to_string(),
+            title: title.to_string(),
+            album,
+            year,
+            bpm,
+            duration_secs: dur,
+            deezer_id: id,
+            artwork_url: artwork,
+        });
+    }
+}
+
+fn discover_candidates(spec: &MtvChannelSpec, progress: &dyn Fn(String)) -> Vec<CandidateTrack> {
+    let agent = make_agent();
+    let mut pool: Vec<CandidateTrack> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let want = spec.track_count.clamp(5, 100);
+    let need_detail_enrichment =
+        spec.bpm_min.is_some() || spec.bpm_max.is_some() || spec.year_min.is_some() || spec.year_max.is_some();
+
+    let seeds: Vec<String> = spec
+        .seed_artists
+        .split([',', '\n', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // 1. Seed artists via Deezer (top tracks + related artists for organic MTV discovery!)
+    let mut related_artist_ids: Vec<u64> = Vec::new();
+    let mut seen_artist_ids: HashSet<u64> = HashSet::new();
+    for seed in seeds.iter().take(10) {
+        progress(format!("Discovering tracks for {seed}…"));
+        let q = url_encode(seed);
+        if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search/artist?q={q}&limit=1")) {
+            if let Some(aid) = val
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("id"))
+                .and_then(|v| v.as_u64())
+            {
+                if seen_artist_ids.insert(aid) {
+                    if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=8")) {
+                        if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                            deezer_push_tracks(arr, &mut pool, &mut seen);
+                        }
+                    }
+                    if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=4")) {
+                        if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
+                            for r in arr {
+                                if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
+                                    if seen_artist_ids.insert(rid) {
+                                        related_artist_ids.push(rid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Expand through related artists so the playlist discovers era/vibe neighbors
+    for rid in related_artist_ids.into_iter().take(10) {
+        if pool.len() >= want * 4 {
+            break;
+        }
+        if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=5")) {
+            if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                deezer_push_tracks(arr, &mut pool, &mut seen);
+            }
+        }
+    }
+
+    // 2. Genre / Vibe search via Deezer + iTunes Search API
+    let genre_q = spec.genre.trim();
+    if !genre_q.is_empty() {
+        progress(format!("Searching {genre_q} catalog…"));
+        let enc = url_encode(genre_q);
+        if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search?q={enc}&limit=50")) {
+            if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                deezer_push_tracks(arr, &mut pool, &mut seen);
+            }
+        }
+        let itunes_q = match (spec.year_min, spec.year_max) {
+            (Some(lo), Some(hi)) if hi - lo <= 12 => format!("{genre_q} {}s", (lo / 10) * 10),
+            _ => genre_q.to_string(),
+        };
+        if let Some(val) = get_json_value(
+            &agent,
+            &format!(
+                "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=60",
+                url_encode(&itunes_q)
+            ),
+        ) {
+            if let Some(arr) = val.get("results").and_then(|r| r.as_array()) {
+                for item in arr {
+                    let artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let title = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if artist.is_empty() || title.is_empty() {
+                        continue;
+                    }
+                    let key = norm_key(artist, title);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let album = item.get("collectionName").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                    let year = item.get("releaseDate").and_then(|v| v.as_str()).and_then(parse_year_prefix);
+                    let dur = item
+                        .get("trackTimeMillis")
+                        .and_then(|v| v.as_f64())
+                        .map(|ms| ms / 1000.0)
+                        .filter(|&d| d > 60.0)
+                        .unwrap_or(220.0);
+                    let art = item
+                        .get("artworkUrl100")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    pool.push(CandidateTrack {
+                        artist: artist.to_string(),
+                        title: title.to_string(),
+                        album,
+                        year,
+                        bpm: None,
+                        duration_secs: dur,
+                        deezer_id: None,
+                        artwork_url: art,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Enrich Deezer tracks with real BPM & release_date (Tunebat-style filtering!)
+    if need_detail_enrichment {
+        let enrich_limit = (want * 3).min(75);
+        let mut enriched = 0usize;
+        for c in &mut pool {
+            if enriched >= enrich_limit {
+                break;
+            }
+            if c.bpm.is_some() && c.year.is_some() {
+                continue;
+            }
+            let Some(did) = c.deezer_id else { continue };
+            enriched += 1;
+            if enriched % 6 == 1 {
+                progress(format!("Checking BPM & release year ({enriched}/{enrich_limit})…"));
+            }
+            if let Some(det) = get_json_value(&agent, &format!("https://api.deezer.com/track/{did}")) {
+                if let Some(b) = det.get("bpm").and_then(|v| v.as_f64()).filter(|&b| b >= 45.0 && b <= 240.0) {
+                    c.bpm = Some(b.round() as u16);
+                }
+                if c.year.is_none() {
+                    c.year = det.get("release_date").and_then(|v| v.as_str()).and_then(parse_year_prefix);
+                }
+            }
+        }
+    }
+
+    // 4. Rank by exact BPM + Year match first, then partial matches, capping per-artist repeats
+    let mut tier_exact: Vec<CandidateTrack> = Vec::new();
+    let mut tier_partial: Vec<CandidateTrack> = Vec::new();
+    let mut tier_rest: Vec<CandidateTrack> = Vec::new();
+    for c in pool {
+        let (y_ok, b_ok) = matches_spec_bounds(&c, spec);
+        if y_ok && b_ok {
+            tier_exact.push(c);
+        } else if y_ok || b_ok {
+            tier_partial.push(c);
+        } else {
+            tier_rest.push(c);
+        }
+    }
+
+    // Deterministic variety-preserving interleave across artists
+    let mut selected: Vec<CandidateTrack> = Vec::new();
+    let mut per_artist: HashMap<String, usize> = HashMap::new();
+    let max_per_artist = if seeds.len() <= 2 && genre_q.is_empty() { 5 } else { 2 };
+    for tier in [tier_exact, tier_partial, tier_rest] {
+        for c in tier {
+            if selected.len() >= want {
+                break;
+            }
+            let akey = c.artist.to_ascii_lowercase();
+            let cnt = per_artist.entry(akey).or_insert(0);
+            if *cnt >= max_per_artist {
+                continue;
+            }
+            *cnt += 1;
+            selected.push(c);
+        }
+    }
+    selected
+}
+
+fn find_yt_dlp() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["yt-dlp.exe", "yt-dlp"]
+    } else {
+        &["yt-dlp"]
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in candidates {
+                let p = dir.join(bin);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_yt_dlp_flat_json(yt_dlp: &Path, query_or_url: &str, max_items: usize) -> Result<Vec<YtCandidate>, String> {
+    let mut cmd = Command::new(yt_dlp);
+    cmd.args([
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--ignore-errors",
+        "--playlist-end",
+        &max_items.to_string(),
+        query_or_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let out = cmd.output().map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let val: serde_json::Value = serde_json::from_str(&stdout).map_err(|e| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        format!("yt-dlp returned invalid JSON ({e}): {}", err.trim())
+    })?;
+    let mut list = Vec::new();
+    let entries = val
+        .get("entries")
+        .and_then(|e| e.as_array())
+        .cloned()
+        .unwrap_or_else(|| vec![val]);
+    for entry in entries {
+        if entry.is_null() {
+            continue;
+        }
+        let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if id.is_empty() {
+            continue;
+        }
+        let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if title == "[Deleted video]" || title == "[Private video]" {
+            continue;
+        }
+        let channel = entry
+            .get("channel")
+            .or_else(|| entry.get("uploader"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let duration_secs = entry.get("duration").and_then(|v| v.as_f64());
+        let thumbnail = entry
+            .get("thumbnails")
+            .and_then(|t| t.as_array())
+            .and_then(|a| a.last())
+            .and_then(|x| x.get("url"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
+        list.push(YtCandidate {
+            id: id.to_string(),
+            title,
+            channel,
+            duration_secs,
+            thumbnail,
+        });
+    }
+    Ok(list)
+}
+
+/// Executes the full spec -> track discovery -> YouTube sourcing -> `.m3u` build pipeline.
+pub fn build_playlist_from_spec(
+    spec: &MtvChannelSpec,
+    progress: &dyn Fn(String),
+) -> Result<(PathBuf, Vec<MtvTrack>), String> {
+    let yt_dlp = find_yt_dlp()
+        .ok_or_else(|| "yt-dlp not found in PATH. Install yt-dlp to source YouTube music videos.".to_string())?;
+    let m3u_path = spec
+        .resolved_m3u_path()
+        .ok_or_else(|| "Couldn't resolve destination .m3u file path.".to_string())?;
+    let want = spec.track_count.clamp(5, 100);
+    let mut resolved: Vec<MtvTrack> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    // Direct YouTube Playlist URL path
+    if !spec.playlist_url.trim().is_empty() {
+        progress("Fetching YouTube playlist…".into());
+        let entries = run_yt_dlp_flat_json(&yt_dlp, spec.playlist_url.trim(), want)?;
+        for c in entries {
+            if !seen_ids.insert(c.id.clone()) {
+                continue;
+            }
+            let (artist, title) = split_artist_title(&c.title, &c.channel);
+            resolved.push(MtvTrack {
+                artist,
+                title,
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: c.duration_secs.filter(|&d| d > 20.0).unwrap_or(230.0),
+                youtube_url: format!("https://www.youtube.com/watch?v={}", c.id),
+                thumbnail_url: c.thumbnail,
+            });
+        }
+    } else {
+        // Spec-driven discovery (Deezer BPM/Year + iTunes) -> YouTube Music Video sourcing
+        let candidates = discover_candidates(spec, progress);
+        let total = candidates.len();
+        for (idx, cand) in candidates.iter().enumerate() {
+            progress(format!(
+                "Sourcing YouTube {}/{}: {} - {}",
+                idx + 1,
+                total,
+                cand.artist,
+                cand.title
+            ));
+            let query = format!("ytsearch5:{} {} official music video", cand.artist, cand.title);
+            let Ok(hits) = run_yt_dlp_flat_json(&yt_dlp, &query, 5) else { continue };
+            let best = hits
+                .into_iter()
+                .filter(|h| !seen_ids.contains(&h.id))
+                .max_by_key(|h| score_youtube_candidate(h, &cand.artist, &cand.title, cand.duration_secs));
+            if let Some(hit) = best {
+                if score_youtube_candidate(&hit, &cand.artist, &cand.title, cand.duration_secs) < -40 {
+                    continue;
+                }
+                seen_ids.insert(hit.id.clone());
+                resolved.push(MtvTrack {
+                    artist: cand.artist.clone(),
+                    title: cand.title.clone(),
+                    album: cand.album.clone(),
+                    year: cand.year,
+                    bpm: cand.bpm,
+                    duration_secs: hit.duration_secs.filter(|&d| d > 30.0).unwrap_or(cand.duration_secs),
+                    youtube_url: format!("https://www.youtube.com/watch?v={}", hit.id),
+                    thumbnail_url: if hit.thumbnail.is_empty() {
+                        cand.artwork_url.clone()
+                    } else {
+                        hit.thumbnail
+                    },
+                });
+            }
+        }
+
+        // Fallback to direct YouTube search if metadata APIs returned nothing/too few
+        if resolved.is_empty() {
+            let mut terms = Vec::new();
+            if !spec.genre.trim().is_empty() {
+                terms.push(spec.genre.trim().to_string());
+            }
+            if !spec.seed_artists.trim().is_empty() {
+                terms.push(spec.seed_artists.split(',').next().unwrap_or("").trim().to_string());
+            }
+            if let Some(lo) = spec.year_min {
+                terms.push(format!("{}s", (lo / 10) * 10));
+            }
+            let q = format!("ytsearch{want}:{} official music video", terms.join(" "));
+            progress("Sourcing directly from YouTube search…".into());
+            let entries = run_yt_dlp_flat_json(&yt_dlp, &q, want)?;
+            for c in entries {
+                if !seen_ids.insert(c.id.clone()) {
+                    continue;
+                }
+                let (artist, title) = split_artist_title(&c.title, &c.channel);
+                resolved.push(MtvTrack {
+                    artist,
+                    title,
+                    album: String::new(),
+                    year: None,
+                    bpm: None,
+                    duration_secs: c.duration_secs.filter(|&d| d > 20.0).unwrap_or(230.0),
+                    youtube_url: format!("https://www.youtube.com/watch?v={}", c.id),
+                    thumbnail_url: c.thumbnail,
+                });
+            }
+        }
+    }
+
+    if resolved.is_empty() {
+        return Err("No playable YouTube music videos found for those specs.".into());
+    }
+
+    // Deterministic DJ shuffle so consecutive songs aren't from the same artist
+    let mut keyed: Vec<(u64, MtvTrack)> = resolved
+        .into_iter()
+        .map(|t| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in spec.name.bytes().chain(t.youtube_url.bytes()) {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x1000_0000_01b3);
+            }
+            (h, t)
+        })
+        .collect();
+    keyed.sort_by_key(|(h, _)| *h);
+    let tracks: Vec<MtvTrack> = keyed.into_iter().map(|(_, t)| t).collect();
+
+    save_m3u_file(&m3u_path, spec, &tracks)?;
+    Ok((m3u_path, tracks))
+}
+
+// ------------------------------------------------------------------ Runtime State
+
+pub enum MtvEvent {
+    Progress(String),
+    Built {
+        spec_id: String,
+        m3u_path: PathBuf,
+        tracks: Vec<MtvTrack>,
+    },
+    Failed(String),
+}
+
+pub struct MtvState {
+    pub cfg: MtvConfig,
+    pub channels: Vec<Channel>,
+    /// Lookup from `MediaItem::id` -> full `MtvTrack` metadata for the MTV lower-third chyron.
+    pub track_meta: HashMap<String, MtvTrack>,
+    /// Lookup from `Channel::source_key` -> whether MTV chyron is enabled on that channel.
+    pub chyron_enabled: HashMap<String, bool>,
+    pub busy: bool,
+    pub building_id: Option<String>,
+    pub status: String,
+    tx: Sender<MtvEvent>,
+    rx: Receiver<MtvEvent>,
+}
+
+impl MtvState {
+    pub fn new_offline() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            cfg: MtvConfig::default(),
+            channels: Vec::new(),
+            track_meta: HashMap::new(),
+            chyron_enabled: HashMap::new(),
+            busy: false,
+            building_id: None,
+            status: String::new(),
+            tx,
+            rx,
+        }
+    }
+
+    pub fn new() -> Self {
+        let cfg = load_config();
+        let (tx, rx) = channel();
+        let mut st = Self {
+            cfg,
+            channels: Vec::new(),
+            track_meta: HashMap::new(),
+            chyron_enabled: HashMap::new(),
+            busy: false,
+            building_id: None,
+            status: String::new(),
+            tx,
+            rx,
+        };
+        st.reload_from_disk();
+        st
+    }
+
+    /// Loads all saved `.m3u` playlists instantaneously from disk into `ChannelKind::Block` channels.
+    pub fn reload_from_disk(&mut self) {
+        self.channels.clear();
+        self.track_meta.clear();
+        self.chyron_enabled.clear();
+
+        let specs = self.cfg.channels.clone();
+        for spec in &specs {
+            if !spec.enabled {
+                continue;
+            }
+            let Some(path) = spec.resolved_m3u_path() else { continue };
+            let Ok(tracks) = load_m3u_file(&path) else { continue };
+            if tracks.is_empty() {
+                continue;
+            }
+            self.push_channel_from_tracks(spec, &tracks);
+        }
+    }
+
+    fn push_channel_from_tracks(&mut self, spec: &MtvChannelSpec, tracks: &[MtvTrack]) {
+        let source_key = format!("mtv:{}", spec.id);
+        self.chyron_enabled.insert(source_key.clone(), spec.show_chyron);
+
+        let mut items = Vec::with_capacity(tracks.len());
+        for (i, t) in tracks.iter().enumerate() {
+            let item_id = format!("mtv:{}:{i}:{}", spec.id, t.youtube_url);
+            self.track_meta.insert(item_id.clone(), t.clone());
+            items.push(MediaItem {
+                id: item_id,
+                title: t.display_label(),
+                season: None,
+                episode: Some((i + 1) as u32),
+                overview: t.chyron_subline(),
+                runtime_secs: t.duration_secs.max(30.0),
+                played: false,
+                resume_secs: 0.0,
+                artwork_id: t.thumbnail_url.clone(),
+                stream_url: t.youtube_url.clone(),
+            });
+        }
+
+        let callsign = if spec.callsign.trim().is_empty() {
+            make_callsign(&spec.name)
+        } else {
+            spec.callsign.trim().chars().take(5).collect::<String>().to_ascii_uppercase()
+        };
+        let badge = (!spec.badge_text.trim().is_empty()).then(|| NetworkBadge {
+            text: spec.badge_text.trim().to_string(),
+            image: String::new(),
+            style: BadgeStyle::Outline,
+            corner: BadgeCorner::BottomRight,
+            opacity: 0.72,
+            scale: 1.0,
+            color: String::new(),
+        });
+
+        let mut spec_desc = Vec::new();
+        if !spec.genre.trim().is_empty() {
+            spec_desc.push(spec.genre.trim().to_string());
+        }
+        if let (Some(a), Some(b)) = (spec.year_min, spec.year_max) {
+            spec_desc.push(format!("{a}-{b}"));
+        }
+        if let (Some(a), Some(b)) = (spec.bpm_min, spec.bpm_max) {
+            spec_desc.push(format!("{a}-{b} BPM"));
+        }
+        let overview = if spec_desc.is_empty() {
+            format!("Music Video Channel · {} videos", items.len())
+        } else {
+            format!("{} · {} videos", spec_desc.join(" · "), items.len())
+        };
+
+        self.channels.push(Channel {
+            number: 0,
+            provider_id: "mtv".into(),
+            source_key,
+            callsign,
+            name: spec.name.clone(),
+            artwork_id: tracks.first().map(|t| t.thumbnail_url.clone()).unwrap_or_default(),
+            channel_type: "music".into(),
+            profile_override: None,
+            badge,
+            kind: ChannelKind::Block {
+                overview,
+                is_favorite: false,
+                items,
+                mode: "shuffle".into(),
+                live_clock: spec.live_clock,
+                pending_loads: false,
+            },
+        });
+    }
+
+    pub fn upsert_and_build(&mut self, mut spec: MtvChannelSpec) {
+        spec.ensure_id_and_path();
+        let sid = spec.id.clone();
+        if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+            *existing = spec.clone();
+        } else {
+            self.cfg.channels.push(spec.clone());
+        }
+        let _ = save_config(&self.cfg);
+        self.start_build(spec);
+    }
+
+    pub fn rebuild_by_id(&mut self, id: &str) {
+        if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() {
+            self.start_build(spec);
+        }
+    }
+
+    pub fn remove_by_id(&mut self, id: &str) {
+        self.cfg.channels.retain(|c| c.id != id);
+        let _ = save_config(&self.cfg);
+        self.reload_from_disk();
+    }
+
+    fn start_build(&mut self, spec: MtvChannelSpec) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.building_id = Some(spec.id.clone());
+        self.status = format!("Building {}…", spec.name);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let sid = spec.id.clone();
+            let tx_prog = tx.clone();
+            let res = build_playlist_from_spec(&spec, &move |msg| {
+                let _ = tx_prog.send(MtvEvent::Progress(msg));
+            });
+            match res {
+                Ok((m3u_path, tracks)) => {
+                    let _ = tx.send(MtvEvent::Built {
+                        spec_id: sid,
+                        m3u_path,
+                        tracks,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(MtvEvent::Failed(err));
+                }
+            }
+        });
+    }
+
+    /// Returns `true` when the MTV channel lineup changed and the host should rebuild the lineup.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                MtvEvent::Progress(msg) => {
+                    self.status = msg;
+                }
+                MtvEvent::Built {
+                    spec_id,
+                    m3u_path,
+                    tracks,
+                } => {
+                    self.busy = false;
+                    self.building_id = None;
+                    let count = tracks.len();
+                    if let Some(s) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
+                        s.m3u_path = m3u_path.to_string_lossy().to_string();
+                        let _ = save_config(&self.cfg);
+                    }
+                    self.status = format!("Saved {} ({count} music videos).", m3u_path.display());
+                    self.reload_from_disk();
+                    changed = true;
+                }
+                MtvEvent::Failed(err) => {
+                    self.busy = false;
+                    self.building_id = None;
+                    self.status = format!("Build failed: {err}");
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn track_count_for(&self, spec: &MtvChannelSpec) -> usize {
+        let key = format!("mtv:{}", spec.id);
+        self.channels
+            .iter()
+            .find(|c| c.source_key == key)
+            .map(|c| c.items().len())
+            .unwrap_or(0)
+    }
+
+    pub fn chyron_for(&self, source_key: &str, item_id: &str) -> Option<&MtvTrack> {
+        if !self.chyron_enabled.get(source_key).copied().unwrap_or(false) {
+            return None;
+        }
+        self.track_meta.get(item_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_youtube_music_video_titles_and_splits_artist() {
+        assert_eq!(
+            split_artist_title("Nirvana - Smells Like Teen Spirit (Official Music Video)", "NirvanaVEVO"),
+            ("Nirvana".into(), "Smells Like Teen Spirit".into())
+        );
+        assert_eq!(
+            split_artist_title("a-ha - Take On Me (Official Video) [4K Remaster]", "a-ha"),
+            ("a-ha".into(), "Take On Me".into())
+        );
+        assert_eq!(
+            split_artist_title("Black Hole Sun (Official Music Video)", "SoundgardenVEVO"),
+            ("Soundgarden".into(), "Black Hole Sun".into())
+        );
+    }
+
+    #[test]
+    fn m3u_roundtrips_rich_metadata_and_parses_plain_extinf() {
+        let spec = MtvChannelSpec::default();
+        let tracks = vec![
+            MtvTrack {
+                artist: "Nirvana".into(),
+                title: "Smells Like Teen Spirit".into(),
+                album: "Nevermind".into(),
+                year: Some(1991),
+                bpm: Some(117),
+                duration_secs: 301.0,
+                youtube_url: "https://www.youtube.com/watch?v=hTWKbfoikeg".into(),
+                thumbnail_url: "https://i.ytimg.com/vi/hTWKbfoikeg/hqdefault.jpg".into(),
+            },
+            MtvTrack {
+                artist: "Soundgarden".into(),
+                title: "Black Hole Sun".into(),
+                album: "Superunknown".into(),
+                year: Some(1994),
+                bpm: Some(105),
+                duration_secs: 320.0,
+                youtube_url: "https://www.youtube.com/watch?v=3mbBbFH9fAg".into(),
+                thumbnail_url: String::new(),
+            },
+        ];
+        let text = serialize_m3u(&spec, &tracks);
+        assert!(text.starts_with("#EXTM3U\n"));
+        assert!(text.contains("bpm=\"117\""));
+        let parsed = parse_m3u(&text);
+        assert_eq!(parsed, tracks);
+
+        let plain = "#EXTM3U\n#EXTINF:245,Pearl Jam - Even Flow (Official Video)\nhttps://www.youtube.com/watch?v=CxKWTolnS6I\n";
+        let plain_parsed = parse_m3u(plain);
+        assert_eq!(plain_parsed.len(), 1);
+        assert_eq!(plain_parsed[0].artist, "Pearl Jam");
+        assert_eq!(plain_parsed[0].title, "Even Flow");
+        assert_eq!(plain_parsed[0].duration_secs, 245.0);
+    }
+
+    #[test]
+    fn scores_official_music_videos_above_lyrics_and_covers() {
+        let official = YtCandidate {
+            id: "a".into(),
+            title: "Nirvana - Come As You Are (Official Music Video)".into(),
+            channel: "NirvanaVEVO".into(),
+            duration_secs: Some(225.0),
+            thumbnail: String::new(),
+        };
+        let lyric = YtCandidate {
+            id: "b".into(),
+            title: "Nirvana - Come As You Are (Lyric Video)".into(),
+            channel: "RandomLyrics".into(),
+            duration_secs: Some(219.0),
+            thumbnail: String::new(),
+        };
+        let cover = YtCandidate {
+            id: "c".into(),
+            title: "Come As You Are - Acoustic Cover (Slowed + Reverb)".into(),
+            channel: "GuitarCovers".into(),
+            duration_secs: Some(240.0),
+            thumbnail: String::new(),
+        };
+        let s_off = score_youtube_candidate(&official, "Nirvana", "Come As You Are", 219.0);
+        let s_lyr = score_youtube_candidate(&lyric, "Nirvana", "Come As You Are", 219.0);
+        let s_cov = score_youtube_candidate(&cover, "Nirvana", "Come As You Are", 219.0);
+        assert!(s_off > s_lyr + 50, "official ({s_off}) should beat lyric ({s_lyr})");
+        assert!(s_off > s_cov + 80, "official ({s_off}) should beat cover ({s_cov})");
+    }
+
+    #[test]
+    fn chyron_envelope_fades_at_intro_and_outro() {
+        assert_eq!(chyron_alpha(0.5, 240.0), 0.0);
+        assert!(chyron_alpha(2.8, 240.0) > 0.3 && chyron_alpha(2.8, 240.0) < 0.7);
+        assert_eq!(chyron_alpha(6.0, 240.0), 1.0);
+        assert_eq!(chyron_alpha(120.0, 240.0), 0.0);
+        assert_eq!(chyron_alpha(228.0, 240.0), 1.0);
+        assert_eq!(chyron_alpha(238.0, 240.0), 0.0);
+    }
+}

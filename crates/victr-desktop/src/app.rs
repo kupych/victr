@@ -9,6 +9,7 @@ use crate::idle::IdleInhibitor;
 use crate::jellyfin::JellyfinManager;
 use crate::m3u::M3uManager;
 use crate::mpv::{Player, StartOpts};
+use crate::mtv::{MtvChannelSpec, MtvState};
 use crate::mpv_bootstrap::{self, BootstrapState, MpvBootstrap};
 use crate::osd::TvOsd;
 use crate::plex::PlexManager;
@@ -415,6 +416,7 @@ pub struct CrtApp {
     plex: PlexManager,
     folders: FoldersManager,
     m3u: M3uManager,
+    mtv: MtvState,
     custom: CustomProviderManager,
     channels_file: ChannelsFileManager,
     retro: RetroManager,
@@ -453,6 +455,12 @@ pub struct CrtApp {
     m3u_ch_logo: String,
     m3u_ch_is_web: bool,
     m3u_pl_url: String,
+    mtv_draft: MtvChannelSpec,
+    mtv_year_min: String,
+    mtv_year_max: String,
+    mtv_bpm_min: String,
+    mtv_bpm_max: String,
+    mtv_consecutive_skips: u8,
     custom_ep_name: String,
     custom_ep_url: String,
     custom_ep_auth: String,
@@ -843,6 +851,11 @@ impl CrtApp {
             } else {
                 M3uManager::new()
             },
+            mtv: if screenshot_mode && !std::env::var_os("VICTR_GUIDE_CONNECT").is_some() {
+                MtvState::new_offline()
+            } else {
+                MtvState::new()
+            },
             custom: if screenshot_mode && !std::env::var_os("VICTR_GUIDE_CONNECT").is_some() {
                 CustomProviderManager::new_offline()
             } else {
@@ -893,6 +906,12 @@ impl CrtApp {
             m3u_ch_logo: String::new(),
             m3u_ch_is_web: false,
             m3u_pl_url: String::new(),
+            mtv_draft: MtvChannelSpec::default(),
+            mtv_year_min: "1990".into(),
+            mtv_year_max: "1999".into(),
+            mtv_bpm_min: "90".into(),
+            mtv_bpm_max: "145".into(),
+            mtv_consecutive_skips: 0,
             custom_ep_name: String::new(),
             custom_ep_url: String::new(),
             custom_ep_auth: String::new(),
@@ -1582,7 +1601,7 @@ impl CrtApp {
     }
 
     fn any_source_busy(&self) -> bool {
-        self.jellyfin.busy || self.plex.busy || self.folders.busy || self.m3u.busy || self.custom.busy
+        self.jellyfin.busy || self.plex.busy || self.folders.busy || self.m3u.busy || self.mtv.busy || self.custom.busy
     }
 
     fn raw_provider_channels(&self) -> Vec<&Channel> {
@@ -1592,6 +1611,7 @@ impl CrtApp {
                 + self.plex.channels.len()
                 + self.folders.channels.len()
                 + self.m3u.channels.len()
+                + self.mtv.channels.len()
                 + self.custom.channels.len()
                 + 1,
         );
@@ -1603,6 +1623,7 @@ impl CrtApp {
         out.extend(self.plex.channels.iter());
         out.extend(self.folders.channels.iter());
         out.extend(self.m3u.channels.iter());
+        out.extend(self.mtv.channels.iter());
         out.extend(self.custom.channels.iter());
         out
     }
@@ -1642,6 +1663,7 @@ impl CrtApp {
                 + self.plex.channels.len()
                 + self.folders.channels.len()
                 + self.m3u.channels.len()
+                + self.mtv.channels.len()
                 + self.custom.channels.len()
                 + self.channels_file.channels.len()
                 + 1,
@@ -1654,6 +1676,7 @@ impl CrtApp {
         raw.extend(self.plex.channels.iter().cloned());
         raw.extend(self.folders.channels.iter().cloned());
         raw.extend(self.m3u.channels.iter().cloned());
+        raw.extend(self.mtv.channels.iter().cloned());
         raw.extend(self.custom.channels.iter().cloned());
         let block_res = channels_file::build_block_channels(&self.channels_file.cfg, &raw);
         if !block_res.hidden_source_keys.is_empty() {
@@ -1777,25 +1800,78 @@ impl CrtApp {
             self.badge_images.insert(url, img_opt);
             self.badge_cache_key = None;
         }
-        let (badge, callsign) = self
+        let ch_badge = self
             .current_channel
             .and_then(|n| self.channel_by_number(n))
-            .and_then(|ch| ch.badge.clone().map(|b| (b, ch.callsign.clone())))?;
-        let img_ref = badge.image.trim();
-        let img_data = if !img_ref.is_empty() {
-            self.load_badge_image(img_ref)
+            .and_then(|ch| ch.badge.clone().map(|b| (b, ch.callsign.clone())));
+
+        // Optional authentic 80s/90s MTV bottom-left lower-third track chyron (intro & outro credits)
+        let mtv_chyron = self.active_watch.as_ref().and_then(|w| {
+            if w.provider_id != "mtv" {
+                return None;
+            }
+            let track = self.mtv.chyron_for(&w.source_key, &w.item_id)?;
+            let mut a = crate::mtv::chyron_alpha(w.last_pos, w.duration_secs);
+            // If the user dropped in mid-video on a 24/7 live MTV channel, pop up the
+            // lower-third track credits briefly once picture locks in.
+            if w.last_pos > 12.0 && w.dwell_secs >= 1.5 && w.dwell_secs <= 8.5 {
+                let d = w.dwell_secs;
+                let tune_a = if d < 2.1 {
+                    (d - 1.5) / 0.6
+                } else if d > 7.7 {
+                    (8.5 - d) / 0.8
+                } else {
+                    1.0
+                };
+                a = a.max(tune_a.clamp(0.0, 1.0));
+            }
+            let q = (a * 16.0).round() as u8;
+            (q > 0).then(|| {
+                (
+                    track.artist.clone(),
+                    track.title.clone(),
+                    track.chyron_subline(),
+                    q,
+                )
+            })
+        });
+
+        if ch_badge.is_none() && mtv_chyron.is_none() {
+            return None;
+        }
+
+        let (img_data, base_key) = if let Some((ref badge, ref callsign)) = ch_badge {
+            let img_ref = badge.image.trim();
+            let img_data = if !img_ref.is_empty() {
+                self.load_badge_image(img_ref)
+            } else {
+                None
+            };
+            let bk = format!("{}|img={}", badge.cache_key(callsign), img_data.is_some() as u8);
+            (img_data, bk)
         } else {
-            None
+            (None, "none".to_string())
         };
-        let key = format!("{}|img={}", badge.cache_key(&callsign), img_data.is_some() as u8);
+        let chyron_key = match &mtv_chyron {
+            Some((a, t, sub, q)) => format!("|mtv={a}/{t}/{sub}/{q}"),
+            None => String::new(),
+        };
+        let key = format!("{base_key}{chyron_key}");
         if self.badge_cache_key.as_deref() == Some(key.as_str()) {
             return self.badge_frame.clone();
         }
-        let rgba = if let Some((w, h, ref bytes)) = img_data {
-            badge::render_image_badge(&badge, w, h, bytes)
+        let mut rgba = if let Some((ref badge, ref callsign)) = ch_badge {
+            if let Some((w, h, ref bytes)) = img_data {
+                badge::render_image_badge(badge, w, h, bytes)
+            } else {
+                badge::render_text_badge(badge, callsign)
+            }
         } else {
-            badge::render_text_badge(&badge, &callsign)
+            vec![0u8; badge::BADGE_W * badge::BADGE_H * 4]
         };
+        if let Some((ref artist, ref title, ref sub, q)) = mtv_chyron {
+            badge::stamp_mtv_chyron(&mut rgba, artist, title, sub, q as f32 / 16.0);
+        }
         self.badge_version = self.badge_version.wrapping_add(1).max(1);
         let entry = (self.badge_version, Arc::new(rgba));
         self.badge_frame = Some(entry.clone());
@@ -2351,6 +2427,7 @@ impl CrtApp {
         if !self.has_channels() {
             return;
         }
+        self.mtv_consecutive_skips = 0;
         if number == 1 {
             self.pending_tune_channel = None;
             self.pending_tune_key = None;
@@ -4608,6 +4685,197 @@ impl CrtApp {
                             });
                             if clear_err {
                                 self.m3u.last_error.clear();
+                            }
+                        }
+                    });
+
+                // ---- Source 4b: MTV Music Video Channels (Specs -> YouTube -> .m3u)
+                let mtv_count = self.mtv.channels.len();
+                let mtv_hdr = if mtv_count > 0 {
+                    format!("MTV Music Video Channels ({mtv_count} ch)")
+                } else {
+                    "MTV Music Video Channels (YouTube → .m3u)".to_string()
+                };
+                egui::CollapsingHeader::new(RichText::new(mtv_hdr).strong().small())
+                    .id_salt("src_mtv")
+                    .default_open(mtv_count > 0 || self.mtv.busy)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Build an MTV-style music video channel from Tunebat-style specs (genre, era, BPM, seed artists) or a YouTube playlist URL. ViCTR discovers matching tracks, sources official YouTube videos via yt-dlp, and saves a reusable .m3u playlist.")
+                                .small()
+                                .weak(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Presets:").small().weak());
+                            for (lbl, preset) in MtvChannelSpec::presets() {
+                                if ui.small_button(lbl).clicked() {
+                                    self.mtv_year_min = preset.year_min.map(|v| v.to_string()).unwrap_or_default();
+                                    self.mtv_year_max = preset.year_max.map(|v| v.to_string()).unwrap_or_default();
+                                    self.mtv_bpm_min = preset.bpm_min.map(|v| v.to_string()).unwrap_or_default();
+                                    self.mtv_bpm_max = preset.bpm_max.map(|v| v.to_string()).unwrap_or_default();
+                                    self.mtv_draft = preset;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Name").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.name)
+                                    .hint_text("MTV 90s")
+                                    .desired_width(150.0),
+                            );
+                            ui.label(RichText::new("Bug").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.badge_text)
+                                    .hint_text("MTV")
+                                    .desired_width(52.0),
+                            );
+                            ui.label(RichText::new("Videos").small());
+                            ui.add(egui::DragValue::new(&mut self.mtv_draft.track_count).range(5..=100));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Genre / Vibe").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.genre)
+                                    .hint_text("90s grunge, 80s synthpop, hip hop…")
+                                    .desired_width(250.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Seed Artists").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.seed_artists)
+                                    .hint_text("Nirvana, Soundgarden, Pearl Jam…")
+                                    .desired_width(250.0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Years").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_year_min)
+                                    .hint_text("1990")
+                                    .desired_width(48.0),
+                            );
+                            ui.label("–");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_year_max)
+                                    .hint_text("1999")
+                                    .desired_width(48.0),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("BPM").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_bpm_min)
+                                    .hint_text("90")
+                                    .desired_width(42.0),
+                            );
+                            ui.label("–");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_bpm_max)
+                                    .hint_text("145")
+                                    .desired_width(42.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Or YT Playlist").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.playlist_url)
+                                    .hint_text("Optional https://youtube.com/playlist?list=…")
+                                    .desired_width(245.0),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.mtv_draft.live_clock, "24/7 Live clock")
+                                .on_hover_text("Drop into the channel mid-video like real cable MTV; uncheck to start videos from 0:00");
+                            ui.checkbox(&mut self.mtv_draft.show_chyron, "MTV lower-third credits")
+                                .on_hover_text("Burn classic 80s/90s Artist & Song credits at the start and end of each video");
+                            let can_build = !self.mtv.busy
+                                && !self.mtv_draft.name.trim().is_empty()
+                                && (!self.mtv_draft.genre.trim().is_empty()
+                                    || !self.mtv_draft.seed_artists.trim().is_empty()
+                                    || !self.mtv_draft.playlist_url.trim().is_empty());
+                            if ui
+                                .add_enabled(
+                                    can_build,
+                                    egui::Button::new(RichText::new("Build Playlist (.m3u)").strong().small()),
+                                )
+                                .clicked()
+                            {
+                                let mut spec = self.mtv_draft.clone();
+                                spec.id = crate::mtv::slugify(&spec.name);
+                                spec.m3u_path.clear();
+                                spec.year_min = self.mtv_year_min.trim().parse().ok();
+                                spec.year_max = self.mtv_year_max.trim().parse().ok();
+                                spec.bpm_min = self.mtv_bpm_min.trim().parse().ok();
+                                spec.bpm_max = self.mtv_bpm_max.trim().parse().ok();
+                                self.mtv.upsert_and_build(spec);
+                            }
+                        });
+                        if !self.mtv.status.is_empty() {
+                            let col = if self.mtv.busy {
+                                Color32::from_rgb(235, 175, 100)
+                            } else if self.mtv.status.starts_with("Build failed") {
+                                Color32::from_rgb(248, 122, 108)
+                            } else {
+                                Color32::from_rgb(112, 236, 184)
+                            };
+                            ui.label(RichText::new(&self.mtv.status).small().color(col));
+                        }
+                        if !self.mtv.cfg.channels.is_empty() {
+                            ui.separator();
+                            let specs_snap = self.mtv.cfg.channels.clone();
+                            let mut rebuild_id: Option<String> = None;
+                            let mut remove_id: Option<String> = None;
+                            let mut toggle_id: Option<(String, bool)> = None;
+                            for spec in &specs_snap {
+                                let n_vids = self.mtv.track_count_for(spec);
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut en = spec.enabled;
+                                    if ui.checkbox(&mut en, "").changed() {
+                                        toggle_id = Some((spec.id.clone(), en));
+                                    }
+                                    ui.label(RichText::new(&spec.name).small().strong());
+                                    ui.label(RichText::new(format!("({n_vids} videos)")).small().weak());
+                                    if ui
+                                        .add_enabled(!self.mtv.busy, egui::Button::new("Rebuild").small())
+                                        .on_hover_text("Re-run track discovery & YouTube sourcing into the .m3u file")
+                                        .clicked()
+                                    {
+                                        rebuild_id = Some(spec.id.clone());
+                                    }
+                                    if ui
+                                        .small_button("Edit")
+                                        .on_hover_text("Load these specs back into the builder above")
+                                        .clicked()
+                                    {
+                                        self.mtv_year_min = spec.year_min.map(|v| v.to_string()).unwrap_or_default();
+                                        self.mtv_year_max = spec.year_max.map(|v| v.to_string()).unwrap_or_default();
+                                        self.mtv_bpm_min = spec.bpm_min.map(|v| v.to_string()).unwrap_or_default();
+                                        self.mtv_bpm_max = spec.bpm_max.map(|v| v.to_string()).unwrap_or_default();
+                                        self.mtv_draft = spec.clone();
+                                    }
+                                    if ui.small_button("×").on_hover_text("Remove MTV channel").clicked() {
+                                        remove_id = Some(spec.id.clone());
+                                    }
+                                });
+                                if !spec.m3u_path.is_empty() {
+                                    ui.label(RichText::new(&spec.m3u_path).monospace().small().weak());
+                                }
+                            }
+                            if let Some((id, en)) = toggle_id {
+                                if let Some(s) = self.mtv.cfg.channels.iter_mut().find(|c| c.id == id) {
+                                    s.enabled = en;
+                                }
+                                let _ = crate::mtv::save_config(&self.mtv.cfg);
+                                self.mtv.reload_from_disk();
+                                self.rebuild_lineup();
+                            }
+                            if let Some(id) = rebuild_id {
+                                self.mtv.rebuild_by_id(&id);
+                            }
+                            if let Some(id) = remove_id {
+                                self.mtv.remove_by_id(&id);
+                                self.rebuild_lineup();
                             }
                         }
                     });
@@ -8843,9 +9111,10 @@ impl CrtApp {
         let px_changed = self.plex.poll();
         let dir_changed = self.folders.poll();
         let m3u_changed = self.m3u.poll();
+        let mtv_changed = self.mtv.poll();
         let cus_changed = self.custom.poll();
         let (cf_changed, cf_hot) = self.channels_file.poll();
-        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || cus_changed || cf_changed;
+        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mtv_changed || cus_changed || cf_changed;
         if any_changed {
             self.rebuild_lineup();
         }
@@ -9680,12 +9949,22 @@ impl CrtApp {
             if rebuild_after_tick {
                 self.rebuild_lineup();
             }
-            if ended && self.app_cfg.autoplay_next && self.video_frame_no > 0 {
+            if self.video_frame_no > 0 {
+                self.mtv_consecutive_skips = 0;
+            }
+            let is_mtv_dead_video = ended
+                && self.video_frame_no == 0
+                && self.mtv_consecutive_skips < 5
+                && self.active_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
+            if (ended && self.app_cfg.autoplay_next && self.video_frame_no > 0) || is_mtv_dead_video {
                 if let Some(w) = &self.active_watch {
                     if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                         let ch_num = w.channel_number;
                         let item_id = w.item_id.clone();
                         self.last_ended_item = Some(item_id.clone());
+                        if is_mtv_dead_video {
+                            self.mtv_consecutive_skips = self.mtv_consecutive_skips.saturating_add(1);
+                        }
                         if let Some(ch) = self.channel_by_number(ch_num) {
                             auto_next_target = ch.next_after(&item_id);
                         }
