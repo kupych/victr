@@ -461,6 +461,10 @@ pub struct CrtApp {
     mtv_bpm_min: String,
     mtv_bpm_max: String,
     mtv_consecutive_skips: u8,
+    seamless_transition: bool,
+    seamless_started_at: std::time::Instant,
+    seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
+    seamless_fade_in_at: Option<std::time::Instant>,
     custom_ep_name: String,
     custom_ep_url: String,
     custom_ep_auth: String,
@@ -912,6 +916,10 @@ impl CrtApp {
             mtv_bpm_min: "90".into(),
             mtv_bpm_max: "145".into(),
             mtv_consecutive_skips: 0,
+            seamless_transition: false,
+            seamless_started_at: std::time::Instant::now(),
+            seamless_outgoing_frame: None,
+            seamless_fade_in_at: None,
             custom_ep_name: String::new(),
             custom_ep_url: String::new(),
             custom_ep_auth: String::new(),
@@ -2303,6 +2311,10 @@ impl CrtApp {
     }
 
     fn apply_tune_target(&mut self, target: TuneTarget) {
+        self.apply_tune_target_mode(target, false);
+    }
+
+    fn apply_tune_target_mode(&mut self, target: TuneTarget, seamless: bool) {
         self.finish_active_watch();
         self.pending_tune_channel = None;
         self.pending_tune_key = None;
@@ -2314,7 +2326,19 @@ impl CrtApp {
         }
         self.guide.active = false;
         self.guide.close_picker();
-        self.sim.switch_channel();
+        if seamless {
+            // Smooth broadcast fade-to-black between consecutive videos on the same channel
+            // (no RF channel-switch static jump, no CEEFAX teletext buffering card).
+            self.seamless_outgoing_frame = self.video_image.clone();
+            self.seamless_transition = true;
+            self.seamless_started_at = std::time::Instant::now();
+            self.seamless_fade_in_at = None;
+        } else {
+            self.seamless_transition = false;
+            self.seamless_outgoing_frame = None;
+            self.seamless_fade_in_at = None;
+            self.sim.switch_channel();
+        }
         self.active_watch = Some(ActiveWatch {
             channel_number: target.channel_number,
             provider_id: target.provider_id.clone(),
@@ -2350,14 +2374,25 @@ impl CrtApp {
             });
             let _ = settings::save_app_config(&self.app_cfg);
         }
-        self.start_video_at(target.stream_url.clone(), target.start_secs);
-        self.video_name = format!("CH {:02} {}", target.channel_number, target.channel_name);
-        let sub = if target.is_live_clock {
-            format!("LIVE · {}", target.item.short_label())
+        let play_url = if target.provider_id == "mtv" {
+            self.mtv
+                .take_prefetched_url(&target.stream_url)
+                .unwrap_or_else(|| target.stream_url.clone())
         } else {
-            target.item.short_label()
+            target.stream_url.clone()
         };
-        self.osd.show_channel(target.channel_number, &target.callsign, &sub, self.s.mono);
+        self.start_video_at(play_url, target.start_secs);
+        self.video_name = format!("CH {:02} {}", target.channel_number, target.channel_name);
+        // On seamless MTV video transitions, let the authentic MTV lower-third chyron introduce
+        // the next track instead of flashing the green TV channel-change OSD.
+        if !(seamless && target.provider_id == "mtv") {
+            let sub = if target.is_live_clock {
+                format!("LIVE · {}", target.item.short_label())
+            } else {
+                target.item.short_label()
+            };
+            self.osd.show_channel(target.channel_number, &target.callsign, &sub, self.s.mono);
+        }
     }
 
     fn tune_specific(&mut self, channel_number: u16, item: MediaItem, from_start: bool) {
@@ -2403,8 +2438,14 @@ impl CrtApp {
             ch.prev_before(&item_id)
         };
         if let Some(t) = target {
-            self.apply_tune_target(t);
-            self.osd.show_action(if delta > 0 { "NEXT EPISODE" } else { "PREV EPISODE" });
+            let is_mtv = t.provider_id == "mtv";
+            self.apply_tune_target_mode(t, true);
+            self.osd.show_action(match (is_mtv, delta > 0) {
+                (true, true) => "NEXT VIDEO",
+                (true, false) => "PREV VIDEO",
+                (false, true) => "NEXT EPISODE",
+                (false, false) => "PREV EPISODE",
+            });
         } else {
             self.osd.show_action(if delta > 0 { "LAST EPISODE" } else { "FIRST EPISODE" });
         }
@@ -5863,7 +5904,7 @@ impl CrtApp {
     /// stream videos and `web://` channels while waiting for frame #1 (after a brief 0.35s RF static pop).
     /// Jellyfin, Plex, local files, retro consoles, and capture stay pure classic RF static.
     fn teletext_status(&self) -> Option<(TeletextMode, String, &'static str)> {
-        if !self.is_waiting_for_first_frame() || !self.is_web_stream_source() {
+        if self.seamless_transition || !self.is_waiting_for_first_frame() || !self.is_web_stream_source() {
             return None;
         }
         let elapsed = self.tune_started_at.elapsed().as_secs_f32();
@@ -5917,7 +5958,7 @@ impl CrtApp {
     /// True during the brief initial RF static snow burst (~0.35s) right after switching channels
     /// before either frame #1 arrives or the Teletext tuning/buffering screen takes over.
     fn is_tuning_static(&self) -> bool {
-        self.is_waiting_for_first_frame() && self.teletext_status().is_none()
+        !self.seamless_transition && self.is_waiting_for_first_frame() && self.teletext_status().is_none()
     }
 
     fn update_audio(&mut self) {
@@ -9902,6 +9943,11 @@ impl CrtApp {
                 if let Some(f) = &sh.frame {
                     self.image_counter += 1;
                     self.video_image = Some((self.image_counter, f.clone()));
+                    if self.seamless_transition {
+                        self.seamless_transition = false;
+                        self.seamless_outgoing_frame = None;
+                        self.seamless_fade_in_at = Some(std::time::Instant::now());
+                    }
                 }
             }
             drop(sh);
@@ -9949,6 +9995,21 @@ impl CrtApp {
             if rebuild_after_tick {
                 self.rebuild_lineup();
             }
+            // Pre-resolve the next MTV music video's direct CDN stream URL in the background
+            // once the current video has played for 5 seconds so transitions cut cleanly to black
+            // and open in ~200ms without waiting on yt-dlp.
+            if let Some((ch_num, item_id)) = self.active_watch.as_ref().and_then(|w| {
+                (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
+                    .then(|| (w.channel_number, w.item_id.clone()))
+            }) {
+                if let Some(next_url) = self
+                    .channel_by_number(ch_num)
+                    .and_then(|ch| ch.next_after(&item_id))
+                    .map(|t| t.stream_url)
+                {
+                    self.mtv.prefetch_stream_url(&next_url);
+                }
+            }
             if self.video_frame_no > 0 {
                 self.mtv_consecutive_skips = 0;
             }
@@ -9980,6 +10041,11 @@ impl CrtApp {
                 if let Some(f) = &sh.frame {
                     self.image_counter += 1;
                     self.video_image = Some((self.image_counter, f.clone()));
+                    if self.seamless_transition {
+                        self.seamless_transition = false;
+                        self.seamless_outgoing_frame = None;
+                        self.seamless_fade_in_at = Some(std::time::Instant::now());
+                    }
                 }
             }
         } else if let Some(rp) = &self.retro_player {
@@ -9989,6 +10055,11 @@ impl CrtApp {
                 if let Some(f) = &sh.frame {
                     self.image_counter += 1;
                     self.video_image = Some((self.image_counter, f.clone()));
+                    if self.seamless_transition {
+                        self.seamless_transition = false;
+                        self.seamless_outgoing_frame = None;
+                        self.seamless_fade_in_at = Some(std::time::Instant::now());
+                    }
                 }
             }
         } else if let Some(cp) = &self.capture_player {
@@ -9998,12 +10069,20 @@ impl CrtApp {
                 if let Some(f) = &sh.frame {
                     self.image_counter += 1;
                     self.video_image = Some((self.image_counter, f.clone()));
+                    if self.seamless_transition {
+                        self.seamless_transition = false;
+                        self.seamless_outgoing_frame = None;
+                        self.seamless_fade_in_at = Some(std::time::Instant::now());
+                    }
                 }
             }
         }
         if let Some(next) = auto_next_target {
-            self.apply_tune_target(next);
-            self.osd.show_action("NEXT UP");
+            let show_next_osd = next.provider_id != "mtv";
+            self.apply_tune_target_mode(next, true);
+            if show_next_osd {
+                self.osd.show_action("NEXT UP");
+            }
         }
         self.update_audio();
 
@@ -10659,6 +10738,19 @@ impl CrtApp {
                     );
                     fi.image = Some(guide_frame);
                     fi.u.pattern = Pattern::Image.id();
+                } else if self.seamless_transition {
+                    // Smooth broadcast fade-to-black between consecutive videos on the same channel
+                    let fade_out = (1.0 - self.seamless_started_at.elapsed().as_secs_f32() / 0.35).clamp(0.0, 1.0);
+                    if fade_out > 0.01 && self.seamless_outgoing_frame.is_some() {
+                        fi.image = self.seamless_outgoing_frame.clone();
+                        fi.u.contrast *= fade_out;
+                        fi.u.brightness *= fade_out;
+                    } else {
+                        fi.image = None;
+                        fi.u.pattern = Pattern::FlatField.id();
+                        fi.u.flat = [0.0, 0.0, 0.0];
+                    }
+                    fi.badge = self.current_active_badge();
                 } else if tuning_static {
                     fi.image = None;
                     fi.u.pattern = Pattern::FlatField.id();
@@ -10694,6 +10786,14 @@ impl CrtApp {
                 } else {
                     fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
                     fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                    if let Some(t0) = self.seamless_fade_in_at {
+                        let fade_in = (t0.elapsed().as_secs_f32() / 0.40).clamp(0.0, 1.0);
+                        fi.u.contrast *= fade_in;
+                        fi.u.brightness *= fade_in;
+                        if fade_in >= 1.0 {
+                            self.seamless_fade_in_at = None;
+                        }
+                    }
                 }
                 fi.osd = self.osd.render();
                 fi.quality = self.app_cfg.quality_mode;

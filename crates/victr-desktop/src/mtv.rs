@@ -1255,6 +1255,10 @@ pub enum MtvEvent {
         tracks: Vec<MtvTrack>,
     },
     Failed(String),
+    Prefetched {
+        youtube_url: String,
+        direct_url: Option<String>,
+    },
 }
 
 pub struct MtvState {
@@ -1264,6 +1268,10 @@ pub struct MtvState {
     pub track_meta: HashMap<String, MtvTrack>,
     /// Lookup from `Channel::source_key` -> whether MTV chyron is enabled on that channel.
     pub chyron_enabled: HashMap<String, bool>,
+    /// Pre-resolved direct CDN stream URLs (`youtube_url` -> `(direct_url, resolved_at)`) so
+    /// switching to the next music video opens in ~200ms without waiting for yt-dlp.
+    prefetched: HashMap<String, (String, std::time::Instant)>,
+    prefetch_inflight: HashSet<String>,
     pub busy: bool,
     pub building_id: Option<String>,
     pub status: String,
@@ -1279,6 +1287,8 @@ impl MtvState {
             channels: Vec::new(),
             track_meta: HashMap::new(),
             chyron_enabled: HashMap::new(),
+            prefetched: HashMap::new(),
+            prefetch_inflight: HashSet::new(),
             busy: false,
             building_id: None,
             status: String::new(),
@@ -1295,6 +1305,8 @@ impl MtvState {
             channels: Vec::new(),
             track_meta: HashMap::new(),
             chyron_enabled: HashMap::new(),
+            prefetched: HashMap::new(),
+            prefetch_inflight: HashSet::new(),
             busy: false,
             building_id: None,
             status: String::new(),
@@ -1481,9 +1493,71 @@ impl MtvState {
                     self.building_id = None;
                     self.status = format!("Build failed: {err}");
                 }
+                MtvEvent::Prefetched {
+                    youtube_url,
+                    direct_url,
+                } => {
+                    self.prefetch_inflight.remove(&youtube_url);
+                    if let Some(url) = direct_url {
+                        self.prefetched.insert(youtube_url, (url, std::time::Instant::now()));
+                    }
+                }
             }
         }
         changed
+    }
+
+    /// Pre-resolves the direct muxed CDN stream URL for `youtube_url` in the background so
+    /// the next music video starts almost instantaneously when the current video finishes.
+    pub fn prefetch_stream_url(&mut self, youtube_url: &str) {
+        let key = youtube_url.trim();
+        if key.is_empty() || self.prefetch_inflight.contains(key) {
+            return;
+        }
+        // Keep cached signed URLs fresh (< 20 minutes old)
+        if let Some((_, t0)) = self.prefetched.get(key) {
+            if t0.elapsed() < std::time::Duration::from_secs(20 * 60) {
+                return;
+            }
+        }
+        let Some(yt_dlp) = find_yt_dlp() else { return };
+        self.prefetch_inflight.insert(key.to_string());
+        let url_owned = key.to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let direct = Command::new(yt_dlp)
+                .args([
+                    "-f",
+                    "best[height<=720][acodec!=none][vcodec!=none]/best[acodec!=none][vcodec!=none]",
+                    "-g",
+                    "--no-warnings",
+                    "--no-playlist",
+                    &url_owned,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| l.starts_with("http")).collect();
+                    // Only use single muxed A+V stream URLs (separate DASH pairs fall back cleanly to mpv+yt-dlp)
+                    (lines.len() == 1).then(|| lines[0].to_string())
+                });
+            let _ = tx.send(MtvEvent::Prefetched {
+                youtube_url: url_owned,
+                direct_url: direct,
+            });
+        });
+    }
+
+    /// Consumes a fresh pre-resolved CDN URL for `youtube_url` if available.
+    pub fn take_prefetched_url(&mut self, youtube_url: &str) -> Option<String> {
+        let key = youtube_url.trim();
+        let (direct, t0) = self.prefetched.remove(key)?;
+        (t0.elapsed() < std::time::Duration::from_secs(20 * 60)).then_some(direct)
     }
 
     pub fn track_count_for(&self, spec: &MtvChannelSpec) -> usize {
