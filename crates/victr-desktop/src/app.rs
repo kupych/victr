@@ -310,6 +310,7 @@ struct ChannelManagerUi {
     edit_badge: BadgeDraft,
     edit_url: String,
     edit_path: String,
+    edit_stinger: String,
     edit_hidden: bool,
 }
 
@@ -344,6 +345,7 @@ impl Default for ChannelManagerUi {
             edit_badge: BadgeDraft::default(),
             edit_url: String::new(),
             edit_path: String::new(),
+            edit_stinger: String::new(),
             edit_hidden: false,
         }
     }
@@ -465,6 +467,8 @@ pub struct CrtApp {
     seamless_started_at: std::time::Instant,
     seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     seamless_fade_in_at: Option<std::time::Instant>,
+    playing_stinger: bool,
+    pending_after_stinger: Option<TuneTarget>,
     custom_ep_name: String,
     custom_ep_url: String,
     custom_ep_auth: String,
@@ -920,6 +924,8 @@ impl CrtApp {
             seamless_started_at: std::time::Instant::now(),
             seamless_outgoing_frame: None,
             seamless_fade_in_at: None,
+            playing_stinger: false,
+            pending_after_stinger: None,
             custom_ep_name: String::new(),
             custom_ep_url: String::new(),
             custom_ep_auth: String::new(),
@@ -1808,6 +1814,9 @@ impl CrtApp {
             self.badge_images.insert(url, img_opt);
             self.badge_cache_key = None;
         }
+        if self.playing_stinger {
+            return None;
+        }
         let ch_badge = self
             .current_channel
             .and_then(|n| self.channel_by_number(n))
@@ -2310,11 +2319,47 @@ impl CrtApp {
         }
     }
 
+    fn resolve_channel_stinger(&self, provider_id: &str, source_key: &str) -> Option<PathBuf> {
+        if let Some(ov) = self.channels_file.find_override(source_key, provider_id) {
+            if let Some(ref s) = ov.stinger {
+                if let Some(p) = crate::mtv::pick_stinger_file(s) {
+                    return Some(p);
+                }
+            }
+        }
+        for (idx, def) in self.channels_file.cfg.channels.iter().enumerate() {
+            let Some(ref s) = def.stinger else { continue };
+            let expected_id = if def.id.trim().is_empty() {
+                format!("cfg:{idx}:{}", if def.name.trim().is_empty() { "ch" } else { def.name.trim() })
+            } else {
+                format!("cfg:{}", def.id.trim())
+            };
+            let block_id = format!("cfg:block:{idx}:{}", def.name.trim());
+            if source_key == expected_id || source_key == block_id {
+                if let Some(p) = crate::mtv::pick_stinger_file(s) {
+                    return Some(p);
+                }
+            }
+        }
+        if provider_id == "mtv" {
+            for spec in &self.mtv.cfg.channels {
+                if format!("mtv:{}", spec.id) == source_key {
+                    if let Some(p) = crate::mtv::pick_stinger_file(&spec.stinger_path) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn apply_tune_target(&mut self, target: TuneTarget) {
         self.apply_tune_target_mode(target, false);
     }
 
     fn apply_tune_target_mode(&mut self, target: TuneTarget, seamless: bool) {
+        self.playing_stinger = false;
+        self.pending_after_stinger = None;
         self.finish_active_watch();
         self.pending_tune_channel = None;
         self.pending_tune_key = None;
@@ -2326,6 +2371,27 @@ impl CrtApp {
         }
         self.guide.active = false;
         self.guide.close_picker();
+
+        // Optional local channel stinger / station-ID bumper played instantly on channel tune-in
+        // while pre-resolving any YouTube stream URL in the background.
+        if !seamless {
+            if let Some(stinger_file) = self.resolve_channel_stinger(&target.provider_id, &target.source_key) {
+                self.seamless_transition = false;
+                self.seamless_outgoing_frame = None;
+                self.seamless_fade_in_at = None;
+                self.sim.switch_channel();
+                self.apply_channel_profile(&target.channel_type, target.profile_override.as_deref());
+                if target.stream_url.contains("youtube.com") || target.stream_url.contains("youtu.be") {
+                    self.mtv.prefetch_stream_url(&target.stream_url);
+                }
+                self.pending_after_stinger = Some(target.clone());
+                self.playing_stinger = true;
+                self.start_video_at(stinger_file.to_string_lossy().to_string(), 0.0);
+                self.video_name = format!("CH {:02} {}", target.channel_number, target.channel_name);
+                self.osd.show_channel(target.channel_number, &target.callsign, "", self.s.mono);
+                return;
+            }
+        }
         if seamless {
             // Smooth broadcast fade-to-black between consecutive videos on the same channel
             // (no RF channel-switch static jump, no CEEFAX teletext buffering card).
@@ -2428,6 +2494,13 @@ impl CrtApp {
     }
 
     fn step_episode(&mut self, delta: isize) {
+        if self.playing_stinger && delta > 0 {
+            if let Some(next) = self.pending_after_stinger.take() {
+                self.playing_stinger = false;
+                self.apply_tune_target_mode(next, true);
+                return;
+            }
+        }
         let Some(w) = self.active_watch.as_ref() else { return };
         let ch_num = w.channel_number;
         let item_id = w.item_id.clone();
@@ -2470,6 +2543,8 @@ impl CrtApp {
         }
         self.mtv_consecutive_skips = 0;
         if number == 1 {
+            self.playing_stinger = false;
+            self.pending_after_stinger = None;
             self.pending_tune_channel = None;
             self.pending_tune_key = None;
             self.pending_surf_delta = None;
@@ -3167,6 +3242,7 @@ impl CrtApp {
                                             live: true,
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
+                                            stinger: None,
                                         })
                                     }
                                 }
@@ -3212,6 +3288,7 @@ impl CrtApp {
                                             live: true,
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
+                                            stinger: None,
                                         })
                                     }
                                 }
@@ -3254,6 +3331,7 @@ impl CrtApp {
                                             live: true,
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
+                                            stinger: None,
                                         })
                                     }
                                 }
@@ -3286,6 +3364,7 @@ impl CrtApp {
                                             live: self.ch_mgr.add_block_live,
                                             hide_sources: self.ch_mgr.add_block_hide_sources,
                                             badge: self.ch_mgr.add_badge.to_opt(),
+                                            stinger: None,
                                         })
                                     }
                                 }
@@ -3470,6 +3549,7 @@ impl CrtApp {
                                                 self.ch_mgr.edit_badge = BadgeDraft::from_opt(def.badge.as_ref());
                                                 self.ch_mgr.edit_url = def.stream_url.clone();
                                                 self.ch_mgr.edit_path = def.path.clone();
+                                                self.ch_mgr.edit_stinger = def.stinger.clone().unwrap_or_default();
                                                 self.ch_mgr.edit_hidden = !def.enabled;
                                             } else {
                                                 let existing_ov = self
@@ -3502,6 +3582,22 @@ impl CrtApp {
                                                 );
                                                 self.ch_mgr.edit_url.clear();
                                                 self.ch_mgr.edit_path.clear();
+                                                self.ch_mgr.edit_stinger = existing_ov
+                                                    .as_ref()
+                                                    .and_then(|o| o.stinger.clone())
+                                                    .or_else(|| {
+                                                        if ch.provider_id == "mtv" {
+                                                            self.mtv
+                                                                .cfg
+                                                                .channels
+                                                                .iter()
+                                                                .find(|s| format!("mtv:{}", s.id) == ch.source_key)
+                                                                .map(|s| s.stinger_path.clone())
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .unwrap_or_default();
                                                 self.ch_mgr.edit_hidden = existing_ov.as_ref().is_some_and(|o| o.hidden);
                                             }
                                         }
@@ -3561,6 +3657,26 @@ impl CrtApp {
                                         });
                                         self.ch_mgr.edit_profile = edit_prof;
                                         render_badge_editor(ui, "ch_mgr_edit_badge", &mut self.ch_mgr.edit_badge);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Stinger").small())
+                                                .on_hover_text("Local video file or folder of station-ID bumpers played when tuning into this channel");
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.ch_mgr.edit_stinger)
+                                                    .hint_text("Optional bumper clip or folder…")
+                                                    .desired_width(215.0),
+                                            );
+                                            if ui.small_button("Browse…").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("Video", &["mp4", "webm", "mkv", "mov", "avi", "ts", "m4v"])
+                                                    .pick_file()
+                                                {
+                                                    self.ch_mgr.edit_stinger = p.to_string_lossy().to_string();
+                                                }
+                                            }
+                                            if !self.ch_mgr.edit_stinger.is_empty() && ui.small_button("×").clicked() {
+                                                self.ch_mgr.edit_stinger.clear();
+                                            }
+                                        });
                                         ui.horizontal(|ui| {
                                             if ui
                                                 .button(RichText::new("Save").strong().color(Color32::from_rgb(138, 240, 178)))
@@ -3677,6 +3793,8 @@ impl CrtApp {
                             def.callsign = self.ch_mgr.edit_callsign.trim().to_string();
                             def.profile = prof;
                             def.badge = self.ch_mgr.edit_badge.to_opt();
+                            def.stinger = (!self.ch_mgr.edit_stinger.trim().is_empty())
+                                .then(|| self.ch_mgr.edit_stinger.trim().to_string());
                             if !self.ch_mgr.edit_url.trim().is_empty() {
                                 def.stream_url = self.ch_mgr.edit_url.trim().to_string();
                             }
@@ -3701,6 +3819,8 @@ impl CrtApp {
                             hidden: self.ch_mgr.edit_hidden,
                             display_name: String::new(),
                             badge: self.ch_mgr.edit_badge.to_opt(),
+                            stinger: (!self.ch_mgr.edit_stinger.trim().is_empty())
+                                .then(|| self.ch_mgr.edit_stinger.trim().to_string()),
                         };
                         let _ = self.channels_file.upsert_override(rule);
                     }
@@ -4824,6 +4944,50 @@ impl CrtApp {
                                     .hint_text("Optional https://youtube.com/playlist?list=…")
                                     .desired_width(245.0),
                             );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Stinger").small())
+                                .on_hover_text("Local bumper clip, folder of bumpers, or a YouTube URL to download locally and play on tune-in instead of Teletext");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mtv_draft.stinger_path)
+                                    .hint_text("Optional bumper clip, folder, or YT URL…")
+                                    .desired_width(185.0),
+                            );
+                            if ui.small_button("Browse…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Video", &["mp4", "webm", "mkv", "mov", "avi", "ts", "m4v"])
+                                    .pick_file()
+                                {
+                                    self.mtv_draft.stinger_path = p.to_string_lossy().to_string();
+                                }
+                            }
+                            let is_url = self.mtv_draft.stinger_path.trim().starts_with("http://")
+                                || self.mtv_draft.stinger_path.trim().starts_with("https://");
+                            let grab_lbl = if is_url { "Download Clip" } else { "Grab MTV Bumper" };
+                            if ui
+                                .add_enabled(!self.mtv.busy, egui::Button::new(grab_lbl).small())
+                                .on_hover_text("Download a short local station-ID bumper into ~/.config/victr/bumpers/ so tuning in plays it immediately while the first music video buffers")
+                                .clicked()
+                            {
+                                let slug = if self.mtv_draft.name.trim().is_empty() {
+                                    "mtv".to_string()
+                                } else {
+                                    crate::mtv::slugify(&self.mtv_draft.name)
+                                };
+                                let existing_id = self
+                                    .mtv
+                                    .cfg
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == slug)
+                                    .map(|c| c.id.clone());
+                                let query_or_url = if is_url {
+                                    self.mtv_draft.stinger_path.trim().to_string()
+                                } else {
+                                    "90s mtv bumper ident commercial".to_string()
+                                };
+                                self.mtv.download_stinger_async(&query_or_url, &slug, existing_id);
+                            }
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.mtv_draft.live_clock, "24/7 Live clock")
@@ -9153,6 +9317,9 @@ impl CrtApp {
         let dir_changed = self.folders.poll();
         let m3u_changed = self.m3u.poll();
         let mtv_changed = self.mtv.poll();
+        if let Some(stinger_p) = self.mtv.last_downloaded_stinger.take() {
+            self.mtv_draft.stinger_path = stinger_p;
+        }
         let cus_changed = self.custom.poll();
         let (cf_changed, cf_hot) = self.channels_file.poll();
         let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mtv_changed || cus_changed || cf_changed;
@@ -10010,29 +10177,38 @@ impl CrtApp {
                     self.mtv.prefetch_stream_url(&next_url);
                 }
             }
-            if self.video_frame_no > 0 {
-                self.mtv_consecutive_skips = 0;
-            }
-            let is_mtv_dead_video = ended
-                && self.video_frame_no == 0
-                && self.mtv_consecutive_skips < 5
-                && self.active_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
-            if (ended && self.app_cfg.autoplay_next && self.video_frame_no > 0) || is_mtv_dead_video {
-                if let Some(w) = &self.active_watch {
-                    if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
-                        let ch_num = w.channel_number;
-                        let item_id = w.item_id.clone();
-                        self.last_ended_item = Some(item_id.clone());
-                        if is_mtv_dead_video {
-                            self.mtv_consecutive_skips = self.mtv_consecutive_skips.saturating_add(1);
-                        }
-                        if let Some(ch) = self.channel_by_number(ch_num) {
-                            auto_next_target = ch.next_after(&item_id);
-                        }
+            if self.playing_stinger {
+                if ended {
+                    self.playing_stinger = false;
+                    if let Some(next) = self.pending_after_stinger.take() {
+                        auto_next_target = Some(next);
                     }
                 }
-            } else if !ended && self.last_ended_item.is_some() {
-                self.last_ended_item = None;
+            } else {
+                if self.video_frame_no > 0 {
+                    self.mtv_consecutive_skips = 0;
+                }
+                let is_mtv_dead_video = ended
+                    && self.video_frame_no == 0
+                    && self.mtv_consecutive_skips < 5
+                    && self.active_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
+                if (ended && self.app_cfg.autoplay_next && self.video_frame_no > 0) || is_mtv_dead_video {
+                    if let Some(w) = &self.active_watch {
+                        if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
+                            let ch_num = w.channel_number;
+                            let item_id = w.item_id.clone();
+                            self.last_ended_item = Some(item_id.clone());
+                            if is_mtv_dead_video {
+                                self.mtv_consecutive_skips = self.mtv_consecutive_skips.saturating_add(1);
+                            }
+                            if let Some(ch) = self.channel_by_number(ch_num) {
+                                auto_next_target = ch.next_after(&item_id);
+                            }
+                        }
+                    }
+                } else if !ended && self.last_ended_item.is_some() {
+                    self.last_ended_item = None;
+                }
             }
         } else if let Some(wp) = &self.web_player {
             let sh = wp.shared.lock().unwrap();

@@ -101,6 +101,9 @@ pub struct FileChannelDef {
     /// Optional pre-broadcast TV network corner bug ("DOG") shown on this channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<NetworkBadge>,
+    /// Optional local stinger/bumper video file (or folder of clips) played on channel tune-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +156,9 @@ pub struct ChannelOverride {
     /// Optional pre-broadcast TV network corner bug ("DOG") stamped onto matching channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<NetworkBadge>,
+    /// Optional local stinger/bumper video file (or folder of clips) played on channel tune-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<String>,
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -1156,6 +1162,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             live: true,
             hide_sources: false,
             badge: None,
+            stinger: None,
         },
         FileChannelDef {
             number: Some(70),
@@ -1181,6 +1188,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             live: true,
             hide_sources: false,
             badge: None,
+            stinger: None,
         },
         FileChannelDef {
             number: Some(71),
@@ -1206,6 +1214,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             live: true,
             hide_sources: false,
             badge: None,
+            stinger: None,
         },
         FileChannelDef {
             number: Some(80),
@@ -1231,6 +1240,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             live: true,
             hide_sources: false,
             badge: None,
+            stinger: None,
         },
         FileChannelDef {
             number: Some(81),
@@ -1256,6 +1266,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             live: true,
             hide_sources: false,
             badge: None,
+            stinger: None,
         },
     ]
 }
@@ -1319,7 +1330,8 @@ impl ChannelsFileManager {
             && rule.profile.as_deref().map(str::trim).unwrap_or("").is_empty()
             && rule.favorite.is_none()
             && !rule.hidden
-            && rule.badge.is_none();
+            && rule.badge.is_none()
+            && rule.stinger.as_deref().map(str::trim).unwrap_or("").is_empty();
         if let Some(pos) = self.cfg.overrides.iter().position(|r| {
             r.match_text.trim().to_ascii_lowercase() == key_m
                 && r.provider.trim().to_ascii_lowercase() == key_p

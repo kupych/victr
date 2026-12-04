@@ -74,6 +74,9 @@ pub struct MtvChannelSpec {
     /// Corner network bug text (e.g. `"MTV"`, `"VTV"`, `"VH1"`, `"120M"`). Empty disables bug.
     #[serde(default = "default_badge_text")]
     pub badge_text: String,
+    /// Optional local stinger/bumper video file (or folder of clips) played when tuning into this channel.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stinger_path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -96,6 +99,7 @@ impl Default for MtvChannelSpec {
             live_clock: true,
             show_chyron: true,
             badge_text: "MTV".into(),
+            stinger_path: String::new(),
             enabled: true,
         }
     }
@@ -291,6 +295,86 @@ pub fn config_path() -> Option<PathBuf> {
 
 pub fn mtv_playlists_dir() -> Option<PathBuf> {
     crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv")))
+}
+
+pub fn bumpers_dir() -> Option<PathBuf> {
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("bumpers")))
+}
+
+/// Resolves a stinger/bumper setting (a single local video file or a folder of video clips)
+/// into a concrete playable local file path, picking randomly when given a folder.
+pub fn pick_stinger_file(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest))
+    } else {
+        None
+    };
+    let mut candidate = expanded.unwrap_or_else(|| PathBuf::from(trimmed));
+    if !candidate.is_absolute() {
+        if let Some(cfg_dir) = crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.to_path_buf())) {
+            let joined = cfg_dir.join(&candidate);
+            if joined.exists() {
+                candidate = joined;
+            }
+        }
+    }
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if candidate.is_dir() {
+        let mut videos: Vec<PathBuf> = std::fs::read_dir(&candidate)
+            .ok()?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "mp4" | "webm" | "mkv" | "mov" | "avi" | "ts" | "m4v"
+                            )
+                        })
+            })
+            .collect();
+        if videos.is_empty() {
+            return None;
+        }
+        videos.sort();
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0);
+        return Some(videos.swap_remove(seed % videos.len()));
+    }
+    None
+}
+
+/// Picks the best short station ID / bumper clip (3–25s) from a list of YouTube search candidates.
+pub fn pick_short_bumper_candidate(cands: &[YtCandidate]) -> Option<&YtCandidate> {
+    cands
+        .iter()
+        .filter(|c| {
+            let t = c.title.to_ascii_lowercase();
+            let bad = t.contains("compilation") || t.contains("1 hour") || t.contains("all bumpers");
+            !bad && c.duration_secs.is_some_and(|d| (3.0..=25.0).contains(&d))
+        })
+        .max_by_key(|c| {
+            let d = c.duration_secs.unwrap_or(10.0);
+            let t = c.title.to_ascii_lowercase();
+            let mut s = 0i32;
+            if (4.0..=14.0).contains(&d) {
+                s += 30;
+            }
+            if t.contains("bumper") || t.contains("ident") || t.contains("id") || t.contains("stinger") {
+                s += 25;
+            }
+            s
+        })
 }
 
 pub fn load_config() -> MtvConfig {
@@ -1259,6 +1343,10 @@ pub enum MtvEvent {
         youtube_url: String,
         direct_url: Option<String>,
     },
+    StingerDownloaded {
+        spec_id: Option<String>,
+        path: PathBuf,
+    },
 }
 
 pub struct MtvState {
@@ -1272,6 +1360,8 @@ pub struct MtvState {
     /// switching to the next music video opens in ~200ms without waiting for yt-dlp.
     prefetched: HashMap<String, (String, std::time::Instant)>,
     prefetch_inflight: HashSet<String>,
+    /// Set briefly when a background stinger download finishes so the UI can populate the draft field.
+    pub last_downloaded_stinger: Option<String>,
     pub busy: bool,
     pub building_id: Option<String>,
     pub status: String,
@@ -1289,6 +1379,7 @@ impl MtvState {
             chyron_enabled: HashMap::new(),
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
+            last_downloaded_stinger: None,
             busy: false,
             building_id: None,
             status: String::new(),
@@ -1307,6 +1398,7 @@ impl MtvState {
             chyron_enabled: HashMap::new(),
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
+            last_downloaded_stinger: None,
             busy: false,
             building_id: None,
             status: String::new(),
@@ -1502,9 +1594,108 @@ impl MtvState {
                         self.prefetched.insert(youtube_url, (url, std::time::Instant::now()));
                     }
                 }
+                MtvEvent::StingerDownloaded { spec_id, path } => {
+                    self.busy = false;
+                    self.building_id = None;
+                    let p_str = path.to_string_lossy().to_string();
+                    self.last_downloaded_stinger = Some(p_str.clone());
+                    if let Some(sid) = spec_id {
+                        if let Some(s) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+                            s.stinger_path = p_str.clone();
+                            let _ = save_config(&self.cfg);
+                        }
+                    }
+                    self.status = format!("Saved stinger bumper -> {}", path.display());
+                    changed = true;
+                }
             }
         }
         changed
+    }
+
+    /// Downloads a short local station ID / bumper video clip via `yt-dlp` into
+    /// `<config_dir>/victr/bumpers/<slug>.mp4` so it plays instantaneously on channel tune-in.
+    /// Accepts either a direct YouTube/video URL or a search query (automatically picking a 3-25s clip).
+    pub fn download_stinger_async(&mut self, query_or_url: &str, slug: &str, spec_id: Option<String>) {
+        if self.busy {
+            return;
+        }
+        let Some(yt_dlp) = find_yt_dlp() else {
+            self.status = "Build failed: yt-dlp not found in PATH.".into();
+            return;
+        };
+        let Some(dir) = bumpers_dir() else {
+            self.status = "Build failed: couldn't locate bumpers config folder.".into();
+            return;
+        };
+        self.busy = true;
+        self.status = "Grabbing short station ID bumper…".into();
+        let q = query_or_url.trim().to_string();
+        let safe_slug = slugify(slug);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res: Result<PathBuf, String> = (|| {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("Couldn't create bumpers folder: {e}"))?;
+                let target_url = if q.starts_with("http://") || q.starts_with("https://") {
+                    q
+                } else {
+                    let _ = tx.send(MtvEvent::Progress(format!("Searching YouTube for short bumper ({q})…")));
+                    let cands = run_yt_dlp_flat_json(&yt_dlp, &format!("ytsearch12:{q}"), 12)?;
+                    let best = pick_short_bumper_candidate(&cands)
+                        .ok_or_else(|| "Couldn't find a short (3-25s) bumper clip for that query — paste a specific YouTube URL instead.".to_string())?;
+                    format!("https://www.youtube.com/watch?v={}", best.id)
+                };
+                let _ = tx.send(MtvEvent::Progress("Downloading local bumper clip…".into()));
+                let out_path = dir.join(format!("{safe_slug}-bumper.mp4"));
+                let _ = std::fs::remove_file(&out_path);
+                let out = Command::new(&yt_dlp)
+                    .args([
+                        "-f",
+                        "best[height<=480][ext=mp4][acodec!=none][vcodec!=none]/best[height<=480][acodec!=none][vcodec!=none]/best[height<=480]/best",
+                        "--no-playlist",
+                        "--no-warnings",
+                        "--recode-video",
+                        "mp4",
+                        "-o",
+                        &out_path.to_string_lossy(),
+                        &target_url,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+                    .map_err(|e| format!("Failed to run yt-dlp: {e}"))?;
+                if out_path.is_file() {
+                    Ok(out_path)
+                } else {
+                    // Check if yt-dlp wrote a sibling extension (.webm/.mkv)
+                    let prefix = format!("{safe_slug}-bumper.");
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        for entry in rd.flatten() {
+                            let p = entry.path();
+                            if p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with(&prefix))
+                            {
+                                return Ok(p);
+                            }
+                        }
+                    }
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    Err(format!("Bumper download failed: {}", err.trim()))
+                }
+            })();
+            match res {
+                Ok(path) => {
+                    let _ = tx.send(MtvEvent::StingerDownloaded { spec_id, path });
+                }
+                Err(e) => {
+                    let _ = tx.send(MtvEvent::Failed(e));
+                }
+            }
+        });
     }
 
     /// Pre-resolves the direct muxed CDN stream URL for `youtube_url` in the background so
@@ -1716,5 +1907,36 @@ mod tests {
         assert_eq!(chyron_alpha(120.0, 240.0), 0.0);
         assert_eq!(chyron_alpha(228.0, 240.0), 1.0);
         assert_eq!(chyron_alpha(238.0, 240.0), 0.0);
+    }
+
+    #[test]
+    fn picks_short_bumper_clip_and_resolves_folder_stingers() {
+        let cands = vec![
+            YtCandidate {
+                id: "long".into(),
+                title: "90s MTV Bumpers Compilation 1 Hour".into(),
+                channel: "Retro".into(),
+                duration_secs: Some(3600.0),
+                thumbnail: String::new(),
+            },
+            YtCandidate {
+                id: "short".into(),
+                title: "MTV 90s Claymation Bumper Ident".into(),
+                channel: "VHSArchive".into(),
+                duration_secs: Some(7.0),
+                thumbnail: String::new(),
+            },
+        ];
+        assert_eq!(pick_short_bumper_candidate(&cands).map(|c| c.id.as_str()), Some("short"));
+
+        let dir = std::env::temp_dir().join(format!("victr_stinger_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("mtv_id.mp4");
+        std::fs::write(&clip, b"fake").unwrap();
+        assert_eq!(pick_stinger_file(&clip.to_string_lossy()), Some(clip.clone()));
+        assert_eq!(pick_stinger_file(&dir.to_string_lossy()), Some(clip));
+        assert_eq!(pick_stinger_file("https://youtube.com/watch?v=abc"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
