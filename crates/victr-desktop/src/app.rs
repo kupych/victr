@@ -445,6 +445,7 @@ pub struct CrtApp {
     open_guide_on_connect: bool,
     notify_guide_synced: bool,
     last_ended_item: Option<String>,
+    last_track_osd_seq: u64,
     muted: bool,
     show_api_key: bool,
     show_plex_token: bool,
@@ -902,6 +903,7 @@ impl CrtApp {
             open_guide_on_connect: false,
             notify_guide_synced: false,
             last_ended_item: None,
+            last_track_osd_seq: 0,
             muted: false,
             show_api_key: false,
             show_plex_token: false,
@@ -1473,6 +1475,32 @@ impl CrtApp {
                 {
                     let _ = settings::save_app_config(&self.app_cfg);
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Audio lang").small())
+                        .on_hover_text("Preferred mpv audio language codes (comma-separated, e.g. eng,en). Press A anytime to cycle audio tracks.");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.app_cfg.audio_lang)
+                                .hint_text("eng,en")
+                                .desired_width(78.0),
+                        )
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                    ui.label(RichText::new("Sub lang").small())
+                        .on_hover_text("Preferred mpv subtitle language codes (e.g. eng,en). Press S or C anytime to cycle subtitles.");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.app_cfg.sub_lang)
+                                .hint_text("eng,en")
+                                .desired_width(78.0),
+                        )
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
                 self.render_startup_destination_picker(ui, "startup_dest_modal");
                 ui.separator();
 
@@ -2649,6 +2677,22 @@ impl CrtApp {
             p.crop(self.crop);
         }
         self.osd.show_action(if self.crop { "4:3 CROP ON" } else { "4:3 CROP OFF" });
+    }
+
+    fn cycle_audio_track(&mut self) {
+        if let Some(p) = &self.player {
+            p.cycle_audio();
+        } else {
+            self.osd.show_action("AUDIO: N/A");
+        }
+    }
+
+    fn cycle_sub_track(&mut self) {
+        if let Some(p) = &self.player {
+            p.cycle_sub();
+        } else {
+            self.osd.show_action("SUB: N/A");
+        }
     }
 
     fn show_info_osd(&mut self) {
@@ -5692,7 +5736,10 @@ impl CrtApp {
             start,
             user_config: self.use_my_mpv,
             audio_delay: self.s.audio_sync_ms as f64 / 1000.0,
+            audio_lang: self.app_cfg.audio_lang.clone(),
+            sub_lang: self.app_cfg.sub_lang.clone(),
         };
+        self.last_track_osd_seq = 0;
         self.player = Some(Player::start(&src, opts, ring));
         self.video_name = if src.contains("://") {
             src.clone()
@@ -7287,6 +7334,32 @@ impl CrtApp {
                 {
                     let _ = settings::save_app_config(&self.app_cfg);
                 }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Audio lang").small())
+                        .on_hover_text("Preferred mpv audio language codes (comma-separated, e.g. eng,en). Press A anytime to cycle audio tracks.");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.app_cfg.audio_lang)
+                                .hint_text("eng,en")
+                                .desired_width(78.0),
+                        )
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                    ui.label(RichText::new("Sub lang").small())
+                        .on_hover_text("Preferred mpv subtitle language codes (e.g. eng,en). Press S or C anytime to cycle subtitles.");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.app_cfg.sub_lang)
+                                .hint_text("eng,en")
+                                .desired_width(78.0),
+                        )
+                        .changed()
+                    {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                });
             });
     }
 
@@ -8456,6 +8529,8 @@ impl CrtApp {
                     self.toggle_current_watched();
                 }
             }
+            RemoteAction::CycleAudio => self.cycle_audio_track(),
+            RemoteAction::CycleSub => self.cycle_sub_track(),
             RemoteAction::ToggleCrop => self.toggle_crop(),
             RemoteAction::PixelPerfect => self.pixel_perfect_req = true,
             RemoteAction::Degauss => {
@@ -8826,6 +8901,22 @@ impl CrtApp {
                         if self.active_watch.is_some() {
                             self.toggle_current_watched();
                         }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([108.0, 22.0], egui::Button::new(RichText::new("AUDIO (A)").small()))
+                        .on_hover_text("Cycle audio track / language (A)")
+                        .clicked()
+                    {
+                        self.cycle_audio_track();
+                    }
+                    if ui
+                        .add_sized([108.0, 22.0], egui::Button::new(RichText::new("CC / SUB (S)").small()))
+                        .on_hover_text("Cycle subtitle / closed-caption track (S or C)")
+                        .clicked()
+                    {
+                        self.cycle_sub_track();
                     }
                 });
 
@@ -9736,6 +9827,25 @@ impl CrtApp {
                 self.toggle_crop();
                 remote_consumed = true;
             }
+            if !retro_playing
+                && !web_playing
+                && !self.guide.active
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A))
+            {
+                self.cycle_audio_track();
+                remote_consumed = true;
+            }
+            if !retro_playing
+                && !web_playing
+                && !self.guide.active
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::S)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::C)
+                })
+            {
+                self.cycle_sub_track();
+                remote_consumed = true;
+            }
             if self.s.chaos && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
                 self.sim.whack();
                 remote_consumed = true;
@@ -10105,6 +10215,12 @@ impl CrtApp {
         if let Some(p) = &self.player {
             let sh = p.shared.lock().unwrap();
             let (pos, dur, paused, ended) = (sh.pos, sh.duration, sh.paused, sh.ended);
+            let track_osd = if sh.track_osd_seq != self.last_track_osd_seq && !sh.track_osd.is_empty() {
+                self.last_track_osd_seq = sh.track_osd_seq;
+                Some(sh.track_osd.clone())
+            } else {
+                None
+            };
             if sh.frame_no != self.video_frame_no {
                 self.video_frame_no = sh.frame_no;
                 if let Some(f) = &sh.frame {
@@ -10118,6 +10234,9 @@ impl CrtApp {
                 }
             }
             drop(sh);
+            if let Some(lbl) = track_osd {
+                self.osd.show_action(&lbl);
+            }
             let mut rebuild_after_tick = false;
             if let Some(w) = self.active_watch.as_mut() {
                 if !paused {

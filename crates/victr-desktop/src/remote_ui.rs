@@ -42,6 +42,8 @@ pub enum RemoteAction {
     PrevEpisode,
     NextEpisode,
     ToggleSeen,
+    CycleAudio,
+    CycleSub,
     ToggleCrop,
     PixelPerfect,
     Degauss,
@@ -282,7 +284,7 @@ pub fn show_skeuomorphic_remote(
             const PAD_X: f32 = 16.0;
             const INNER_W: f32 = W - PAD_X * 2.0; // 214.0 px
             let extra_whack_h = if st.chaos { 28.0 } else { 0.0 };
-            let total_h = 562.0 + extra_whack_h;
+            let total_h = 590.0 + extra_whack_h;
 
             let (body_rect, body_resp) = ui.allocate_exact_size(Vec2::new(W, total_h), Sense::empty());
             out_rect = Some(body_rect);
@@ -496,6 +498,16 @@ pub fn show_skeuomorphic_remote(
                 }
                 if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (ew + eg) * 2.0, y), Vec2::new(ew, eh)), "rem_seen", "SEEN", KeyRole::Dark, false, "Toggle watched status (W)", &pal) {
                     actions.push(RemoteAction::ToggleSeen);
+                }
+                y += eh + 6.0;
+
+                // Audio track (SAP) & Subtitle / Closed Caption (CC) cycle keys
+                let tw2 = (INNER_W - eg) / 2.0;
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(tw2, eh)), "rem_audio", "AUDIO / SAP", KeyRole::Dark, false, "Cycle audio track / language (A)", &pal) {
+                    actions.push(RemoteAction::CycleAudio);
+                }
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + tw2 + eg, y), Vec2::new(tw2, eh)), "rem_sub", "CC / SUB", KeyRole::Dark, false, "Cycle subtitles / closed captions (S or C)", &pal) {
+                    actions.push(RemoteAction::CycleSub);
                 }
                 y += eh + 10.0;
             }

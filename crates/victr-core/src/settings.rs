@@ -1069,6 +1069,10 @@ fn default_startup_channel() -> u16 {
     2
 }
 
+fn default_lang_pref() -> String {
+    "eng,en".to_string()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityMode {
     /// Picks the optimal tier for the detected GPU class & display resolution.
@@ -1337,6 +1341,12 @@ pub struct AppConfig {
     /// Automatically play the next episode (or next block/movie item) when playback reaches the end.
     #[serde(default = "default_true")]
     pub autoplay_next: bool,
+    /// Preferred mpv audio language list (comma-separated ISO 639 codes, e.g. `"eng,en"`).
+    #[serde(default = "default_lang_pref")]
+    pub audio_lang: String,
+    /// Preferred mpv subtitle language list (comma-separated ISO 639 codes, e.g. `"eng,en"`).
+    #[serde(default = "default_lang_pref")]
+    pub sub_lang: String,
     #[serde(default)]
     pub last_watched: Option<LastWatched>,
     /// Favorited individual items (episodes, movies, PuzzleScript games, ROMs) keyed by `MediaItem::id`.
@@ -1366,6 +1376,8 @@ impl Default for AppConfig {
             phone_remote_autostart: false,
             floating_always_on_top: true,
             autoplay_next: true,
+            audio_lang: default_lang_pref(),
+            sub_lang: default_lang_pref(),
             last_watched: None,
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
@@ -1506,6 +1518,8 @@ mod tests {
             phone_remote_autostart: true,
             floating_always_on_top: false,
             autoplay_next: false,
+            audio_lang: "jpn,ja,eng,en".into(),
+            sub_lang: "eng,en".into(),
             last_watched: Some(LastWatched::JellyfinSeries {
                 series_id: "simpsons-id".into(),
                 channel_name: "The Simpsons".into(),
@@ -1530,6 +1544,8 @@ mod tests {
         assert!(loaded.phone_remote_autostart);
         assert!(!loaded.floating_always_on_top);
         assert!(!loaded.autoplay_next);
+        assert_eq!(loaded.audio_lang, "jpn,ja,eng,en");
+        assert_eq!(loaded.sub_lang, "eng,en");
         assert_eq!(loaded.last_watched.as_ref().map(|w| w.label()), Some("The Simpsons".into()));
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
@@ -1549,6 +1565,8 @@ mod tests {
             phone_remote_autostart: false,
             floating_always_on_top: true,
             autoplay_next: true,
+            audio_lang: "eng,en".into(),
+            sub_lang: "eng,en".into(),
             last_watched: None,
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
@@ -1568,6 +1586,8 @@ mod tests {
         assert!(!loaded2.phone_remote_autostart);
         assert!(loaded2.floating_always_on_top);
         assert!(loaded2.autoplay_next);
+        assert_eq!(loaded2.audio_lang, "eng,en");
+        assert_eq!(loaded2.sub_lang, "eng,en");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

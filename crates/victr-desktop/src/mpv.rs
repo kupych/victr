@@ -31,6 +31,8 @@ pub struct Shared {
     pub ended: bool,
     pub running: bool,
     pub backend: &'static str,
+    pub track_osd_seq: u64,
+    pub track_osd: String,
 }
 
 enum Cmd {
@@ -45,6 +47,8 @@ enum Cmd {
     Volume(f64),
     AudioDelay(f64),
     Crop(bool),
+    CycleAudio,
+    CycleSub,
     Key(String),
     Stop,
 }
@@ -284,10 +288,40 @@ impl Player {
     pub fn crop(&self, c: bool) {
         let _ = self.tx.send(Cmd::Crop(c));
     }
+    /// Cycles to the next available audio track (`SAP / AUDIO`).
+    pub fn cycle_audio(&self) {
+        let _ = self.tx.send(Cmd::CycleAudio);
+    }
+    /// Cycles to the next available subtitle track (`CC / SUB`, including Off).
+    pub fn cycle_sub(&self) {
+        let _ = self.tx.send(Cmd::CycleSub);
+    }
     /// Sends a key to mpv (mpv key name, e.g. "SPACE", "LEFT", "Ctrl+s", "m"),
     /// so the person's own mpv key bindings work while watching the TV.
     pub fn key(&self, name: &str) {
         let _ = self.tx.send(Cmd::Key(name.to_string()));
+    }
+}
+
+/// Formats a compact 90s TV OSD banner when switching audio/subtitle tracks.
+pub fn format_track_osd(kind: &str, id: Option<&str>, lang: Option<&str>, title: Option<&str>) -> String {
+    let id = id.map(str::trim).unwrap_or("");
+    if id.is_empty() || id.eq_ignore_ascii_case("no") || id == "0" {
+        return format!("{kind}: OFF");
+    }
+    let lang = lang.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_ascii_uppercase());
+    let title = title.map(str::trim).filter(|s| !s.is_empty());
+    match (lang, title) {
+        (Some(l), Some(t)) if !t.eq_ignore_ascii_case(&l) => {
+            let short_t: String = t.chars().take(16).collect();
+            format!("{kind} {id}: {l} ({short_t})")
+        }
+        (Some(l), _) => format!("{kind} {id}: {l}"),
+        (None, Some(t)) => {
+            let short_t: String = t.chars().take(20).collect();
+            format!("{kind} {id}: {short_t}")
+        }
+        (None, None) => format!("{kind} {id}"),
     }
 }
 
@@ -296,7 +330,7 @@ impl Player {
 /// minus ~21 ms video presentation latency ≈ 140 ms net audio lag -> advance audio by -0.14 s.
 const DSP_AUDIO_DELAY_BASE_SECS: f64 = -0.14;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct StartOpts {
     pub volume: f64,
     pub crop: bool,
@@ -306,6 +340,10 @@ pub struct StartOpts {
     pub user_config: bool,
     /// Extra user A/V sync nudge in seconds (negative = earlier audio, positive = later audio).
     pub audio_delay: f64,
+    /// Preferred audio language list (e.g. `"eng,en"`). Empty leaves mpv's default order.
+    pub audio_lang: String,
+    /// Preferred subtitle language list (e.g. `"eng,en"`). Empty leaves mpv's default order.
+    pub sub_lang: String,
 }
 
 impl Drop for Player {
@@ -497,6 +535,8 @@ struct Lib {
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, f64) -> *mut MpvEvent,
     terminate_destroy: unsafe extern "C" fn(Handle),
@@ -529,6 +569,8 @@ impl Lib {
             set_option_string: f!("mpv_set_option_string"),
             set_property_string: f!("mpv_set_property_string"),
             get_property: f!("mpv_get_property"),
+            get_property_string: f!("mpv_get_property_string"),
+            free: f!("mpv_free"),
             command: f!("mpv_command"),
             wait_event: f!("mpv_wait_event"),
             terminate_destroy: f!("mpv_terminate_destroy"),
@@ -686,6 +728,15 @@ fn run_libmpv(
                 set("volume", &format!("{volume:.0}"));
             }
         };
+        if !o.audio_lang.trim().is_empty() {
+            opt("alang", o.audio_lang.trim());
+        }
+        if !o.sub_lang.trim().is_empty() {
+            opt("slang", o.sub_lang.trim());
+            // Keep subs off automatically when the selected audio already matches the preferred language,
+            // while automatically showing English subs on foreign-language tracks.
+            opt("subs-with-matching-audio", "no");
+        }
         essentials(&opt);
         let r = (lib.initialize)(h);
         if r < 0 {
@@ -739,6 +790,16 @@ fn run_libmpv(
             let k = CString::new(k).unwrap();
             let mut v: c_int = 0;
             if (lib.get_property)(h, k.as_ptr(), FMT_FLAG, &mut v as *mut c_int as *mut c_void) >= 0 { Some(v != 0) } else { None }
+        };
+        let get_str = |k: &str| -> Option<String> {
+            let k = CString::new(k).unwrap();
+            let ptr = (lib.get_property_string)(h, k.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(ptr).to_string_lossy().to_string();
+            (lib.free)(ptr as *mut c_void);
+            Some(s)
         };
 
         cmd(&["loadfile", src]);
@@ -887,6 +948,33 @@ fn run_libmpv(
                             }
                             Cmd::Crop(c) => {
                                 prop("panscan", if c { "1.0" } else { "0.0" });
+                            }
+                            Cmd::CycleAudio => {
+                                cmd(&["cycle", "audio"]);
+                                if pcm_pipe.is_some() {
+                                    audio.clear();
+                                    silent_play_since = None;
+                                    healthy_audio_since = None;
+                                    stall_recoveries = 0;
+                                    last_resync = Instant::now();
+                                }
+                                let aid = get_str("aid");
+                                let lang = get_str("current-tracks/audio/lang");
+                                let title = get_str("current-tracks/audio/title");
+                                let label = format_track_osd("AUDIO", aid.as_deref(), lang.as_deref(), title.as_deref());
+                                let mut s = sh.lock().unwrap();
+                                s.track_osd_seq = s.track_osd_seq.wrapping_add(1);
+                                s.track_osd = label;
+                            }
+                            Cmd::CycleSub => {
+                                cmd(&["cycle", "sub"]);
+                                let sid = get_str("sid");
+                                let lang = get_str("current-tracks/sub/lang");
+                                let title = get_str("current-tracks/sub/title");
+                                let label = format_track_osd("SUB", sid.as_deref(), lang.as_deref(), title.as_deref());
+                                let mut s = sh.lock().unwrap();
+                                s.track_osd_seq = s.track_osd_seq.wrapping_add(1);
+                                s.track_osd = label;
                             }
                             Cmd::Key(k) => {
                                 cmd(&["keypress", &k]);
@@ -1446,7 +1534,7 @@ fn run_cli(
                 }
                 Ok(Cmd::Speed(_)) | Ok(Cmd::SetShuttle(_)) => {}
                 Ok(Cmd::Volume(v)) => volume = v,
-                Ok(Cmd::AudioDelay(_)) => {}
+                Ok(Cmd::AudioDelay(_)) | Ok(Cmd::CycleAudio) | Ok(Cmd::CycleSub) => {}
                 Ok(Cmd::Crop(c)) => crop = c,
                 Ok(Cmd::Stop) | Err(_) => return Ok(()),
             }
@@ -1540,7 +1628,7 @@ fn run_cli(
                         continue 'restart;
                     }
                     Cmd::Volume(v) => volume = v,
-                    Cmd::AudioDelay(_) => {}
+                    Cmd::AudioDelay(_) | Cmd::CycleAudio | Cmd::CycleSub => {}
                     Cmd::Crop(c) => {
                         crop = c;
                         start = pos;
@@ -1620,6 +1708,8 @@ mod tests {
                 start: 0.0,
                 user_config: false,
                 audio_delay: 0.0,
+                audio_lang: "eng,en".into(),
+                sub_lang: "eng,en".into(),
             },
             None,
         );
@@ -1644,5 +1734,16 @@ mod tests {
         if saw_frame {
             assert!(saw_ended, "keep-open=yes playback must set ended=true when eof-reached fires");
         }
+    }
+
+    #[test]
+    fn formats_audio_and_sub_track_osd_labels() {
+        assert_eq!(format_track_osd("SUB", Some("no"), None, None), "SUB: OFF");
+        assert_eq!(format_track_osd("AUDIO", Some("2"), Some("eng"), None), "AUDIO 2: ENG");
+        assert_eq!(
+            format_track_osd("SUB", Some("1"), Some("eng"), Some("Forced")),
+            "SUB 1: ENG (Forced)"
+        );
+        assert_eq!(format_track_osd("AUDIO", Some("1"), None, Some("Commentary")), "AUDIO 1: Commentary");
     }
 }

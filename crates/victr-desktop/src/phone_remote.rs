@@ -283,6 +283,8 @@ fn parse_remote_action(code: &str) -> Option<RemoteAction> {
         "prev" => Some(RemoteAction::PrevEpisode),
         "next" => Some(RemoteAction::NextEpisode),
         "seen" => Some(RemoteAction::ToggleSeen),
+        "audio" => Some(RemoteAction::CycleAudio),
+        "sub" => Some(RemoteAction::CycleSub),
         "crop" => Some(RemoteAction::ToggleCrop),
         "pp" => Some(RemoteAction::PixelPerfect),
         "degauss" => Some(RemoteAction::Degauss),
@@ -852,6 +854,7 @@ const PHONE_REMOTE_HTML: &str = r#"<!doctype html>
   }
   .lcd.err { color: #ff8e84; border-color: #5a2622; }
   .grid { display: grid; gap: 7px; }
+  .c2 { grid-template-columns: repeat(2, 1fr); }
   .c3 { grid-template-columns: repeat(3, 1fr); }
   .c4 { grid-template-columns: repeat(4, 1fr); }
   .bay {
@@ -1077,6 +1080,10 @@ const PHONE_REMOTE_HTML: &str = r#"<!doctype html>
     <button class="btn sm dark" data-act="next">NEXT</button>
     <button class="btn sm dark" data-act="seen">SEEN</button>
   </div>
+  <div class="grid c2">
+    <button class="btn sm dark" data-act="audio">AUDIO / SAP</button>
+    <button class="btn sm dark" data-act="sub">CC / SUB</button>
+  </div>
 
   <div class="sec-lbl">PICTURE / CRT</div>
   <div class="grid c4">
@@ -1264,7 +1271,7 @@ mod tests {
         for code in [
             "power", "mute", "info", "d0", "d9", "fav", "ok", "guide", "list", "find",
             "vol+", "vol-", "ch+", "ch-", "up", "down", "left", "right",
-            "rw", "play", "ff", "restart", "prev", "next", "seen",
+            "rw", "play", "ff", "restart", "prev", "next", "seen", "audio", "sub",
             "crop", "pp", "degauss", "fs", "whack", "theme_next", "theme_prev",
         ] {
             assert!(parse_remote_action(code).is_some(), "missing action {code}");
