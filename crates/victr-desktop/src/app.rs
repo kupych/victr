@@ -2364,7 +2364,7 @@ impl CrtApp {
         self.reset_trails = true;
         if self.guide.active {
             self.guide.close_picker();
-            if let Some(cur) = self.current_channel {
+            if let Some(cur) = self.big_channel_number() {
                 let (pos, len) = {
                     let vis = self.visible_channels();
                     (vis.iter().position(|c| c.number == cur), vis.len())
@@ -2375,12 +2375,10 @@ impl CrtApp {
                 }
             }
             self.osd.show_channel(1, "GUIDE", "", self.s.mono);
-        } else if let Some(cur) = self.current_channel {
+        } else if let Some(cur) = self.big_channel_number() {
             self.guide.close_picker();
-            if let Some(w) = &self.active_watch {
-                let cs = w.callsign.clone();
-                let title = w.title.clone();
-                self.osd.show_channel(cur, &cs, &title, self.s.mono);
+            if let Some(w) = self.big_watch().cloned() {
+                self.osd.show_channel(cur, &w.callsign, &w.title, self.s.mono);
             }
         }
     }
@@ -2535,6 +2533,21 @@ impl CrtApp {
     fn tune_specific(&mut self, channel_number: u16, item: MediaItem, from_start: bool) {
         let Some(ch) = self.channel_by_number(channel_number).cloned() else { return };
         let target = ch.tune_specific_item(&item, from_start);
+        if self.pip_is_big() {
+            if Self::channel_supports_pip(&ch)
+                && !web_channel::is_web_channel_url(&target.stream_url)
+                && !retro::is_retro_url(&target.stream_url)
+                && !capture::is_capture_url(&target.stream_url)
+            {
+                self.guide.active = false;
+                self.guide.close_picker();
+                self.apply_pip_target(target, true);
+                return;
+            } else {
+                self.pip_swapped = false;
+                self.pip_comp_cache = None;
+            }
+        }
         self.apply_tune_target(target);
     }
 
@@ -2557,7 +2570,11 @@ impl CrtApp {
             }
         }
         self.ensure_channel_episodes(&ch);
-        let active_id = self.active_watch.as_ref().map(|w| w.item_id.as_str());
+        let active_id = self
+            .big_watch()
+            .filter(|w| w.channel_number == channel_number)
+            .or_else(|| self.active_watch.as_ref().filter(|w| w.channel_number == channel_number))
+            .map(|w| w.item_id.as_str());
         let init_idx = ch.default_item_index(active_id);
         self.guide.active = true;
         self.guide.open_picker(channel_number, init_idx, ch.items().len());
@@ -2809,6 +2826,14 @@ impl CrtApp {
             self.pip_watch.as_ref()
         } else {
             self.active_watch.as_ref()
+        }
+    }
+
+    fn big_channel_number(&self) -> Option<u16> {
+        if self.pip_is_big() {
+            self.pip_watch.as_ref().map(|w| w.channel_number)
+        } else {
+            self.current_channel
         }
     }
 
@@ -8693,7 +8718,7 @@ impl CrtApp {
                 self.surf_channel(1);
             }
             if self.has_channels() && (pressed & retro::BTN_X) != 0 {
-                if let Some(cur) = self.current_channel.filter(|&n| n > 1) {
+                if let Some(cur) = self.big_channel_number().filter(|&n| n > 1) {
                     self.open_episode_picker(cur);
                 }
             }
@@ -8704,7 +8729,7 @@ impl CrtApp {
                 self.toggle_mute();
             }
             if (pressed & retro::BTN_B) != 0 {
-                if let Some(p) = &self.player {
+                if let Some(p) = self.big_mpv_player() {
                     p.toggle_pause();
                     let paused = p.shared.lock().unwrap().paused;
                     self.osd.show_action(if paused { "PLAY >" } else { "PAUSE ||" });
@@ -9023,7 +9048,7 @@ impl CrtApp {
                     {
                         self.open_episode_picker(n);
                     }
-                } else if let Some(cur) = self.current_channel.filter(|&n| n > 1) {
+                } else if let Some(cur) = self.big_channel_number().filter(|&n| n > 1) {
                     self.open_episode_picker(cur);
                 }
             }
@@ -9314,7 +9339,7 @@ impl CrtApp {
                             {
                                 self.open_episode_picker(n);
                             }
-                        } else if let Some(cur) = self.current_channel.filter(|&n| n > 1) {
+                        } else if let Some(cur) = self.big_channel_number().filter(|&n| n > 1) {
                             self.open_episode_picker(cur);
                         }
                     }
@@ -10559,7 +10584,7 @@ impl CrtApp {
                                 self.open_episode_picker(n);
                             }
                         }
-                    } else if let Some(cur) = self.current_channel.filter(|&n| n > 1) {
+                    } else if let Some(cur) = self.big_channel_number().filter(|&n| n > 1) {
                         self.open_episode_picker(cur);
                     }
                 }
@@ -11889,17 +11914,21 @@ impl CrtApp {
                         }
                     }
                     let art_img = self.request_channel_artwork(&sel_art_provider, &sel_art_id);
-                    let now_lbl = self.active_watch.as_ref().map(|w| {
+                    let now_lbl = self.big_watch().map(|w| {
                         format!("NOW: CH {:02} {}", w.channel_number, w.callsign)
                     });
-                    let active_id = self.active_watch.as_ref().map(|w| w.item_id.clone());
+                    let active_id = self.big_watch().map(|w| w.item_id.clone());
                     let picker_ch = self.guide.picker_channel().and_then(|n| self.channel_by_number(n).cloned());
                     let vis = provider::filter_visible_channels(
                         &self.lineup,
                         self.jellyfin.cfg.favorites_only,
                         &self.jellyfin.cfg.filter_text,
                     );
-                    let live_vid = self.video_image.as_ref().map(|(_, f)| f);
+                    let live_vid = if self.pip_is_big() {
+                        self.pip_image.as_ref().map(|(_, f)| f)
+                    } else {
+                        self.video_image.as_ref().map(|(_, f)| f)
+                    };
                     let guide_frame = self.guide.render(
                         &vis,
                         picker_ch.as_ref(),
