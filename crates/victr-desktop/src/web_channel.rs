@@ -140,6 +140,7 @@ pub enum WebInput {
         dy: f32,
     },
     SetGamepad(String),
+    SetVolume(f32),
 }
 
 pub struct WebShared {
@@ -297,8 +298,9 @@ impl Drop for WebPlayer {
 }
 
 impl WebPlayer {
-    pub fn start(web_url: &str, muted: bool, gamepad_device: String) -> Self {
+    pub fn start(web_url: &str, initial_volume: f32, gamepad_device: String) -> Self {
         let target_url = normalize_web_target_url(web_url);
+        let init_vol = initial_volume.clamp(0.0, 1.0);
         let shared = Arc::new(Mutex::new(WebShared {
             frame: None,
             frame_no: 0,
@@ -322,7 +324,7 @@ impl WebPlayer {
         std::thread::spawn(move || {
             if let Err(err) = run_web_channel(
                 &target_url,
-                muted,
+                init_vol,
                 gamepad_device,
                 &prof_bg,
                 &sh_bg,
@@ -366,6 +368,10 @@ impl WebPlayer {
 
     pub fn set_gamepad(&self, dev: String) {
         let _ = self.tx.send(WebInput::SetGamepad(dev));
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.tx.send(WebInput::SetVolume(volume.clamp(0.0, 1.0)));
     }
 }
 
@@ -451,7 +457,7 @@ pub(crate) fn which_in_path(name: &str) -> Option<PathBuf> {
 
 fn run_web_channel(
     target_url: &str,
-    muted: bool,
+    initial_volume: f32,
     gamepad_device: String,
     profile_dir: &Path,
     shared: &Arc<Mutex<WebShared>>,
@@ -490,10 +496,10 @@ fn run_web_channel(
         "--disable-session-crashed-bubble",
         &format!("--user-data-dir={}", profile_dir.display()),
     ]);
-    if muted {
-        cmd.arg("--mute-audio");
-    }
-    cmd.arg(target_url)
+    // Start on about:blank so our Page.addScriptToEvaluateOnNewDocument shims (master audio
+    // gain & native gamepad filter) are installed BEFORE the page creates any AudioContext or
+    // detached `new Audio()` elements (e.g. WeatherStar 4000+, PuzzleScript, PICO-8).
+    cmd.arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -577,28 +583,188 @@ fn run_web_channel(
         r#"{"id":1,"method":"Emulation.setDeviceMetricsOverride","params":{"width":640,"height":480,"deviceScaleFactor":1,"mobile":false}}"#,
     )?;
     ws.send_text(r#"{"id":2,"method":"Page.enable","params":{}}"#)?;
-    let disable_native_gp_js = r#"(() => {
-        try {
+    let init_shim_js = format!(
+        r#"(() => {{
+        if (window.__victrShimInstalled) return;
+        window.__victrShimInstalled = true;
+        try {{
             const empty = () => [];
-            Object.defineProperty(Navigator.prototype, 'getGamepads', { value: empty, configurable: true });
-            if ('webkitGetGamepads' in Navigator.prototype) {
-                Object.defineProperty(Navigator.prototype, 'webkitGetGamepads', { value: empty, configurable: true });
-            }
-        } catch {}
-    })()"#;
+            Object.defineProperty(Navigator.prototype, 'getGamepads', {{ value: empty, configurable: true }});
+            if ('webkitGetGamepads' in Navigator.prototype) {{
+                Object.defineProperty(Navigator.prototype, 'webkitGetGamepads', {{ value: empty, configurable: true }});
+            }}
+        }} catch {{}}
+
+        // Master volume & mute shim for both HTMLMediaElement (<audio>/<video>/new Audio())
+        // and Web Audio API (AudioContext / webkitAudioContext) so TV Volume, Mute, Power,
+        // and PiP A<->B audio mix control every web channel smoothly in real time.
+        let masterVol = {init_vol:.4};
+        const mediaEls = new Set();
+        const gainNodes = new Set();
+
+        const volDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume');
+        const mutedDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+
+        const applyMedia = (el) => {{
+            if (!el) return;
+            mediaEls.add(el);
+            try {{
+                const origV = typeof el.__victrOrigVol === 'number'
+                    ? el.__victrOrigVol
+                    : (volDesc && volDesc.get ? volDesc.get.call(el) : 1.0);
+                const origM = typeof el.__victrOrigMuted === 'boolean'
+                    ? el.__victrOrigMuted
+                    : (mutedDesc && mutedDesc.get ? mutedDesc.get.call(el) : false);
+                if (volDesc && volDesc.set) {{
+                    volDesc.set.call(el, Math.max(0, Math.min(1, origV * masterVol)));
+                }}
+                if (mutedDesc && mutedDesc.set) {{
+                    mutedDesc.set.call(el, origM || masterVol <= 0.001);
+                }}
+            }} catch {{}}
+        }};
+
+        if (volDesc && volDesc.get && volDesc.set) {{
+            try {{
+                Object.defineProperty(HTMLMediaElement.prototype, 'volume', {{
+                    configurable: true,
+                    get() {{
+                        return typeof this.__victrOrigVol === 'number'
+                            ? this.__victrOrigVol
+                            : volDesc.get.call(this);
+                    }},
+                    set(v) {{
+                        const n = Math.max(0, Math.min(1, Number(v)));
+                        if (!Number.isNaN(n)) {{
+                            this.__victrOrigVol = n;
+                            mediaEls.add(this);
+                            volDesc.set.call(this, Math.max(0, Math.min(1, n * masterVol)));
+                        }}
+                    }}
+                }});
+            }} catch {{}}
+        }}
+        if (mutedDesc && mutedDesc.get && mutedDesc.set) {{
+            try {{
+                Object.defineProperty(HTMLMediaElement.prototype, 'muted', {{
+                    configurable: true,
+                    get() {{
+                        return typeof this.__victrOrigMuted === 'boolean'
+                            ? this.__victrOrigMuted
+                            : mutedDesc.get.call(this);
+                    }},
+                    set(m) {{
+                        this.__victrOrigMuted = !!m;
+                        mediaEls.add(this);
+                        mutedDesc.set.call(this, !!m || masterVol <= 0.001);
+                    }}
+                }});
+            }} catch {{}}
+        }}
+
+        const origPlay = HTMLMediaElement.prototype.play;
+        if (origPlay) {{
+            HTMLMediaElement.prototype.play = function() {{
+                applyMedia(this);
+                return origPlay.apply(this, arguments);
+            }};
+        }}
+        const OrigAudio = window.Audio;
+        if (OrigAudio) {{
+            const WrappedAudio = function(src) {{
+                const el = src === undefined ? new OrigAudio() : new OrigAudio(src);
+                applyMedia(el);
+                return el;
+            }};
+            WrappedAudio.prototype = OrigAudio.prototype;
+            try {{ window.Audio = WrappedAudio; }} catch {{}}
+        }}
+
+        const origConnect = typeof AudioNode !== 'undefined' && AudioNode.prototype.connect;
+        if (origConnect) {{
+            AudioNode.prototype.connect = function(dest) {{
+                try {{
+                    if (dest && dest.context && dest === dest.context.destination && this !== dest.context.__victrMasterGain) {{
+                        const ctx = dest.context;
+                        if (!ctx.__victrMasterGain) {{
+                            const g = ctx.createGain();
+                            g.gain.value = masterVol;
+                            origConnect.call(g, ctx.destination);
+                            ctx.__victrMasterGain = g;
+                            gainNodes.add(g);
+                        }}
+                        const rest = Array.prototype.slice.call(arguments, 1);
+                        return origConnect.apply(this, [ctx.__victrMasterGain].concat(rest));
+                    }}
+                }} catch {{}}
+                return origConnect.apply(this, arguments);
+            }};
+        }}
+
+        window.__victrSetVolume = (v) => {{
+            const n = Math.max(0, Math.min(1, Number(v)));
+            if (Number.isNaN(n)) return;
+            masterVol = n;
+            try {{
+                document.querySelectorAll('audio,video').forEach(applyMedia);
+            }} catch {{}}
+            mediaEls.forEach((el) => {{
+                if (mediaEls.size > 96 && !el.isConnected && el.paused && el.ended) {{
+                    mediaEls.delete(el);
+                    return;
+                }}
+                applyMedia(el);
+            }});
+            gainNodes.forEach((g) => {{
+                try {{
+                    const t = g.context && typeof g.context.currentTime === 'number' ? g.context.currentTime : 0;
+                    if (g.gain && g.gain.setTargetAtTime) {{
+                        g.gain.setTargetAtTime(masterVol, t, 0.015);
+                    }} else if (g.gain) {{
+                        g.gain.value = masterVol;
+                    }}
+                }} catch {{}}
+            }});
+            try {{
+                for (let i = 0; i < window.frames.length; i++) {{
+                    try {{ window.frames[i].__victrSetVolume && window.frames[i].__victrSetVolume(masterVol); }} catch {{}}
+                }}
+            }} catch {{}}
+        }};
+    }})()"#,
+        init_vol = initial_volume.clamp(0.0, 1.0)
+    );
     let add_script_msg = serde_json::json!({
         "id": 3,
         "method": "Page.addScriptToEvaluateOnNewDocument",
-        "params": { "source": disable_native_gp_js }
+        "params": { "source": init_shim_js }
     });
     ws.send_text(&add_script_msg.to_string())?;
     ws.send_text(
         r#"{"id":4,"method":"Page.startScreencast","params":{"format":"jpeg","quality":88,"maxWidth":640,"maxHeight":480,"everyNthFrame":1}}"#,
     )?;
+    let nav_msg = serde_json::json!({
+        "id": 5,
+        "method": "Page.navigate",
+        "params": { "url": target_url }
+    });
+    ws.send_text(&nav_msg.to_string())?;
 
     let mut next_id: u64 = 10;
     let mut prev_gp_keys: u16 = 0;
     let mut focused_canvas = false;
+    let mut cur_vol: f32 = initial_volume.clamp(0.0, 1.0);
+    let mut last_sent_vol: f32 = cur_vol;
+
+    let send_cdp_volume = |ws: &mut WsConn, next_id: &mut u64, vol: f32| {
+        let msg = serde_json::json!({
+            "id": *next_id,
+            "method": "Runtime.evaluate",
+            "params": { "expression": format!("window.__victrSetVolume && window.__victrSetVolume({:.4});", vol.clamp(0.0, 1.0)) }
+        });
+        *next_id += 1;
+        let _ = ws.send_text(&msg.to_string());
+    };
 
     let send_cdp_key = |ws: &mut WsConn, next_id: &mut u64, down: bool, key: &str, code: &str, vk: i32, text: Option<&str>| {
         let mut params = serde_json::json!({
@@ -710,7 +876,10 @@ fn run_web_channel(
                         rx: &Receiver<WebInput>,
                         gamepad: &mut LinuxGamepad,
                         prev_gp_keys: &mut u16,
+                        cur_vol: &mut f32,
+                        last_sent_vol: &mut f32,
                         shared: &Arc<Mutex<WebShared>>| {
+        let mut vol_changed = false;
         while let Ok(inp) = rx.try_recv() {
             match inp {
                 WebInput::Key { down, key, code, vk, text } => {
@@ -753,7 +922,17 @@ fn run_web_channel(
                 WebInput::SetGamepad(dev) => {
                     gamepad.set_selected(dev);
                 }
+                WebInput::SetVolume(v) => {
+                    *cur_vol = v.clamp(0.0, 1.0);
+                    vol_changed = true;
+                }
             }
+        }
+        if vol_changed
+            && ((*cur_vol - *last_sent_vol).abs() > 0.004 || (*cur_vol <= 0.001) != (*last_sent_vol <= 0.001))
+        {
+            *last_sent_vol = *cur_vol;
+            send_cdp_volume(ws, next_id, *cur_vol);
         }
         let raw_gp_mask = gamepad.poll_mask();
         if let Some(summary) = gamepad.take_changed_summary() {
@@ -784,13 +963,24 @@ fn run_web_channel(
     };
 
     while !stop.load(Ordering::SeqCst) {
-        drain_inputs(&mut ws, &mut next_id, &rx, &mut gamepad, &mut prev_gp_keys, shared);
+        drain_inputs(
+            &mut ws,
+            &mut next_id,
+            &rx,
+            &mut gamepad,
+            &mut prev_gp_keys,
+            &mut cur_vol,
+            &mut last_sent_vol,
+            shared,
+        );
         match ws.read_text_frame() {
             Ok(Some(msg)) => {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
                 match val.get("method").and_then(|m| m.as_str()) {
                     Some("Page.loadEventFired") => {
                         focus_page(&mut ws, &mut next_id);
+                        send_cdp_volume(&mut ws, &mut next_id, cur_vol);
+                        last_sent_vol = cur_vol;
                         focused_canvas = true;
                     }
                     Some("Page.screencastFrame") => {

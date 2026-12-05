@@ -2906,6 +2906,9 @@ impl CrtApp {
         if let Some(p) = &self.player {
             p.volume((base * main_gain * 100.0) as f64);
         }
+        if let Some(wp) = &self.web_player {
+            wp.set_volume(base * main_gain);
+        }
         if let Some(pp) = &self.pip_player {
             pp.volume((base * pip_gain * 100.0) as f64);
         }
@@ -6198,15 +6201,21 @@ impl CrtApp {
             return;
         }
         if web_channel::is_web_channel_url(&src) {
+            if self.pip_player.is_some() && self.pip_audio_mix < 0.25 {
+                self.pip_audio_mix = 0.5;
+            }
+            let (main_gain, _) = self.pip_audio_gains();
+            let init_vol = if self.muted || !self.s.sound || !self.sim.power_on {
+                0.0
+            } else {
+                self.s.volume * main_gain
+            };
             let gamepad_dev = self.retro.cfg.gamepad_device.clone();
-            self.web_player = Some(WebPlayer::start(&src, self.muted || !self.s.sound, gamepad_dev));
+            self.web_player = Some(WebPlayer::start(&src, init_vol, gamepad_dev));
             self.video_name = web_channel::normalize_web_target_url(&src);
             self.video_frame_no = 0;
             self.s.pattern = Pattern::Video;
             self.reset_trails = true;
-            if self.pip_player.is_some() && self.pip_audio_mix < 0.25 {
-                self.pip_audio_mix = 0.5;
-            }
             self.sync_player_volumes();
             return;
         }
