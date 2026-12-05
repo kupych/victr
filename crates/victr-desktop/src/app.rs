@@ -10067,7 +10067,7 @@ impl CrtApp {
         }
         // Step startup splash screen (RF static -> blue screen -> configured startup destination)
         if self.splash.is_active() {
-            let skip_key = !ctx.egui_wants_keyboard_input()
+            let skip_key = !ctx.text_edit_focused()
                 && !self.save_preset_open
                 && ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
@@ -10149,7 +10149,7 @@ impl CrtApp {
 
         // fullscreen: F11 toggles, Alt+F toggles borderless transparent Floating TV, Esc leaves
         let f11 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11));
-        let alt_f = !ctx.egui_wants_keyboard_input()
+        let alt_f = !ctx.text_edit_focused()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F));
         let esc = (self.fullscreen
             || self.floating_tv
@@ -10160,7 +10160,7 @@ impl CrtApp {
             || self.settings_open
             || self.guide.active)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let ctrl_1 = !ctx.egui_wants_keyboard_input()
+        let ctrl_1 = !ctx.text_edit_focused()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1));
         let ctrl_q = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q));
         if ctrl_q {
@@ -10210,7 +10210,20 @@ impl CrtApp {
             && self.retro_player.as_ref().is_some_and(|rp| rp.shared.lock().unwrap().running);
         let web_playing = !pip_is_big
             && self.web_player.as_ref().is_some_and(|wp| wp.shared.lock().unwrap().running);
-        self.poll_ui_gamepad(retro_playing, web_playing);
+        // Only interactive web game channels (PuzzleScript, PICO-8, itch.io, etc.) need to reserve
+        // game keys (X/Z/WASD/Arrows/Backspace); passive web TV channels like WeatherStar 4000+
+        // keep all single-key TV shortcuts active!
+        let web_url_low = self.video_url.to_ascii_lowercase();
+        let web_game_playing = web_playing
+            && (web_url_low.contains("puzzlescript")
+                || web_url_low.contains("lexaloffle.com/bbs")
+                || web_url_low.contains("pico-8")
+                || web_url_low.contains("pico8")
+                || web_url_low.contains("itch.io")
+                || web_url_low.contains("dos.zone")
+                || web_url_low.contains("js-dos"));
+        let game_keys_active = retro_playing || web_game_playing;
+        self.poll_ui_gamepad(retro_playing, web_game_playing);
         // Keep the OS display/idle daemon (hypridle, GNOME, KDE, macOS, Windows) awake while
         // watching unpaused media, playing a retro/web game, mirroring capture, or actively
         // using a gamepad (since raw `/dev/input/js*` reads don't reset Wayland idle timers).
@@ -10269,7 +10282,7 @@ impl CrtApp {
         }
         self.idle_inhibitor.set_active(want_inhibit);
         if let Some(rp) = &self.retro_player {
-            if !self.guide.active && !ctx.egui_wants_keyboard_input() && !self.save_preset_open {
+            if retro_playing && !self.guide.active && !ctx.text_edit_focused() && !self.save_preset_open {
                 let mask = ctx.input(|i| {
                     let mut m: u32 = 0;
                     if i.key_down(egui::Key::ArrowUp) { m |= retro::BTN_UP; }
@@ -10305,37 +10318,9 @@ impl CrtApp {
                 rp.key_mask.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if let Some(wp) = &self.web_player {
-            if web_playing
-                && !self.guide.active
-                && !ctx.egui_wants_keyboard_input()
-                && !self.save_preset_open
-                && !self.osd.has_pending_digits()
-            {
-                let key_evs: Vec<(bool, egui::Key, bool)> = ctx.input(|i| {
-                    i.events
-                        .iter()
-                        .filter_map(|e| match e {
-                            egui::Event::Key { key, pressed, modifiers, .. }
-                                if !modifiers.ctrl && !modifiers.alt && !modifiers.command =>
-                            {
-                                Some((*pressed, *key, modifiers.shift))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                });
-                for (pressed, key, shift) in key_evs {
-                    if let Some((cdp_key, cdp_code, vk, text)) = egui_key_to_cdp(key, shift) {
-                        wp.send_key(pressed, cdp_key, cdp_code, vk, text);
-                    }
-                }
-            }
-        }
-
-        // TV remote & 90s Cable Guide keyboard controls (when not typing in a text field)
+        // TV remote & 90s Cable Guide keyboard controls (only suppressed while typing in a TextEdit)
         let mut remote_consumed = false;
-        if !ctx.egui_wants_keyboard_input() && !self.save_preset_open {
+        if !ctx.text_edit_focused() && !self.save_preset_open {
             // Live `/` search typing inside the 90s Cable Guide (Grid or Episode/Game Picker)
             if self.guide.active && self.guide.search_active {
                 remote_consumed = true;
@@ -10396,7 +10381,6 @@ impl CrtApp {
             } else {
             // Check `?` (clickable TV Remote / shortcuts), `/` (search in Guide), and `*` (favorite toggle)
             let typed_qmark = !retro_playing
-                && !web_playing
                 && ctx.input_mut(|i| {
                     let mut hit = i.consume_key(egui::Modifiers::SHIFT, egui::Key::Slash)
                         || i.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark);
@@ -10453,23 +10437,20 @@ impl CrtApp {
                 self.toggle_mute();
                 remote_consumed = true;
             }
-            if !retro_playing
-                && !web_playing
+            if !game_keys_active
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Z))
             {
                 self.toggle_crop();
                 remote_consumed = true;
             }
-            if !retro_playing
-                && !web_playing
+            if !game_keys_active
                 && !self.guide.active
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A))
             {
                 self.cycle_audio_track();
                 remote_consumed = true;
             }
-            if !retro_playing
-                && !web_playing
+            if !game_keys_active
                 && !self.guide.active
                 && ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::S)
@@ -10479,33 +10460,31 @@ impl CrtApp {
                 self.cycle_sub_track();
                 remote_consumed = true;
             }
-            // Last Channel (L / Backspace, or Alt+L while gaming)
+            // Last Channel (L / Backspace, or Alt+L while gaming — L works directly on web games too!)
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT, egui::Key::L)
                     || (!retro_playing
-                        && !web_playing
                         && !self.guide.active
-                        && (i.consume_key(egui::Modifiers::NONE, egui::Key::L)
-                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)))
+                        && i.consume_key(egui::Modifiers::NONE, egui::Key::L))
+                    || (!game_keys_active
+                        && !self.guide.active
+                        && i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
             }) {
                 self.jump_last_channel();
                 remote_consumed = true;
             }
-            // Picture-in-Picture (V in TV or Guide, Alt+V anywhere including games)
+            // Picture-in-Picture (V in TV, Guide, or web games; Alt+V anywhere)
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT, egui::Key::V)
-                    || (!retro_playing
-                        && !web_playing
-                        && i.consume_key(egui::Modifiers::NONE, egui::Key::V))
+                    || (!retro_playing && i.consume_key(egui::Modifiers::NONE, egui::Key::V))
             }) {
                 self.toggle_pip();
                 remote_consumed = true;
             }
-            // PiP Audio Mix quick-cycle (Shift+X / Alt+Shift+X) & PiP Swap (X / Alt+X)
+            // PiP Audio Mix quick-cycle (Shift+X / Alt+Shift+X) & PiP Swap (X in TV/Weather, Alt+X in games)
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::X)
                     || (!retro_playing
-                        && !web_playing
                         && !self.guide.active
                         && i.consume_key(egui::Modifiers::SHIFT, egui::Key::X))
             }) {
@@ -10513,19 +10492,17 @@ impl CrtApp {
                 remote_consumed = true;
             } else if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT, egui::Key::X)
-                    || (!retro_playing
-                        && !web_playing
+                    || (!game_keys_active
                         && !self.guide.active
                         && i.consume_key(egui::Modifiers::NONE, egui::Key::X))
             }) {
                 self.swap_pip();
                 remote_consumed = true;
             }
-            // PiP Corner Move (B / Alt+B) & Size Toggle (Shift+B / Alt+Shift+B)
+            // PiP Corner+Size Cycle (B / Alt+B) & Size Toggle (Shift+B / Alt+Shift+B)
             if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::B)
                     || (!retro_playing
-                        && !web_playing
                         && !self.guide.active
                         && i.consume_key(egui::Modifiers::SHIFT, egui::Key::B))
             }) {
@@ -10534,7 +10511,6 @@ impl CrtApp {
             } else if ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::ALT, egui::Key::B)
                     || (!retro_playing
-                        && !web_playing
                         && !self.guide.active
                         && i.consume_key(egui::Modifiers::NONE, egui::Key::B))
             }) {
@@ -10587,7 +10563,7 @@ impl CrtApp {
                         self.open_episode_picker(cur);
                     }
                 }
-                if (!retro_playing && !web_playing || self.guide.active) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+                if (!game_keys_active || self.guide.active) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
                     remote_consumed = true;
                     if let (true, Some((ch_num, idx))) = (self.guide.active, self.guide.picker_selected()) {
                         if let Some((iid, played)) = self
@@ -10752,6 +10728,36 @@ impl CrtApp {
             }
             }
         }
+        // Forward remaining unconsumed keys to the active web channel (AFTER TV shortcuts so
+        // consumed shortcuts like V/B/L/G/M/I/E never leak into PuzzleScript or PICO-8!).
+        if let Some(wp) = &self.web_player {
+            if web_playing
+                && !self.guide.active
+                && !remote_consumed
+                && !ctx.text_edit_focused()
+                && !self.save_preset_open
+                && !self.osd.has_pending_digits()
+            {
+                let key_evs: Vec<(bool, egui::Key, bool)> = ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::Key { key, pressed, modifiers, .. }
+                                if !modifiers.ctrl && !modifiers.alt && !modifiers.command =>
+                            {
+                                Some((*pressed, *key, modifiers.shift))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                });
+                for (pressed, key, shift) in key_evs {
+                    if let Some((cdp_key, cdp_code, vk, text)) = egui_key_to_cdp(key, shift) {
+                        wp.send_key(pressed, cdp_key, cdp_code, vk, text);
+                    }
+                }
+            }
+        }
         // pointer activity: shows the hint, hides the idle pointer in fullscreen
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()) {
             self.last_pointer_move = std::time::Instant::now();
@@ -10776,7 +10782,7 @@ impl CrtApp {
             && self.s.pattern == Pattern::Video
             && !self.guide.active
             && !remote_consumed
-            && !ctx.egui_wants_keyboard_input()
+            && !ctx.text_edit_focused()
             && (self.tv_hovered || (self.fullscreen && !self.sidebar_open))
         {
             let keys: Vec<String> = ctx.input(|i| i.events.iter().filter_map(mpv_key_name).collect());
@@ -11567,6 +11573,13 @@ impl CrtApp {
 
                 let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                 self.tv_hovered = resp.hovered() && !overlay_active;
+                if (resp.clicked() || resp.drag_started()) && !overlay_active {
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                }
 
                 // Visible TV region to the left of the sliding service panel:
                 // the TV smoothly shifts & fits into this rect with zero FBO churn.
