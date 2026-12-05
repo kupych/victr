@@ -527,7 +527,7 @@ pub fn show_skeuomorphic_remote(
                 if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 2.0, y), Vec2::new(pw4, eh)), "rem_swap", "SWAP", KeyRole::Dark, false, "Swap Main & PiP screens + audio focus (X)", &pal) {
                     actions.push(RemoteAction::PipSwap);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 3.0, y), Vec2::new(pw4, eh)), "rem_pos", "POS", KeyRole::Dark, false, "Move PiP corner — Shift+B toggles size (B)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 3.0, y), Vec2::new(pw4, eh)), "rem_pos", "POS", KeyRole::Dark, false, "Cycle PiP corner & size (4 normal, then 4 large) (B)", &pal) {
                     actions.push(RemoteAction::PipMove);
                 }
                 y += eh + 10.0;

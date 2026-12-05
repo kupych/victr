@@ -63,6 +63,19 @@ pub fn next_pip_corner(corner: BadgeCorner) -> BadgeCorner {
     }
 }
 
+/// 8-step PiP position + size cycle:
+/// Cycles all 4 corners at Normal size (`BottomRight → TopRight → TopLeft → BottomLeft`),
+/// then all 4 corners at Large size, then wraps back to `(BottomRight, false)`.
+pub fn next_pip_layout(corner: BadgeCorner, large: bool) -> (BadgeCorner, bool) {
+    let next_corner = next_pip_corner(corner);
+    let next_large = if corner == BadgeCorner::BottomLeft {
+        !large
+    } else {
+        large
+    };
+    (next_corner, next_large)
+}
+
 /// Computes `(main_gain, pip_gain)` in `0.0..=1.0` from a DJ/broadcast crossfader `mix` in `0.0..=1.0`:
 /// - `0.0` = Main only (`1.0, 0.0`)
 /// - `0.25` = Main full + PiP background (`1.0, 0.5`)
@@ -330,6 +343,23 @@ mod tests {
         assert_eq!(c, BadgeCorner::BottomLeft);
         c = next_pip_corner(c);
         assert_eq!(c, BadgeCorner::BottomRight);
+
+        // 8-step layout cycle visits all 4 normal corners, then all 4 large corners, then wraps.
+        let mut state = (BadgeCorner::BottomRight, false);
+        let expected = [
+            (BadgeCorner::TopRight, false),
+            (BadgeCorner::TopLeft, false),
+            (BadgeCorner::BottomLeft, false),
+            (BadgeCorner::BottomRight, true),
+            (BadgeCorner::TopRight, true),
+            (BadgeCorner::TopLeft, true),
+            (BadgeCorner::BottomLeft, true),
+            (BadgeCorner::BottomRight, false),
+        ];
+        for exp in expected {
+            state = next_pip_layout(state.0, state.1);
+            assert_eq!(state, exp);
+        }
     }
 
     #[test]

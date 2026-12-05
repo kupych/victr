@@ -477,6 +477,8 @@ pub struct CrtApp {
     pip_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     pip_frame_no: u64,
     pip_last_ended_item: Option<String>,
+    pip_last_track_osd_seq: u64,
+    pip_previous_channel: Option<u16>,
     pip_consecutive_skips: u8,
     pip_corner: victr_core::badge::BadgeCorner,
     pip_large: bool,
@@ -952,6 +954,8 @@ impl CrtApp {
             pip_image: None,
             pip_frame_no: 0,
             pip_last_ended_item: None,
+            pip_last_track_osd_seq: 0,
+            pip_previous_channel: None,
             pip_consecutive_skips: 0,
             pip_corner: victr_core::badge::BadgeCorner::BottomRight,
             pip_large: false,
@@ -1872,16 +1876,20 @@ impl CrtApp {
             self.badge_images.insert(url, img_opt);
             self.badge_cache_key = None;
         }
-        if self.playing_stinger {
+        if self.playing_stinger && !self.pip_is_big() {
             return None;
         }
-        let ch_badge = self
-            .current_channel
+        let big_ch_num = if self.pip_is_big() {
+            self.pip_watch.as_ref().map(|w| w.channel_number)
+        } else {
+            self.current_channel
+        };
+        let ch_badge = big_ch_num
             .and_then(|n| self.channel_by_number(n))
             .and_then(|ch| ch.badge.clone().map(|b| (b, ch.callsign.clone())));
 
         // Optional authentic 80s/90s MTV bottom-left lower-third track chyron (intro & outro credits)
-        let mtv_chyron = self.active_watch.as_ref().and_then(|w| {
+        let mtv_chyron = self.big_watch().and_then(|w| {
             if w.provider_id != "mtv" {
                 return None;
             }
@@ -2557,6 +2565,43 @@ impl CrtApp {
     }
 
     fn step_episode(&mut self, delta: isize) {
+        if self.pip_is_big() {
+            let Some(w) = self.pip_watch.as_ref() else { return };
+            let ch_num = w.channel_number;
+            let item_id = w.item_id.clone();
+            let source_key = w.source_key.clone();
+            let is_mtv_ch = w.provider_id == "mtv";
+            let Some(ch) = self.channel_by_number(ch_num).cloned() else { return };
+            let target = if delta > 0 {
+                if is_mtv_ch {
+                    if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                        self.mtv.record_play(&source_key, &url, false);
+                    }
+                    let main_url = self
+                        .active_watch
+                        .as_ref()
+                        .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                    self.mtv.take_next_target(&ch, Some(&item_id), main_url.as_deref())
+                } else {
+                    ch.next_after(&item_id)
+                }
+            } else {
+                ch.prev_before(&item_id)
+            };
+            if let Some(t) = target {
+                let is_mtv = t.provider_id == "mtv";
+                self.apply_pip_target(t, false);
+                self.osd.show_action(match (is_mtv, delta > 0) {
+                    (true, true) => "NEXT VIDEO",
+                    (true, false) => "PREV VIDEO",
+                    (false, true) => "NEXT EPISODE",
+                    (false, false) => "PREV EPISODE",
+                });
+            } else {
+                self.osd.show_action(if delta > 0 { "LAST EPISODE" } else { "FIRST EPISODE" });
+            }
+            return;
+        }
         if self.playing_stinger && delta > 0 {
             if let Some(next) = self.pending_after_stinger.take() {
                 self.playing_stinger = false;
@@ -2602,7 +2647,7 @@ impl CrtApp {
     }
 
     fn toggle_current_watched(&mut self) {
-        let Some(w) = self.active_watch.as_ref() else { return };
+        let Some(w) = self.big_watch() else { return };
         let ch_num = w.channel_number;
         let item_id = w.item_id.clone();
         let new_played = !w.marked_played;
@@ -2638,6 +2683,20 @@ impl CrtApp {
             self.osd.show_action(&format!("NO CH {:02}", number));
             return;
         };
+        // When PiP is swapped full-screen, tuning a video channel updates the BIG screen while
+        // keeping the corner channel (e.g. PuzzleScript / SNES) running untouched!
+        if self.pip_is_big() {
+            if Self::channel_supports_pip(&ch) {
+                self.guide.active = false;
+                self.guide.close_picker();
+                self.start_pip_channel(number);
+                return;
+            } else {
+                // Non-video channel (e.g. switching to another game): un-swap and tune Main.
+                self.pip_swapped = false;
+                self.pip_comp_cache = None;
+            }
+        }
         if let ChannelKind::Series { ref episodes, loaded_episodes, .. } = ch.kind {
             if !loaded_episodes {
                 self.ensure_channel_episodes(&ch);
@@ -2691,8 +2750,11 @@ impl CrtApp {
         if nums.is_empty() {
             return;
         }
+        let swapped_big = self.pip_is_big() && !self.guide.active;
         let cur = if self.guide.active {
             Some(1)
+        } else if swapped_big {
+            self.pip_watch.as_ref().map(|w| w.channel_number)
         } else {
             self.pending_tune_channel.or(self.current_channel)
         };
@@ -2700,9 +2762,14 @@ impl CrtApp {
         let len = nums.len() as isize;
         let step = if delta >= 0 { 1isize } else { -1isize };
         let mut next_idx = ((cur_idx as isize + delta) % len + len) as usize % nums.len();
-        // Skip any channel already known to have 0 playable items so surfing never stalls.
+        // Skip empty channels (and non-video channels when surfing the swapped BIG screen).
         for _ in 0..nums.len() {
-            if !Self::is_empty_channel(vis[next_idx]) {
+            let ok = if swapped_big {
+                Self::channel_supports_pip(vis[next_idx])
+            } else {
+                !Self::is_empty_channel(vis[next_idx])
+            };
+            if ok {
                 break;
             }
             next_idx = ((next_idx as isize + step) % len + len) as usize % nums.len();
@@ -2725,16 +2792,39 @@ impl CrtApp {
         self.osd.show_volume(self.s.volume, self.muted);
     }
 
+    fn pip_is_big(&self) -> bool {
+        self.pip_swapped && self.pip_player.is_some()
+    }
+
+    fn big_mpv_player(&self) -> Option<&Player> {
+        if self.pip_is_big() {
+            self.pip_player.as_ref()
+        } else {
+            self.player.as_ref()
+        }
+    }
+
+    fn big_watch(&self) -> Option<&ActiveWatch> {
+        if self.pip_is_big() {
+            self.pip_watch.as_ref()
+        } else {
+            self.active_watch.as_ref()
+        }
+    }
+
     fn toggle_crop(&mut self) {
         self.crop = !self.crop;
         if let Some(p) = &self.player {
             p.crop(self.crop);
         }
+        if let Some(pp) = &self.pip_player {
+            pp.crop(self.crop);
+        }
         self.osd.show_action(if self.crop { "4:3 CROP ON" } else { "4:3 CROP OFF" });
     }
 
     fn cycle_audio_track(&mut self) {
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             p.cycle_audio();
         } else {
             self.osd.show_action("AUDIO: N/A");
@@ -2742,7 +2832,7 @@ impl CrtApp {
     }
 
     fn cycle_sub_track(&mut self) {
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             p.cycle_sub();
         } else {
             self.osd.show_action("SUB: N/A");
@@ -2750,6 +2840,23 @@ impl CrtApp {
     }
 
     fn jump_last_channel(&mut self) {
+        if self.pip_is_big() {
+            let cur_pip = self.pip_watch.as_ref().map(|w| w.channel_number);
+            let candidate = self
+                .pip_previous_channel
+                .filter(|&n| Some(n) != cur_pip)
+                .or_else(|| {
+                    self.previous_channel
+                        .filter(|&n| Some(n) != cur_pip)
+                        .filter(|&n| self.channel_by_number(n).is_some_and(Self::channel_supports_pip))
+                });
+            if let Some(prev) = candidate {
+                self.start_pip_channel(prev);
+                return;
+            }
+            self.osd.show_action("NO LAST CH");
+            return;
+        }
         if let Some(prev) = self.previous_channel {
             if self.guide.active || self.current_channel != Some(prev) {
                 self.tune_channel(prev);
@@ -2843,10 +2950,19 @@ impl CrtApp {
 
     fn apply_pip_target(&mut self, target: TuneTarget, show_osd: bool) {
         let was_active = self.pip_player.is_some();
+        if let Some(prev_ch) = self.pip_watch.as_ref().map(|w| w.channel_number) {
+            if prev_ch > 1 && prev_ch != target.channel_number {
+                self.pip_previous_channel = Some(prev_ch);
+            }
+        }
+        if self.pip_is_big() {
+            self.stop_vcr_shuttle_silent();
+        }
         self.pip_player = None;
         self.pip_image = None;
         self.pip_frame_no = 0;
         self.pip_last_ended_item = None;
+        self.pip_last_track_osd_seq = 0;
         self.pip_comp_cache = None;
         // On fresh PiP activation, default to Both (0.5) over games/web/retro so MTV plays
         // alongside PuzzleScript/SNES, or Main only (0.0) over another video channel.
@@ -2902,7 +3018,17 @@ impl CrtApp {
         });
         self.sync_player_volumes();
         if show_osd {
-            self.osd.show_action(&format!("PIP: CH {:02} {}", target.channel_number, target.callsign));
+            if self.pip_swapped {
+                self.osd.show_channel(
+                    target.channel_number,
+                    &target.callsign,
+                    &target.item.short_label(),
+                    self.s.mono,
+                );
+            } else {
+                self.osd
+                    .show_action(&format!("PIP: CH {:02} {}", target.channel_number, target.callsign));
+            }
         }
     }
 
@@ -2971,6 +3097,7 @@ impl CrtApp {
             self.toggle_pip();
             return;
         }
+        self.stop_vcr_shuttle_silent();
         self.pip_swapped = !self.pip_swapped;
         // Mirror the Main ↔ PiP crossfader so audio follows whichever screen becomes BIG
         // (0.0 Main <-> 1.0 PiP, while 0.5 Both stays 0.5 Both!).
@@ -2992,14 +3119,17 @@ impl CrtApp {
     }
 
     fn cycle_pip_corner(&mut self) {
-        self.pip_corner = victr_core::pip::next_pip_corner(self.pip_corner);
+        let (next_corner, next_large) = victr_core::pip::next_pip_layout(self.pip_corner, self.pip_large);
+        self.pip_corner = next_corner;
+        self.pip_large = next_large;
         self.pip_comp_cache = None;
+        let sz = if self.pip_large { " (LARGE)" } else { "" };
         if self.pip_player.is_some() {
             self.osd
-                .show_action(&format!("PIP: {}", self.pip_corner.label().to_uppercase()));
+                .show_action(&format!("PIP: {}{}", self.pip_corner.label().to_uppercase(), sz));
         } else {
             self.osd
-                .show_action(&format!("PIP POS: {}", self.pip_corner.label().to_uppercase()));
+                .show_action(&format!("PIP POS: {}{}", self.pip_corner.label().to_uppercase(), sz));
         }
     }
 
@@ -3015,8 +3145,8 @@ impl CrtApp {
             self.osd.show_channel(1, "GUIDE", "", self.s.mono);
             return;
         }
-        if let Some(w) = &self.active_watch {
-            let sub = if let Some(p) = &self.player {
+        if let Some(w) = self.big_watch().cloned() {
+            let sub = if let Some(p) = self.big_mpv_player() {
                 let sh = p.shared.lock().unwrap();
                 if sh.duration > 1.0 {
                     format!("{} ({}/{})", w.title, hms(sh.pos), hms(sh.duration))
@@ -3032,7 +3162,7 @@ impl CrtApp {
         } else {
             self.osd.show_action("VIDEO INPUT");
         }
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             let (dur, paused) = {
                 let sh = p.shared.lock().unwrap();
                 (sh.duration, sh.paused)
@@ -6117,6 +6247,9 @@ impl CrtApp {
             if let Some(p) = &self.player {
                 p.set_shuttle(0.0);
             }
+            if let Some(pp) = &self.pip_player {
+                pp.set_shuttle(0.0);
+            }
         }
     }
 
@@ -6143,7 +6276,7 @@ impl CrtApp {
     }
 
     fn show_video_progress_osd(&mut self, label: &str, override_pos: Option<f64>) {
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             let (pos, dur) = {
                 let sh = p.shared.lock().unwrap();
                 (sh.pos, sh.duration)
@@ -6158,7 +6291,7 @@ impl CrtApp {
         self.vcr_shuttle_speed = speed;
         self.sim.set_vcr_shuttle(speed);
         let lbl = Self::vcr_shuttle_label(speed);
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             p.set_shuttle(speed as f64);
             if speed > 0.1 {
                 if speed > 8.5 {
@@ -6178,7 +6311,7 @@ impl CrtApp {
     }
 
     fn cycle_vcr_shuttle(&mut self, dir: f32) {
-        if self.player.is_none() {
+        if self.big_mpv_player().is_none() {
             return;
         }
         let s = self.vcr_shuttle_speed;
@@ -6206,7 +6339,7 @@ impl CrtApp {
 
     fn seek_video_rel(&mut self, delta: f64) {
         self.stop_vcr_shuttle_silent();
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             let cur_pos = p.shared.lock().unwrap().pos;
             p.seek(delta);
             self.sim.trigger_seek_shuttle(delta as f32);
@@ -6223,7 +6356,7 @@ impl CrtApp {
 
     fn seek_video_abs(&mut self, target: f64, prev_pos: f64) {
         self.stop_vcr_shuttle_silent();
-        if let Some(p) = &self.player {
+        if let Some(p) = self.big_mpv_player() {
             let delta = target - prev_pos;
             p.seek_abs(target);
             self.sim.trigger_seek_shuttle(if delta.abs() < 0.25 { 5.0 } else { delta as f32 });
@@ -8343,7 +8476,7 @@ impl CrtApp {
                     self.toggle_favorite_channel(&ch);
                 }
             }
-        } else if let Some(w) = self.active_watch.clone() {
+        } else if let Some(w) = self.big_watch().cloned() {
             if !w.item_id.is_empty() {
                 self.toggle_favorite_item(&w.item_id, &w.title);
             } else if let Some(ch) = self.channel_by_number(w.channel_number).cloned() {
@@ -8939,13 +9072,18 @@ impl CrtApp {
             RemoteAction::VcrPlayPause => {
                 if self.vcr_shuttle_speed != 0.0 {
                     self.set_vcr_shuttle(0.0);
-                } else if let Some(p) = &self.player {
+                } else if let Some(p) = self.big_mpv_player() {
                     p.toggle_pause();
                 }
             }
             RemoteAction::VcrFastForward => self.cycle_vcr_shuttle(1.0),
             RemoteAction::Restart => {
-                if let Some(p) = &self.player {
+                let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                     p.seek_abs(0.0);
                     self.osd.show_action("RESTART 0:00");
                 }
@@ -8953,7 +9091,7 @@ impl CrtApp {
             RemoteAction::PrevEpisode => self.step_episode(-1),
             RemoteAction::NextEpisode => self.step_episode(1),
             RemoteAction::ToggleSeen => {
-                if self.active_watch.is_some() {
+                if self.big_watch().is_some() {
                     self.toggle_current_watched();
                 }
             }
@@ -9289,7 +9427,7 @@ impl CrtApp {
                     {
                         if self.vcr_shuttle_speed != 0.0 {
                             self.set_vcr_shuttle(0.0);
-                        } else if let Some(p) = &self.player {
+                        } else if let Some(p) = self.big_mpv_player() {
                             p.toggle_pause();
                         }
                     }
@@ -9305,7 +9443,12 @@ impl CrtApp {
                         .on_hover_text("Restart from beginning / Retry stream (R)")
                         .clicked()
                     {
-                        if let Some(p) = &self.player {
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.seek_abs(0.0);
                             self.osd.show_action("RESTART 0:00");
                         }
@@ -9331,7 +9474,7 @@ impl CrtApp {
                         .on_hover_text("Toggle watched status (W)")
                         .clicked()
                     {
-                        if self.active_watch.is_some() {
+                        if self.big_watch().is_some() {
                             self.toggle_current_watched();
                         }
                     }
@@ -9379,7 +9522,7 @@ impl CrtApp {
                     }
                     if ui
                         .add_sized([51.0, 22.0], egui::Button::new(RichText::new("POS").small()))
-                        .on_hover_text("Move PiP corner — Shift+B toggles size (B / Alt+B)")
+                        .on_hover_text("Cycle PiP corner & size (4 normal, then 4 large) (B / Alt+B)")
                         .clicked()
                     {
                         self.cycle_pip_corner();
@@ -9456,7 +9599,7 @@ impl CrtApp {
             "STANDBY".to_string()
         } else if self.guide.active {
             "CH 01 · PREVUE GUIDE".to_string()
-        } else if let Some(w) = &self.active_watch {
+        } else if let Some(w) = self.big_watch() {
             if w.title.is_empty() {
                 format!("CH {:02} · {}", w.channel_number, w.callsign)
             } else {
@@ -10045,13 +10188,19 @@ impl CrtApp {
             self.pixel_perfect_req = true;
         }
 
-        let retro_playing = self.retro_player.as_ref().is_some_and(|rp| rp.shared.lock().unwrap().running);
-        let web_playing = self.web_player.as_ref().is_some_and(|wp| wp.shared.lock().unwrap().running);
+        let pip_is_big = self.pip_is_big();
+        let retro_playing = !pip_is_big
+            && self.retro_player.as_ref().is_some_and(|rp| rp.shared.lock().unwrap().running);
+        let web_playing = !pip_is_big
+            && self.web_player.as_ref().is_some_and(|wp| wp.shared.lock().unwrap().running);
         self.poll_ui_gamepad(retro_playing, web_playing);
         // Keep the OS display/idle daemon (hypridle, GNOME, KDE, macOS, Windows) awake while
         // watching unpaused media, playing a retro/web game, mirroring capture, or actively
         // using a gamepad (since raw `/dev/input/js*` reads don't reset Wayland idle timers).
         let video_active = self.player.as_ref().is_some_and(|p| {
+            let sh = p.shared.lock().unwrap();
+            sh.running && !sh.paused && !sh.ended
+        }) || self.pip_player.as_ref().is_some_and(|p| {
             let sh = p.shared.lock().unwrap();
             sh.running && !sh.paused && !sh.ended
         });
@@ -10606,7 +10755,7 @@ impl CrtApp {
 
         // the person's mpv key bindings work while the pointer is over the TV (paused while browsing Guide)
         // Plus automatic VHS RW/FF helical-scan effects on seek keys and Shift+Left/Right (or , / .) shuttle!
-        if self.player.is_some()
+        if self.big_mpv_player().is_some()
             && self.s.pattern == Pattern::Video
             && !self.guide.active
             && !remote_consumed
@@ -10626,8 +10775,13 @@ impl CrtApp {
                         self.set_vcr_shuttle(0.0);
                     }
                     "SPACE" => {
-                        let will_pause = self.player.as_ref().is_some_and(|p| !p.shared.lock().unwrap().paused);
-                        if let Some(p) = &self.player {
+                        let will_pause = self.big_mpv_player().is_some_and(|p| !p.shared.lock().unwrap().paused);
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                         let lbl = if will_pause { "PAUSE ||" } else { "PLAY >" };
@@ -10636,8 +10790,13 @@ impl CrtApp {
                     }
                     "LEFT" => {
                         self.stop_vcr_shuttle_silent();
-                        let cur_pos = self.player.as_ref().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
-                        if let Some(p) = &self.player {
+                        let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                         self.sim.trigger_seek_shuttle(-5.0);
@@ -10646,8 +10805,13 @@ impl CrtApp {
                     }
                     "RIGHT" => {
                         self.stop_vcr_shuttle_silent();
-                        let cur_pos = self.player.as_ref().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
-                        if let Some(p) = &self.player {
+                        let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                         self.sim.trigger_seek_shuttle(5.0);
@@ -10656,8 +10820,13 @@ impl CrtApp {
                     }
                     "DOWN" => {
                         self.stop_vcr_shuttle_silent();
-                        let cur_pos = self.player.as_ref().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
-                        if let Some(p) = &self.player {
+                        let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                         self.sim.trigger_seek_shuttle(-60.0);
@@ -10666,8 +10835,13 @@ impl CrtApp {
                     }
                     "UP" => {
                         self.stop_vcr_shuttle_silent();
-                        let cur_pos = self.player.as_ref().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
-                        if let Some(p) = &self.player {
+                        let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                         self.sim.trigger_seek_shuttle(60.0);
@@ -10675,7 +10849,12 @@ impl CrtApp {
                         self.show_video_progress_osd("FF >>>", Some(cur_pos + 60.0));
                     }
                     _ => {
-                        if let Some(p) = &self.player {
+                        let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                             p.key(&k);
                         }
                     }
@@ -10689,7 +10868,12 @@ impl CrtApp {
             let spd = self.vcr_shuttle_speed;
             let lbl = Self::vcr_shuttle_label(spd);
             let mut live_osd: Option<(f64, f64)> = None;
-            if let Some(p) = &self.player {
+            let big_p = if self.pip_swapped && self.pip_player.is_some() {
+                self.pip_player.as_ref()
+            } else {
+                self.player.as_ref()
+            };
+            if let Some(p) = big_p {
                 let (pos, dur, ended, running, seeking) = {
                     let sh = p.shared.lock().unwrap();
                     (sh.pos, sh.duration, sh.ended, sh.running, sh.seeking)
@@ -10945,7 +11129,7 @@ impl CrtApp {
         // music video URL, and seamlessly advance to the next video/episode on EOF.
         let mut pip_next_target: Option<TuneTarget> = None;
         if let Some(pp) = &self.pip_player {
-            let (ended, pos, paused) = {
+            let (ended, pos, paused, track_osd) = {
                 let sh = pp.shared.lock().unwrap();
                 if sh.frame_no != self.pip_frame_no {
                     self.pip_frame_no = sh.frame_no;
@@ -10954,8 +11138,17 @@ impl CrtApp {
                         self.pip_image = Some((self.image_counter, f.clone()));
                     }
                 }
-                (sh.ended, sh.pos, sh.paused)
+                let t_osd = if sh.track_osd_seq != self.pip_last_track_osd_seq && !sh.track_osd.is_empty() {
+                    self.pip_last_track_osd_seq = sh.track_osd_seq;
+                    Some(sh.track_osd.clone())
+                } else {
+                    None
+                };
+                (sh.ended, sh.pos, sh.paused, t_osd)
             };
+            if let Some(lbl) = track_osd {
+                self.osd.show_action(&lbl);
+            }
             if let Some(w) = self.pip_watch.as_mut() {
                 w.last_pos = pos;
                 w.last_paused = paused;
@@ -11783,7 +11976,7 @@ impl CrtApp {
                         if self.s.pattern != Pattern::Video {
                             fi.u.pattern = Pattern::Image.id();
                         }
-                        fi.badge = if !self.pip_swapped && self.s.pattern == Pattern::Video {
+                        fi.badge = if self.s.pattern == Pattern::Video || self.pip_swapped {
                             self.current_active_badge()
                         } else {
                             None
