@@ -3157,13 +3157,19 @@ fn run_core_loop(
     let _tls_guard = TlsGuard;
 
     unsafe {
+        // Canonical RetroArch / libretro lifecycle order:
+        // 1) `retro_set_environment` first (so `retro_init` can query dirs/options/logging)
+        // 2) `retro_init` next (cores like Mesen allocate their internal video/audio/input
+        //    handlers inside `retro_init`, so calling `retro_set_video_refresh` before
+        //    `retro_init` dereferences a null pointer!)
+        // 3) Video, audio, and input callbacks before `retro_load_game`.
         f_set_env(cb_environment);
+        f_init();
         f_set_vid(cb_video_refresh);
         f_set_as(cb_audio_sample);
         f_set_ab(cb_audio_batch);
         f_set_ip(cb_input_poll);
         f_set_is(cb_input_state);
-        f_init();
     }
 
     let mut sys_info = RetroSystemInfo {
@@ -3720,5 +3726,50 @@ mod tests {
         assert_eq!(BTN_R3, 1 << 15);
         assert_eq!(BTN_GUIDE, 1 << 16);
         assert_eq!(BTN_GUIDE & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn mesen_nes_core_boots_synthetic_rom_without_crashing() {
+        let cores = discover_cores("");
+        let Some(mesen) = cores.iter().find(|c| c.name.eq_ignore_ascii_case("mesen")) else {
+            return; // skip cleanly on machines without mesen_libretro installed
+        };
+        let rom_path = std::env::temp_dir().join(format!("victr_mesen_smoke_{}.nes", std::process::id()));
+        // Minimal valid iNES 1.0 NROM-128 ROM: 16B header + 16KB PRG (JMP $8000 loop) + 8KB CHR.
+        let mut rom = Vec::with_capacity(16 + 16384 + 8192);
+        rom.extend_from_slice(b"NES\x1a\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        let mut prg = vec![0u8; 16384];
+        prg[0..3].copy_from_slice(&[0x4C, 0x00, 0x80]); // JMP $8000
+        prg[0x3FFC..0x3FFE].copy_from_slice(&[0x00, 0x80]); // Reset vector -> $8000
+        rom.extend_from_slice(&prg);
+        rom.extend_from_slice(&vec![0u8; 8192]);
+        std::fs::write(&rom_path, &rom).unwrap();
+
+        let player = RetroPlayer::start(
+            mesen.path.clone(),
+            rom_path.clone(),
+            None,
+            String::new(),
+            HashMap::new(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_frame = false;
+        while Instant::now() < deadline {
+            let sh = player.shared.lock().unwrap();
+            if sh.frame_no > 0 {
+                let f = sh.frame.as_ref().unwrap();
+                assert_eq!((f.0, f.1), (256, 240));
+                got_frame = true;
+                break;
+            }
+            if !sh.running {
+                panic!("Mesen stopped unexpectedly: {}", sh.status);
+            }
+            drop(sh);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(player);
+        let _ = std::fs::remove_file(&rom_path);
+        assert!(got_frame, "Mesen should produce a 256x240 video frame");
     }
 }
