@@ -2567,9 +2567,23 @@ impl CrtApp {
         let Some(w) = self.active_watch.as_ref() else { return };
         let ch_num = w.channel_number;
         let item_id = w.item_id.clone();
+        let source_key = w.source_key.clone();
+        let is_mtv_ch = w.provider_id == "mtv";
         let Some(ch) = self.channel_by_number(ch_num).cloned() else { return };
         let target = if delta > 0 {
-            ch.next_after(&item_id)
+            if is_mtv_ch {
+                // Stamp the skipped track so it goes to the back of the shuffle-bag rotation.
+                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.mtv.record_play(&source_key, &url, false);
+                }
+                let pip_url = self
+                    .pip_watch
+                    .as_ref()
+                    .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                self.mtv.take_next_target(&ch, Some(&item_id), pip_url.as_deref())
+            } else {
+                ch.next_after(&item_id)
+            }
         } else {
             ch.prev_before(&item_id)
         };
@@ -2647,7 +2661,16 @@ impl CrtApp {
             }
         }
         let now_unix = chrono::Utc::now().timestamp();
-        let Some(target) = ch.resolve_now(now_unix) else {
+        let resolved = if ch.provider_id == "mtv" {
+            let pip_url = self
+                .pip_watch
+                .as_ref()
+                .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+            self.mtv.take_next_target(&ch, None, pip_url.as_deref())
+        } else {
+            ch.resolve_now(now_unix)
+        };
+        let Some(target) = resolved else {
             self.pending_tune_channel = None;
             self.pending_tune_key = None;
             self.pending_surf_delta = None;
@@ -2795,7 +2818,16 @@ impl CrtApp {
         }
         self.ensure_channel_episodes(&ch);
         let now_unix = chrono::Utc::now().timestamp();
-        let Some(target) = ch.resolve_now(now_unix) else {
+        let resolved = if ch.provider_id == "mtv" {
+            let main_url = self
+                .active_watch
+                .as_ref()
+                .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+            self.mtv.take_next_target(&ch, None, main_url.as_deref())
+        } else {
+            ch.resolve_now(now_unix)
+        };
+        let Some(target) = resolved else {
             self.osd.show_action(&format!("PIP: CH {:02} LOADING", ch_num));
             return;
         };
@@ -5329,8 +5361,10 @@ impl CrtApp {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.mtv_draft.live_clock, "24/7 Live clock")
-                                .on_hover_text("Drop into the channel mid-video like real cable MTV; uncheck to start videos from 0:00");
+                            ui.checkbox(&mut self.mtv_draft.auto_drip, "Auto-drip new videos")
+                                .on_hover_text("Silently discover and add 1-2 fresh matching music videos into the .m3u every few songs so the channel stays alive");
+                            ui.checkbox(&mut self.mtv_draft.drop_in_mid_song, "Drop in mid-song")
+                                .on_hover_text("Start partway into the first song on tune-in like channel-surfing live cable; off (default) starts cleanly at 0:00");
                             ui.checkbox(&mut self.mtv_draft.show_chyron, "MTV lower-third credits")
                                 .on_hover_text("Burn classic 80s/90s Artist & Song credits at the start and end of each video");
                             let can_build = !self.mtv.busy
@@ -5369,6 +5403,7 @@ impl CrtApp {
                             ui.separator();
                             let specs_snap = self.mtv.cfg.channels.clone();
                             let mut rebuild_id: Option<String> = None;
+                            let mut drip_id: Option<String> = None;
                             let mut remove_id: Option<String> = None;
                             let mut toggle_id: Option<(String, bool)> = None;
                             for spec in &specs_snap {
@@ -5380,6 +5415,14 @@ impl CrtApp {
                                     }
                                     ui.label(RichText::new(&spec.name).small().strong());
                                     ui.label(RichText::new(format!("({n_vids} videos)")).small().weak());
+                                    if spec.playlist_url.trim().is_empty()
+                                        && ui
+                                            .small_button("+ Drip")
+                                            .on_hover_text("Discover & append 2 fresh matching music videos into this channel right now")
+                                            .clicked()
+                                    {
+                                        drip_id = Some(spec.id.clone());
+                                    }
                                     if ui
                                         .add_enabled(!self.mtv.busy, egui::Button::new("Rebuild").small())
                                         .on_hover_text("Re-run track discovery & YouTube sourcing into the .m3u file")
@@ -5416,6 +5459,9 @@ impl CrtApp {
                             }
                             if let Some(id) = rebuild_id {
                                 self.mtv.rebuild_by_id(&id);
+                            }
+                            if let Some(id) = drip_id {
+                                self.mtv.drip_now_by_id(&id);
                             }
                             if let Some(id) = remove_id {
                                 self.mtv.remove_by_id(&id);
@@ -10764,19 +10810,38 @@ impl CrtApp {
             if rebuild_after_tick {
                 self.rebuild_lineup();
             }
-            // Pre-resolve the next MTV music video's direct CDN stream URL in the background
-            // once the current video has played for 5 seconds so transitions cut cleanly to black
-            // and open in ~200ms without waiting on yt-dlp.
+            // Stamp MTV play history after 8s dwell (and trigger background drip-feed discovery)
+            if let Some((source_key, item_id)) = self.active_watch.as_mut().and_then(|w| {
+                if w.provider_id == "mtv" && !w.reported_start && w.dwell_secs >= 8.0 {
+                    w.reported_start = true;
+                    Some((w.source_key.clone(), w.item_id.clone()))
+                } else {
+                    None
+                }
+            }) {
+                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.mtv.record_play(&source_key, &url, true);
+                }
+            }
+            // Pre-resolve the exact queued next MTV music video's direct CDN stream URL in the
+            // background once the current video has played for 5 seconds so transitions cut cleanly
+            // to black and open in ~200ms without waiting on yt-dlp.
             if let Some((ch_num, item_id)) = self.active_watch.as_ref().and_then(|w| {
                 (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
                     .then(|| (w.channel_number, w.item_id.clone()))
             }) {
-                if let Some(next_url) = self
-                    .channel_by_number(ch_num)
-                    .and_then(|ch| ch.next_after(&item_id))
-                    .map(|t| t.stream_url)
-                {
-                    self.mtv.prefetch_stream_url(&next_url);
+                if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                    let pip_url = self
+                        .pip_watch
+                        .as_ref()
+                        .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                    if let Some(next_url) = self
+                        .mtv
+                        .peek_or_queue_next(&ch, Some(&item_id), pip_url.as_deref())
+                        .map(|t| t.stream_url)
+                    {
+                        self.mtv.prefetch_stream_url(&next_url);
+                    }
                 }
             }
             if self.playing_stinger {
@@ -10799,12 +10864,25 @@ impl CrtApp {
                         if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                             let ch_num = w.channel_number;
                             let item_id = w.item_id.clone();
+                            let source_key = w.source_key.clone();
+                            let is_mtv = w.provider_id == "mtv";
                             self.last_ended_item = Some(item_id.clone());
                             if is_mtv_dead_video {
                                 self.mtv_consecutive_skips = self.mtv_consecutive_skips.saturating_add(1);
+                                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                                    self.mtv.record_play(&source_key, &url, false);
+                                }
                             }
-                            if let Some(ch) = self.channel_by_number(ch_num) {
-                                auto_next_target = ch.next_after(&item_id);
+                            if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                                if is_mtv {
+                                    let pip_url = self
+                                        .pip_watch
+                                        .as_ref()
+                                        .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                                    auto_next_target = self.mtv.take_next_target(&ch, Some(&item_id), pip_url.as_deref());
+                                } else {
+                                    auto_next_target = ch.next_after(&item_id);
+                                }
                             }
                         }
                     }
@@ -10885,16 +10963,34 @@ impl CrtApp {
                     w.dwell_secs += real_dt;
                 }
             }
+            if let Some((source_key, item_id)) = self.pip_watch.as_mut().and_then(|w| {
+                if w.provider_id == "mtv" && !w.reported_start && w.dwell_secs >= 8.0 {
+                    w.reported_start = true;
+                    Some((w.source_key.clone(), w.item_id.clone()))
+                } else {
+                    None
+                }
+            }) {
+                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.mtv.record_play(&source_key, &url, true);
+                }
+            }
             if let Some((ch_num, item_id)) = self.pip_watch.as_ref().and_then(|w| {
                 (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
                     .then(|| (w.channel_number, w.item_id.clone()))
             }) {
-                if let Some(next_url) = self
-                    .channel_by_number(ch_num)
-                    .and_then(|ch| ch.next_after(&item_id))
-                    .map(|t| t.stream_url)
-                {
-                    self.mtv.prefetch_stream_url(&next_url);
+                if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                    let main_url = self
+                        .active_watch
+                        .as_ref()
+                        .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                    if let Some(next_url) = self
+                        .mtv
+                        .peek_or_queue_next(&ch, Some(&item_id), main_url.as_deref())
+                        .map(|t| t.stream_url)
+                    {
+                        self.mtv.prefetch_stream_url(&next_url);
+                    }
                 }
             }
             if self.pip_frame_no > 0 {
@@ -10909,12 +11005,25 @@ impl CrtApp {
                     if self.pip_last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                         let ch_num = w.channel_number;
                         let item_id = w.item_id.clone();
+                        let source_key = w.source_key.clone();
+                        let is_mtv = w.provider_id == "mtv";
                         self.pip_last_ended_item = Some(item_id.clone());
                         if is_pip_mtv_dead {
                             self.pip_consecutive_skips = self.pip_consecutive_skips.saturating_add(1);
+                            if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                                self.mtv.record_play(&source_key, &url, false);
+                            }
                         }
-                        if let Some(ch) = self.channel_by_number(ch_num) {
-                            pip_next_target = ch.next_after(&item_id);
+                        if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                            if is_mtv {
+                                let main_url = self
+                                    .active_watch
+                                    .as_ref()
+                                    .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                                pip_next_target = self.mtv.take_next_target(&ch, Some(&item_id), main_url.as_deref());
+                            } else {
+                                pip_next_target = ch.next_after(&item_id);
+                            }
                         }
                     }
                 }

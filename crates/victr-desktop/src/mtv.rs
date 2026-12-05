@@ -17,12 +17,14 @@
 //!    `.m3u` instantaneously into a 24/7 broadcast or jukebox `ChannelKind::Block` with an
 //!    authentic 80s/90s MTV bottom-left track chyron and corner network bug.
 
-use crate::provider::{Channel, ChannelKind, MediaItem, make_callsign};
+use crate::provider::{Channel, ChannelKind, MediaItem, TuneTarget, make_callsign};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use victr_core::badge::{BadgeCorner, BadgeStyle, NetworkBadge};
 
 fn default_true() -> bool {
@@ -65,9 +67,16 @@ pub struct MtvChannelSpec {
     /// Path to the generated (or custom) `.m3u` playlist file.
     #[serde(default)]
     pub m3u_path: String,
-    /// `true` = drop in mid-song on a 24/7 cable clock; `false` = start videos at 0:00.
-    #[serde(default = "default_true")]
+    /// Legacy field kept for serde compatibility; see `drop_in_mid_song`.
+    #[serde(default)]
     pub live_clock: bool,
+    /// `true` = drop in mid-song on a 24/7 cable clock; `false` (default) = start videos cleanly at 0:00.
+    #[serde(default)]
+    pub drop_in_mid_song: bool,
+    /// Automatically discover and drip 1-2 fresh matching music videos into this channel's `.m3u`
+    /// in the background while you watch so the rotation stays alive.
+    #[serde(default = "default_true")]
+    pub auto_drip: bool,
     /// Burn classic 80s/90s MTV bottom-left track credits at the start & end of each video.
     #[serde(default = "default_true")]
     pub show_chyron: bool,
@@ -96,7 +105,9 @@ impl Default for MtvChannelSpec {
             track_count: 25,
             playlist_url: String::new(),
             m3u_path: String::new(),
-            live_clock: true,
+            live_clock: false,
+            drop_in_mid_song: false,
+            auto_drip: true,
             show_chyron: true,
             badge_text: "MTV".into(),
             stinger_path: String::new(),
@@ -291,6 +302,217 @@ impl MtvTrack {
 
 pub fn config_path() -> Option<PathBuf> {
     crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv.json")))
+}
+
+pub fn history_path() -> Option<PathBuf> {
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv_history.json")))
+}
+
+/// Persistent play history (`track_history_key(youtube_url)` -> UNIX seconds last played).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MtvHistory {
+    #[serde(default)]
+    pub last_played: HashMap<String, i64>,
+}
+
+pub fn load_history() -> MtvHistory {
+    let Some(path) = history_path() else { return MtvHistory::default() };
+    let Ok(text) = std::fs::read_to_string(&path) else { return MtvHistory::default() };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_history(hist: &MtvHistory) -> Result<(), String> {
+    let Some(path) = history_path() else { return Err("no config dir".into()) };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::to_string_pretty(hist).map_err(|e| e.to_string())?;
+    std::fs::write(&path, body).map_err(|e| e.to_string())
+}
+
+/// Normalizes a YouTube URL (watch?v=, youtu.be/, /shorts/) to a canonical `yt:<id>` key
+/// so play history and deduplication match across URL formats.
+pub fn extract_youtube_id(url: &str) -> Option<String> {
+    let u = url.trim();
+    if let Some(pos) = u.find("v=") {
+        let rest = &u[pos + 2..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        if id.len() >= 8 {
+            return Some(id);
+        }
+    }
+    for prefix in ["youtu.be/", "/shorts/", "/embed/"] {
+        if let Some(pos) = u.find(prefix) {
+            let rest = &u[pos + prefix.len()..];
+            let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            if id.len() >= 8 {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+pub fn track_history_key(url: &str) -> String {
+    if let Some(id) = extract_youtube_id(url) {
+        format!("yt:{id}")
+    } else {
+        url.trim().to_string()
+    }
+}
+
+static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_entropy_u64() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let seq = RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Shuffled least-recently-played ("shuffle-bag") track selector:
+/// - Prioritizes never-played tracks (`last_played == 0`, including freshly dripped-in videos).
+/// - Otherwise selects randomly from the oldest ~35% of `last_played` timestamps (round-robin
+///   dupe reduction without looping in a fixed order).
+/// - Avoids back-to-back tracks from the same artist whenever another artist is in the pool.
+pub fn pick_lively_index(
+    items: &[MediaItem],
+    track_meta: &HashMap<String, MtvTrack>,
+    history: &HashMap<String, i64>,
+    current_item_id: Option<&str>,
+    recent_keys: &[String],
+    exclude_key: Option<&str>,
+    rng_seed: u64,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return Some(0);
+    }
+
+    let current_artist: Option<String> = current_item_id
+        .and_then(|cid| track_meta.get(cid))
+        .map(|t| t.artist.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty());
+
+    let mut candidates: Vec<(usize, i64, bool)> = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        if current_item_id == Some(item.id.as_str()) {
+            continue;
+        }
+        let key = track_history_key(&item.stream_url);
+        if exclude_key.is_some_and(|ex| ex == key) && items.len() > 2 {
+            continue;
+        }
+        let is_recent = recent_keys.iter().any(|r| r == &key);
+        let lp = if is_recent {
+            i64::MAX - 1
+        } else {
+            history.get(&key).copied().unwrap_or(0)
+        };
+        let same_artist = current_artist.as_ref().is_some_and(|ca| {
+            track_meta
+                .get(&item.id)
+                .map(|t| t.artist.trim().to_ascii_lowercase() == *ca)
+                .unwrap_or(false)
+        });
+        candidates.push((idx, lp, same_artist));
+    }
+    if candidates.is_empty() {
+        return Some(0);
+    }
+
+    // 1. Prefer never-played tracks (last_played == 0) first so brand-new & unplayed videos shine.
+    let mut pool: Vec<(usize, bool)> = candidates
+        .iter()
+        .filter(|(_, lp, _)| *lp == 0)
+        .map(|(idx, _, sa)| (*idx, *sa))
+        .collect();
+
+    // 2. Otherwise take the oldest ~35% of last_played timestamps (min 3, max 12) for lively
+    //    shuffled round-robin rotation with minimal repeats.
+    if pool.is_empty() {
+        candidates.sort_by_key(|(_, lp, _)| *lp);
+        let bag_len = ((candidates.len() as f32 * 0.35).ceil() as usize)
+            .clamp(3, 12)
+            .min(candidates.len());
+        pool = candidates
+            .iter()
+            .take(bag_len)
+            .map(|(idx, _, sa)| (*idx, *sa))
+            .collect();
+    }
+
+    // 3. Avoid back-to-back songs by the same artist if any other artist is available in the pool.
+    let diff_artist: Vec<usize> = pool
+        .iter()
+        .filter(|(_, sa)| !*sa)
+        .map(|(idx, _)| *idx)
+        .collect();
+    let final_pool: Vec<usize> = if !diff_artist.is_empty() {
+        diff_artist
+    } else {
+        pool.into_iter().map(|(idx, _)| idx).collect()
+    };
+
+    let pick_i = (rng_seed as usize) % final_pool.len();
+    Some(final_pool[pick_i])
+}
+
+/// Merges freshly dripped tracks into an existing playlist, deduplicating by video ID/URL
+/// and trimming oldest-played entries only if the playlist exceeds `max_tracks`.
+pub fn merge_dripped_tracks(
+    existing: &[MtvTrack],
+    new_tracks: &[MtvTrack],
+    history: &HashMap<String, i64>,
+    max_tracks: usize,
+) -> (Vec<MtvTrack>, usize) {
+    let mut out = existing.to_vec();
+    let mut seen_keys: HashSet<String> = existing.iter().map(|t| track_history_key(&t.youtube_url)).collect();
+    let mut seen_norm: HashSet<String> = existing.iter().map(|t| norm_key(&t.artist, &t.title)).collect();
+    let mut added = 0usize;
+
+    for t in new_tracks {
+        let k = track_history_key(&t.youtube_url);
+        let nk = norm_key(&t.artist, &t.title);
+        if seen_keys.insert(k) && (t.title.is_empty() || seen_norm.insert(nk)) {
+            out.push(t.clone());
+            added += 1;
+        }
+    }
+
+    if out.len() > max_tracks && max_tracks > 0 {
+        let excess = out.len() - max_tracks;
+        let protected_start = out.len().saturating_sub(added);
+        let mut removable: Vec<(usize, i64)> = (0..protected_start)
+            .map(|i| {
+                let lp = history
+                    .get(&track_history_key(&out[i].youtube_url))
+                    .copied()
+                    .unwrap_or(0);
+                // Prefer evicting tracks that have already been played (lp > 0) before unplayed ones
+                let sort_key = if lp > 0 { lp } else { i64::MAX };
+                (i, sort_key)
+            })
+            .collect();
+        removable.sort_by_key(|(_, k)| *k);
+        let drop_set: HashSet<usize> = removable.into_iter().take(excess).map(|(i, _)| i).collect();
+        let mut trimmed = Vec::with_capacity(max_tracks);
+        for (i, t) in out.into_iter().enumerate() {
+            if !drop_set.contains(&i) {
+                trimmed.push(t);
+            }
+        }
+        out = trimmed;
+    }
+
+    (out, added)
 }
 
 pub fn mtv_playlists_dir() -> Option<PathBuf> {
@@ -1329,6 +1551,187 @@ pub fn build_playlist_from_spec(
     Ok((m3u_path, tracks))
 }
 
+/// Lightweight background drip-feed discovery: finds `want_new` (typically 2) brand-new
+/// verified music videos matching `spec` that aren't already in `existing_tracks`.
+fn drip_discover_tracks(spec: &MtvChannelSpec, existing_tracks: &[MtvTrack], want_new: usize) -> Vec<MtvTrack> {
+    let Some(yt_dlp) = find_yt_dlp() else { return Vec::new() };
+    let agent = make_agent();
+    let seed = next_entropy_u64();
+
+    let mut existing_ids: HashSet<String> = existing_tracks
+        .iter()
+        .filter_map(|t| extract_youtube_id(&t.youtube_url))
+        .collect();
+    let mut existing_norm: HashSet<String> = existing_tracks
+        .iter()
+        .map(|t| norm_key(&t.artist, &t.title))
+        .collect();
+
+    let mut pool: Vec<CandidateTrack> = Vec::new();
+    let mut seen: HashSet<String> = existing_norm.clone();
+
+    // Gather artist seeds from both the spec AND existing playlist artists so related-artist hops
+    // keep branching organically into fresh territory over time.
+    let mut artist_seeds: Vec<String> = spec
+        .seed_artists
+        .split([',', '\n', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for t in existing_tracks {
+        let a = t.artist.trim();
+        if !a.is_empty() && !artist_seeds.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+            artist_seeds.push(a.to_string());
+        }
+    }
+
+    // 1. Pick 2 random artists -> query Deezer related artists -> pull top tracks from 3 related neighbors
+    if !artist_seeds.is_empty() {
+        let mut rel_ids: Vec<u64> = Vec::new();
+        let mut seen_aids: HashSet<u64> = HashSet::new();
+        for hop in 0..2usize {
+            let pick = ((seed.wrapping_add((hop as u64).wrapping_mul(31))) as usize) % artist_seeds.len();
+            let q = url_encode(&artist_seeds[pick]);
+            if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search/artist?q={q}&limit=1")) {
+                if let Some(aid) = val
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("id"))
+                    .and_then(|v| v.as_u64())
+                {
+                    if seen_aids.insert(aid) {
+                        if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=15")) {
+                            if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                                deezer_push_tracks(arr, &mut pool, &mut seen);
+                            }
+                        }
+                        if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=15")) {
+                            if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
+                                for r in arr {
+                                    if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
+                                        if seen_aids.insert(rid) {
+                                            rel_ids.push(rid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !rel_ids.is_empty() {
+            let start = (seed as usize) % rel_ids.len();
+            for step in 0..rel_ids.len().min(3) {
+                let rid = rel_ids[(start + step) % rel_ids.len()];
+                if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=10")) {
+                    if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                        deezer_push_tracks(arr, &mut pool, &mut seen);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Genre search at a rotating Deezer offset so deeper catalog tracks surface each drip
+    let genre_q = spec.genre.trim();
+    if !genre_q.is_empty() {
+        let offset = ((seed >> 8) % 5) * 25;
+        let enc = url_encode(genre_q);
+        if let Some(val) = get_json_value(
+            &agent,
+            &format!("https://api.deezer.com/search?q={enc}&index={offset}&limit=30"),
+        ) {
+            if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+                deezer_push_tracks(arr, &mut pool, &mut seen);
+            }
+        }
+    }
+
+    if pool.is_empty() {
+        return Vec::new();
+    }
+
+    // Shuffle fresh candidates with entropy before enriching up to 10 tracks for BPM/Year
+    let mut shuffled: Vec<(u64, CandidateTrack)> = pool
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let h = seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            (h, c)
+        })
+        .collect();
+    shuffled.sort_by_key(|(h, _)| *h);
+    let mut fresh: Vec<CandidateTrack> = shuffled.into_iter().map(|(_, c)| c).take(14).collect();
+
+    let need_detail =
+        spec.bpm_min.is_some() || spec.bpm_max.is_some() || spec.year_min.is_some() || spec.year_max.is_some();
+    if need_detail {
+        for c in fresh.iter_mut().take(10) {
+            let Some(did) = c.deezer_id else { continue };
+            if let Some(det) = get_json_value(&agent, &format!("https://api.deezer.com/track/{did}")) {
+                if let Some(b) = det.get("bpm").and_then(|v| v.as_f64()).filter(|&b| b >= 45.0 && b <= 240.0) {
+                    c.bpm = Some(b.round() as u16);
+                }
+                if c.year.is_none() {
+                    c.year = det.get("release_date").and_then(|v| v.as_str()).and_then(parse_year_prefix);
+                }
+            }
+        }
+    }
+
+    // Rank matching bounds first, then verify up to 6 via yt-dlp until we collect `want_new` real videos
+    fresh.sort_by_key(|c| {
+        let (y_ok, b_ok) = matches_spec_bounds(c, spec);
+        match (y_ok, b_ok) {
+            (true, true) => 0u8,
+            (true, false) | (false, true) => 1u8,
+            (false, false) => 2u8,
+        }
+    });
+
+    let mut found: Vec<MtvTrack> = Vec::new();
+    for cand in fresh.into_iter().take(6) {
+        if found.len() >= want_new {
+            break;
+        }
+        let nk = norm_key(&cand.artist, &cand.title);
+        if existing_norm.contains(&nk) {
+            continue;
+        }
+        let query = format!("ytsearch8:{} {} official music video", cand.artist, cand.title);
+        let Ok(hits) = run_yt_dlp_flat_json(&yt_dlp, &query, 8) else { continue };
+        let best = hits
+            .into_iter()
+            .filter(|h| !existing_ids.contains(&h.id) && has_music_video_signal(h))
+            .max_by_key(|h| score_youtube_candidate(h, &cand.artist, &cand.title, cand.duration_secs));
+        if let Some(hit) = best {
+            if score_youtube_candidate(&hit, &cand.artist, &cand.title, cand.duration_secs) < 25 {
+                continue;
+            }
+            existing_ids.insert(hit.id.clone());
+            existing_norm.insert(nk);
+            found.push(MtvTrack {
+                artist: cand.artist,
+                title: cand.title,
+                album: cand.album,
+                year: cand.year,
+                bpm: cand.bpm,
+                duration_secs: hit.duration_secs.filter(|&d| d > 30.0).unwrap_or(cand.duration_secs),
+                youtube_url: format!("https://www.youtube.com/watch?v={}", hit.id),
+                thumbnail_url: if hit.thumbnail.is_empty() {
+                    cand.artwork_url
+                } else {
+                    hit.thumbnail
+                },
+            });
+        }
+    }
+    found
+}
+
 // ------------------------------------------------------------------ Runtime State
 
 pub enum MtvEvent {
@@ -1347,6 +1750,10 @@ pub enum MtvEvent {
         spec_id: Option<String>,
         path: PathBuf,
     },
+    Dripped {
+        spec_id: String,
+        new_tracks: Vec<MtvTrack>,
+    },
 }
 
 pub struct MtvState {
@@ -1356,6 +1763,18 @@ pub struct MtvState {
     pub track_meta: HashMap<String, MtvTrack>,
     /// Lookup from `Channel::source_key` -> whether MTV chyron is enabled on that channel.
     pub chyron_enabled: HashMap<String, bool>,
+    /// Persistent `last_played` timestamps (`yt:<id>` -> UNIX seconds) for lively shuffle-bag rotation.
+    pub history: MtvHistory,
+    /// Per-channel pre-selected next `MediaItem::id` so 5s-ahead prefetch matches the exact shuffled next track.
+    queued_next: HashMap<String, String>,
+    /// Per-channel recent track keys played/skipped in this session so rapid skipping never repeats.
+    session_recent: HashMap<String, VecDeque<String>>,
+    /// Per-channel play count since the last background drip-feed discovery.
+    plays_since_drip: HashMap<String, u32>,
+    /// Per-channel timestamp of the last drip-feed attempt (cooldown guard).
+    last_drip_at: HashMap<String, Instant>,
+    /// Active background drip-feed workers keyed by `spec_id`.
+    drip_inflight: HashSet<String>,
     /// Pre-resolved direct CDN stream URLs (`youtube_url` -> `(direct_url, resolved_at)`) so
     /// switching to the next music video opens in ~200ms without waiting for yt-dlp.
     prefetched: HashMap<String, (String, std::time::Instant)>,
@@ -1377,6 +1796,12 @@ impl MtvState {
             channels: Vec::new(),
             track_meta: HashMap::new(),
             chyron_enabled: HashMap::new(),
+            history: MtvHistory::default(),
+            queued_next: HashMap::new(),
+            session_recent: HashMap::new(),
+            plays_since_drip: HashMap::new(),
+            last_drip_at: HashMap::new(),
+            drip_inflight: HashSet::new(),
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
             last_downloaded_stinger: None,
@@ -1390,12 +1815,19 @@ impl MtvState {
 
     pub fn new() -> Self {
         let cfg = load_config();
+        let history = load_history();
         let (tx, rx) = channel();
         let mut st = Self {
             cfg,
             channels: Vec::new(),
             track_meta: HashMap::new(),
             chyron_enabled: HashMap::new(),
+            history,
+            queued_next: HashMap::new(),
+            session_recent: HashMap::new(),
+            plays_since_drip: HashMap::new(),
+            last_drip_at: HashMap::new(),
+            drip_inflight: HashSet::new(),
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
             last_downloaded_stinger: None,
@@ -1435,7 +1867,7 @@ impl MtvState {
 
         let mut items = Vec::with_capacity(tracks.len());
         for (i, t) in tracks.iter().enumerate() {
-            let item_id = format!("mtv:{}:{i}:{}", spec.id, t.youtube_url);
+            let item_id = format!("mtv:{}:{}", spec.id, track_history_key(&t.youtube_url));
             self.track_meta.insert(item_id.clone(), t.clone());
             items.push(MediaItem {
                 id: item_id,
@@ -1497,7 +1929,7 @@ impl MtvState {
                 is_favorite: false,
                 items,
                 mode: "shuffle".into(),
-                live_clock: spec.live_clock,
+                live_clock: spec.drop_in_mid_song,
                 pending_loads: false,
             },
         });
@@ -1608,9 +2040,188 @@ impl MtvState {
                     self.status = format!("Saved stinger bumper -> {}", path.display());
                     changed = true;
                 }
+                MtvEvent::Dripped { spec_id, new_tracks } => {
+                    self.drip_inflight.remove(&spec_id);
+                    if !new_tracks.is_empty() {
+                        if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() {
+                            if let Some(path) = spec.resolved_m3u_path() {
+                                let existing = load_m3u_file(&path).unwrap_or_default();
+                                let (merged, added) = merge_dripped_tracks(
+                                    &existing,
+                                    &new_tracks,
+                                    &self.history.last_played,
+                                    150,
+                                );
+                                if added > 0 && save_m3u_file(&path, &spec, &merged).is_ok() {
+                                    let source_key = format!("mtv:{spec_id}");
+                                    self.queued_next.remove(&source_key);
+                                    self.reload_from_disk();
+                                    self.status = format!(
+                                        "{}: +{added} fresh video{} dripped into rotation ({} total)",
+                                        spec.name,
+                                        if added == 1 { "" } else { "s" },
+                                        merged.len()
+                                    );
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         changed
+    }
+
+    /// Peeks (or randomly chooses and queues) the next lively track for an MTV channel without
+    /// consuming it — used by the 5s-ahead CDN URL pre-fetcher so the exact upcoming shuffled
+    /// video is pre-buffered before the cut.
+    pub fn peek_or_queue_next(
+        &mut self,
+        ch: &Channel,
+        current_item_id: Option<&str>,
+        exclude_url: Option<&str>,
+    ) -> Option<TuneTarget> {
+        let items = ch.items();
+        if items.is_empty() {
+            return None;
+        }
+        let ex_key = exclude_url.map(track_history_key);
+        if let Some(queued_id) = self.queued_next.get(&ch.source_key) {
+            if current_item_id != Some(queued_id.as_str()) {
+                if let Some(item) = items.iter().find(|i| i.id == *queued_id) {
+                    let k = track_history_key(&item.stream_url);
+                    if ex_key.as_deref() != Some(k.as_str()) || items.len() <= 2 {
+                        return Some(ch.tune_specific_item(item, true));
+                    }
+                }
+            }
+        }
+        let recent: Vec<String> = self
+            .session_recent
+            .get(&ch.source_key)
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        let idx = pick_lively_index(
+            items,
+            &self.track_meta,
+            &self.history.last_played,
+            current_item_id,
+            &recent,
+            ex_key.as_deref(),
+            next_entropy_u64(),
+        )?;
+        let item = &items[idx];
+        self.queued_next.insert(ch.source_key.clone(), item.id.clone());
+        Some(ch.tune_specific_item(item, true))
+    }
+
+    /// Consumes the queued next lively track for an MTV channel (for tune-in, auto-advance, or
+    /// `NEXT VIDEO`), recording it in the session anti-repeat buffer.
+    pub fn take_next_target(
+        &mut self,
+        ch: &Channel,
+        current_item_id: Option<&str>,
+        exclude_url: Option<&str>,
+    ) -> Option<TuneTarget> {
+        let spec_drop_in = current_item_id.is_none()
+            && self
+                .cfg
+                .channels
+                .iter()
+                .find(|s| format!("mtv:{}", s.id) == ch.source_key)
+                .is_some_and(|s| s.drop_in_mid_song);
+
+        let mut target = self.peek_or_queue_next(ch, current_item_id, exclude_url)?;
+        self.queued_next.remove(&ch.source_key);
+
+        // If the user explicitly enabled "Drop in mid-song" on this channel, start tune-in
+        // slightly into the track (15%–55%) for that authentic channel-surf vibe.
+        if spec_drop_in && target.item.runtime_secs > 45.0 {
+            let frac = 0.15 + ((next_entropy_u64() % 40) as f64 / 100.0);
+            target.start_secs = (target.item.runtime_secs * frac).min(target.item.runtime_secs - 25.0).max(0.0);
+            target.is_live_clock = true;
+        }
+
+        let key = track_history_key(&target.stream_url);
+        let q = self.session_recent.entry(ch.source_key.clone()).or_default();
+        if !q.iter().any(|x| x == &key) {
+            q.push_back(key);
+            let cap = (ch.items().len() / 2).clamp(4, 14);
+            while q.len() > cap {
+                q.pop_front();
+            }
+        }
+        Some(target)
+    }
+
+    /// Stamps `last_played` for a played/skipped MTV track and (when `trigger_drip` is true)
+    /// periodically spawns a silent background drip-feed worker to add 1-2 fresh music videos.
+    pub fn record_play(&mut self, source_key: &str, youtube_url: &str, trigger_drip: bool) {
+        let key = track_history_key(youtube_url);
+        let now = chrono::Utc::now().timestamp();
+        self.history.last_played.insert(key.clone(), now);
+        let _ = save_history(&self.history);
+
+        let q = self.session_recent.entry(source_key.to_string()).or_default();
+        if !q.iter().any(|x| x == &key) {
+            q.push_back(key);
+            while q.len() > 14 {
+                q.pop_front();
+            }
+        }
+
+        if !trigger_drip {
+            return;
+        }
+        let Some(spec_id) = source_key.strip_prefix("mtv:") else { return };
+        let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() else { return };
+        if !spec.auto_drip || !spec.playlist_url.trim().is_empty() {
+            return;
+        }
+        let current_len = self.track_count_for(&spec);
+        let threshold = if current_len < 30 { 2 } else { 3 };
+        let cooldown_ok = self
+            .last_drip_at
+            .get(spec_id)
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(180))
+            .unwrap_or(true);
+        let plays = self.plays_since_drip.entry(spec_id.to_string()).or_insert(0);
+        *plays += 1;
+        if *plays >= threshold && cooldown_ok {
+            *plays = 0;
+            self.spawn_drip_worker(spec);
+        }
+    }
+
+    /// Manually triggers a lightweight background drip of 2 fresh music videos for `id`.
+    pub fn drip_now_by_id(&mut self, id: &str) {
+        if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() {
+            if !spec.playlist_url.trim().is_empty() {
+                self.status = "Auto-drip only applies to spec-built MTV channels (not fixed YouTube playlists).".into();
+                return;
+            }
+            self.status = format!("Dripping fresh videos for {}…", spec.name);
+            self.spawn_drip_worker(spec);
+        }
+    }
+
+    fn spawn_drip_worker(&mut self, spec: MtvChannelSpec) {
+        if self.drip_inflight.contains(&spec.id) {
+            return;
+        }
+        let Some(path) = spec.resolved_m3u_path() else { return };
+        let existing = load_m3u_file(&path).unwrap_or_default();
+        self.drip_inflight.insert(spec.id.clone());
+        self.last_drip_at.insert(spec.id.clone(), Instant::now());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let new_tracks = drip_discover_tracks(&spec, &existing, 2);
+            let _ = tx.send(MtvEvent::Dripped {
+                spec_id: spec.id,
+                new_tracks,
+            });
+        });
     }
 
     /// Downloads a short local station ID / bumper video clip via `yt-dlp` into
@@ -1938,5 +2549,89 @@ mod tests {
         assert_eq!(pick_stinger_file(&dir.to_string_lossy()), Some(clip));
         assert_eq!(pick_stinger_file("https://youtube.com/watch?v=abc"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lively_shuffle_bag_prioritizes_unplayed_avoids_same_artist_and_round_robins() {
+        assert_eq!(
+            track_history_key("https://www.youtube.com/watch?v=hTWKbfoikeg&list=PL123"),
+            "yt:hTWKbfoikeg"
+        );
+        assert_eq!(track_history_key("https://youtu.be/hTWKbfoikeg"), "yt:hTWKbfoikeg");
+
+        let mk = |id: &str, artist: &str, url: &str| {
+            let item = MediaItem {
+                id: id.into(),
+                title: format!("{artist} - Song {id}"),
+                season: None,
+                episode: None,
+                overview: String::new(),
+                runtime_secs: 220.0,
+                played: false,
+                resume_secs: 0.0,
+                artwork_id: String::new(),
+                stream_url: url.into(),
+            };
+            let track = MtvTrack {
+                artist: artist.into(),
+                title: format!("Song {id}"),
+                album: String::new(),
+                year: Some(1994),
+                bpm: Some(110),
+                duration_secs: 220.0,
+                youtube_url: url.into(),
+                thumbnail_url: String::new(),
+            };
+            (item, track)
+        };
+
+        let pairs = vec![
+            mk("a", "Nirvana", "https://www.youtube.com/watch?v=aaaaaaaaaaa"),
+            mk("b", "Nirvana", "https://www.youtube.com/watch?v=bbbbbbbbbbb"),
+            mk("c", "Soundgarden", "https://www.youtube.com/watch?v=ccccccccccc"),
+            mk("d", "Pearl Jam", "https://www.youtube.com/watch?v=ddddddddddd"),
+            mk("e", "Weezer", "https://www.youtube.com/watch?v=eeeeeeeeeee"),
+        ];
+        let items: Vec<MediaItem> = pairs.iter().map(|(i, _)| i.clone()).collect();
+        let meta: HashMap<String, MtvTrack> = pairs.iter().map(|(i, t)| (i.id.clone(), t.clone())).collect();
+
+        // When only "d" and "b" are unplayed and current is "a" (Nirvana), it MUST prefer
+        // unplayed non-Nirvana track "d" over same-artist "b" and over already-played tracks!
+        let mut hist = HashMap::new();
+        hist.insert("yt:aaaaaaaaaaa".into(), 500);
+        hist.insert("yt:ccccccccccc".into(), 100);
+        hist.insert("yt:eeeeeeeeeee".into(), 200);
+        let picked = pick_lively_index(&items, &meta, &hist, Some("a"), &[], None, 0).unwrap();
+        assert_eq!(items[picked].id, "d");
+
+        // When all tracks have played, it pulls from the oldest-played subset (c=100, e=200, b=300)
+        // and never picks the freshest track (d=900).
+        hist.insert("yt:bbbbbbbbbbb".into(), 300);
+        hist.insert("yt:ddddddddddd".into(), 900);
+        for seed in 0..16u64 {
+            let p = pick_lively_index(&items, &meta, &hist, Some("a"), &[], None, seed).unwrap();
+            assert_ne!(items[p].id, "a");
+            assert_ne!(items[p].id, "d");
+        }
+
+        // Merge dripped tracks deduplicates by video ID and trims oldest-played over cap.
+        let existing: Vec<MtvTrack> = pairs.iter().map(|(_, t)| t.clone()).collect();
+        let dup = existing[0].clone();
+        let fresh = MtvTrack {
+            artist: "Radiohead".into(),
+            title: "Creep".into(),
+            album: "Pablo Honey".into(),
+            year: Some(1993),
+            bpm: Some(92),
+            duration_secs: 238.0,
+            youtube_url: "https://www.youtube.com/watch?v=fffffffffff".into(),
+            thumbnail_url: String::new(),
+        };
+        let (merged, added) = merge_dripped_tracks(&existing, &[dup, fresh], &hist, 5);
+        assert_eq!(added, 1);
+        assert_eq!(merged.len(), 5);
+        assert!(merged.iter().any(|t| t.artist == "Radiohead"));
+        // Oldest played track "c" (100) should have been evicted to stay within cap 5.
+        assert!(!merged.iter().any(|t| t.youtube_url.contains("ccccccccccc")));
     }
 }
