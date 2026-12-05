@@ -2867,7 +2867,11 @@ impl CrtApp {
     }
 
     fn channel_supports_pip(ch: &Channel) -> bool {
-        if ch.number <= 1 || Self::is_empty_channel(ch) || ch.provider_id == "retro" {
+        if ch.number <= 1
+            || Self::is_empty_channel(ch)
+            || ch.provider_id == "retro"
+            || ch.channel_type.eq_ignore_ascii_case("web")
+        {
             return false;
         }
         match &ch.kind {
@@ -2877,7 +2881,11 @@ impl CrtApp {
                     && !retro::is_retro_url(stream_url)
                     && !capture::is_capture_url(stream_url)
             }
-            _ => true,
+            _ => !ch.items().first().is_some_and(|m| {
+                web_channel::is_web_channel_url(&m.stream_url)
+                    || retro::is_retro_url(&m.stream_url)
+                    || capture::is_capture_url(&m.stream_url)
+            }),
         }
     }
 
