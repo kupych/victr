@@ -44,6 +44,10 @@ pub enum RemoteAction {
     ToggleSeen,
     CycleAudio,
     CycleSub,
+    LastChannel,
+    TogglePip,
+    PipSwap,
+    PipMove,
     ToggleCrop,
     PixelPerfect,
     Degauss,
@@ -57,6 +61,7 @@ pub struct RemoteViewState {
     pub power_on: bool,
     pub muted: bool,
     pub guide_active: bool,
+    pub pip_active: bool,
     pub crop_43: bool,
     pub chaos: bool,
     pub vcr_shuttle_speed: f32,
@@ -284,7 +289,7 @@ pub fn show_skeuomorphic_remote(
             const PAD_X: f32 = 16.0;
             const INNER_W: f32 = W - PAD_X * 2.0; // 214.0 px
             let extra_whack_h = if st.chaos { 28.0 } else { 0.0 };
-            let total_h = 590.0 + extra_whack_h;
+            let total_h = 618.0 + extra_whack_h;
 
             let (body_rect, body_resp) = ui.allocate_exact_size(Vec2::new(W, total_h), Sense::empty());
             out_rect = Some(body_rect);
@@ -508,6 +513,22 @@ pub fn show_skeuomorphic_remote(
                 }
                 if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + tw2 + eg, y), Vec2::new(tw2, eh)), "rem_sub", "CC / SUB", KeyRole::Dark, false, "Cycle subtitles / closed captions (S or C)", &pal) {
                     actions.push(RemoteAction::CycleSub);
+                }
+                y += eh + 6.0;
+
+                // Last Channel (JUMP) + 90s Trinitron Picture-in-Picture (PIP / SWAP / POS)
+                let pw4 = (INNER_W - eg * 3.0) / 4.0;
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(pw4, eh)), "rem_last", "LAST", KeyRole::Dark, false, "Jump to previous channel (L / Backspace)", &pal) {
+                    actions.push(RemoteAction::LastChannel);
+                }
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + pw4 + eg, y), Vec2::new(pw4, eh)), "rem_pip", "PIP", KeyRole::Dark, st.pip_active, "Toggle Picture-in-Picture — or send highlighted Guide channel to PiP (V)", &pal) {
+                    actions.push(RemoteAction::TogglePip);
+                }
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 2.0, y), Vec2::new(pw4, eh)), "rem_swap", "SWAP", KeyRole::Dark, false, "Swap Main & PiP screens + audio focus (X)", &pal) {
+                    actions.push(RemoteAction::PipSwap);
+                }
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 3.0, y), Vec2::new(pw4, eh)), "rem_pos", "POS", KeyRole::Dark, false, "Move PiP corner — Shift+B toggles size (B)", &pal) {
+                    actions.push(RemoteAction::PipMove);
                 }
                 y += eh + 10.0;
             }

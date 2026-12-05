@@ -23,6 +23,7 @@ pub struct PhoneRemoteSnapshot {
     pub power_on: bool,
     pub muted: bool,
     pub guide_active: bool,
+    pub pip_active: bool,
     pub crop_43: bool,
     pub chaos: bool,
     pub vcr_shuttle_speed: f32,
@@ -36,6 +37,7 @@ impl Default for PhoneRemoteSnapshot {
             power_on: true,
             muted: false,
             guide_active: false,
+            pip_active: false,
             crop_43: false,
             chaos: false,
             vcr_shuttle_speed: 0.0,
@@ -58,13 +60,14 @@ impl PhoneRemoteSnapshot {
     fn to_json(&self) -> String {
         let ch = json_escape(&self.channel_label);
         format!(
-            "{{\"theme\":\"{}\",\"theme_label\":\"{}\",\"channel\":\"{}\",\"power_on\":{},\"muted\":{},\"guide_active\":{},\"crop_43\":{},\"chaos\":{},\"vcr_shuttle\":{:.2}}}",
+            "{{\"theme\":\"{}\",\"theme_label\":\"{}\",\"channel\":\"{}\",\"power_on\":{},\"muted\":{},\"guide_active\":{},\"pip_active\":{},\"crop_43\":{},\"chaos\":{},\"vcr_shuttle\":{:.2}}}",
             Self::theme_key(self.theme),
             json_escape(self.theme.label()),
             ch,
             self.power_on,
             self.muted,
             self.guide_active,
+            self.pip_active,
             self.crop_43,
             self.chaos,
             self.vcr_shuttle_speed,
@@ -285,6 +288,10 @@ fn parse_remote_action(code: &str) -> Option<RemoteAction> {
         "seen" => Some(RemoteAction::ToggleSeen),
         "audio" => Some(RemoteAction::CycleAudio),
         "sub" => Some(RemoteAction::CycleSub),
+        "last" => Some(RemoteAction::LastChannel),
+        "pip" => Some(RemoteAction::TogglePip),
+        "swap" => Some(RemoteAction::PipSwap),
+        "pip_pos" => Some(RemoteAction::PipMove),
         "crop" => Some(RemoteAction::ToggleCrop),
         "pp" => Some(RemoteAction::PixelPerfect),
         "degauss" => Some(RemoteAction::Degauss),
@@ -1084,6 +1091,12 @@ const PHONE_REMOTE_HTML: &str = r#"<!doctype html>
     <button class="btn sm dark" data-act="audio">AUDIO / SAP</button>
     <button class="btn sm dark" data-act="sub">CC / SUB</button>
   </div>
+  <div class="grid c4">
+    <button class="btn sm dark" data-act="last">LAST</button>
+    <button id="k-pip" class="btn sm dark" data-act="pip">PIP</button>
+    <button class="btn sm dark" data-act="swap">SWAP</button>
+    <button class="btn sm dark" data-act="pip_pos">POS</button>
+  </div>
 
   <div class="sec-lbl">PICTURE / CRT</div>
   <div class="grid c4">
@@ -1166,6 +1179,7 @@ function applyState(s) {
   document.getElementById("k-power").classList.toggle("active", !!s.power_on);
   document.getElementById("k-mute").classList.toggle("active", !!s.muted);
   document.getElementById("k-guide").classList.toggle("active", !!s.guide_active);
+  document.getElementById("k-pip").classList.toggle("active", !!s.pip_active);
   document.getElementById("k-crop").classList.toggle("active", !!s.crop_43);
   document.getElementById("k-rw").classList.toggle("active", (s.vcr_shuttle || 0) < -0.1);
   document.getElementById("k-ff").classList.toggle("active", (s.vcr_shuttle || 0) > 0.1);
@@ -1272,6 +1286,7 @@ mod tests {
             "power", "mute", "info", "d0", "d9", "fav", "ok", "guide", "list", "find",
             "vol+", "vol-", "ch+", "ch-", "up", "down", "left", "right",
             "rw", "play", "ff", "restart", "prev", "next", "seen", "audio", "sub",
+            "last", "pip", "swap", "pip_pos",
             "crop", "pp", "degauss", "fs", "whack", "theme_next", "theme_prev",
         ] {
             assert!(parse_remote_action(code).is_some(), "missing action {code}");

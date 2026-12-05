@@ -439,6 +439,7 @@ pub struct CrtApp {
     last_tune_start_secs: f64,
     startup_dest_pending: bool,
     current_channel: Option<u16>,
+    previous_channel: Option<u16>,
     pending_tune_channel: Option<u16>,
     pending_tune_key: Option<(String, String)>,
     pending_surf_delta: Option<isize>,
@@ -470,6 +471,22 @@ pub struct CrtApp {
     seamless_fade_in_at: Option<std::time::Instant>,
     playing_stinger: bool,
     pending_after_stinger: Option<TuneTarget>,
+    // 1990s Sony Trinitron Picture-in-Picture (dual-tuner sub-picture)
+    pip_player: Option<Player>,
+    pip_watch: Option<ActiveWatch>,
+    pip_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
+    pip_frame_no: u64,
+    pip_last_ended_item: Option<String>,
+    pip_consecutive_skips: u8,
+    pip_corner: victr_core::badge::BadgeCorner,
+    pip_large: bool,
+    pip_swapped: bool,
+    /// Main ↔ PiP audio crossfader (`0.0` = Main A only, `0.5` = Both A+B, `1.0` = PiP B only).
+    pip_audio_mix: f32,
+    pip_comp_cache: Option<(
+        (u64, u64, victr_core::badge::BadgeCorner, bool, bool),
+        (u64, Arc<(usize, usize, Vec<u8>)>),
+    )>,
     custom_ep_name: String,
     custom_ep_url: String,
     custom_ep_auth: String,
@@ -555,6 +572,7 @@ impl Drop for CrtApp {
         }
         // Stop mpv / web browser / retro console / external capture first.
         self.player = None;
+        self.pip_player = None;
         self.web_player = None;
         self.retro_player = None;
         self.capture_player = None;
@@ -897,6 +915,7 @@ impl CrtApp {
             last_tune_start_secs: 0.0,
             startup_dest_pending,
             current_channel: None,
+            previous_channel: None,
             pending_tune_channel: None,
             pending_tune_key: None,
             pending_surf_delta: None,
@@ -928,6 +947,17 @@ impl CrtApp {
             seamless_fade_in_at: None,
             playing_stinger: false,
             pending_after_stinger: None,
+            pip_player: None,
+            pip_watch: None,
+            pip_image: None,
+            pip_frame_no: 0,
+            pip_last_ended_item: None,
+            pip_consecutive_skips: 0,
+            pip_corner: victr_core::badge::BadgeCorner::BottomRight,
+            pip_large: false,
+            pip_swapped: false,
+            pip_audio_mix: 0.0,
+            pip_comp_cache: None,
             custom_ep_name: String::new(),
             custom_ep_url: String::new(),
             custom_ep_auth: String::new(),
@@ -1229,9 +1259,9 @@ impl CrtApp {
         self.s.show_bezel = saved_show_bezel;
         self.s.bezel_theme = saved_bezel_theme;
         if let Some(p) = &self.player {
-            p.volume(if self.muted { 0.0 } else { (self.s.volume * 100.0) as f64 });
             p.audio_delay(self.s.audio_sync_ms as f64 / 1000.0);
         }
+        self.sync_player_volumes();
         self.status_toast = Some((
             format!("TV Profile: {} ({channel_type})", self.current_preset_label()),
             std::time::Instant::now(),
@@ -2393,6 +2423,11 @@ impl CrtApp {
         self.pending_tune_key = None;
         self.pending_surf_delta = None;
         self.last_ended_item = None;
+        if let Some(prev) = self.current_channel {
+            if prev > 1 && prev != target.channel_number {
+                self.previous_channel = Some(prev);
+            }
+        }
         self.current_channel = Some(target.channel_number);
         if let Some(ch) = self.channel_by_number(target.channel_number).cloned() {
             self.ensure_channel_episodes(&ch);
@@ -2657,17 +2692,13 @@ impl CrtApp {
         if delta > 0.0 && self.muted {
             self.muted = false;
         }
-        if let Some(p) = &self.player {
-            p.volume(if self.muted { 0.0 } else { (self.s.volume * 100.0) as f64 });
-        }
+        self.sync_player_volumes();
         self.osd.show_volume(self.s.volume, self.muted);
     }
 
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        if let Some(p) = &self.player {
-            p.volume(if self.muted { 0.0 } else { (self.s.volume * 100.0) as f64 });
-        }
+        self.sync_player_volumes();
         self.osd.show_volume(self.s.volume, self.muted);
     }
 
@@ -2693,6 +2724,258 @@ impl CrtApp {
         } else {
             self.osd.show_action("SUB: N/A");
         }
+    }
+
+    fn jump_last_channel(&mut self) {
+        if let Some(prev) = self.previous_channel {
+            if self.guide.active || self.current_channel != Some(prev) {
+                self.tune_channel(prev);
+                return;
+            }
+        }
+        self.osd.show_action("NO LAST CH");
+    }
+
+    fn channel_supports_pip(ch: &Channel) -> bool {
+        if ch.number <= 1 || Self::is_empty_channel(ch) || ch.provider_id == "retro" {
+            return false;
+        }
+        match &ch.kind {
+            ChannelKind::Guide => false,
+            ChannelKind::LiveStream { stream_url, .. } => {
+                !web_channel::is_web_channel_url(stream_url)
+                    && !retro::is_retro_url(stream_url)
+                    && !capture::is_capture_url(stream_url)
+            }
+            _ => true,
+        }
+    }
+
+    fn pip_audio_gains(&self) -> (f32, f32) {
+        if self.pip_player.is_none() {
+            return (1.0, 0.0);
+        }
+        victr_core::pip::pip_mix_gains(self.pip_audio_mix)
+    }
+
+    fn sync_player_volumes(&self) {
+        let base = if self.muted || !self.s.sound || !self.sim.power_on {
+            0.0
+        } else {
+            self.s.volume
+        };
+        let (main_gain, pip_gain) = self.pip_audio_gains();
+        if let Some(p) = &self.player {
+            p.volume((base * main_gain * 100.0) as f64);
+        }
+        if let Some(pp) = &self.pip_player {
+            pp.volume((base * pip_gain * 100.0) as f64);
+        }
+    }
+
+    fn cycle_pip_audio_mix(&mut self) {
+        if self.pip_player.is_none() {
+            self.osd.show_action("PIP OFF");
+            return;
+        }
+        let (next_mix, label) = victr_core::pip::next_pip_audio_preset(self.pip_audio_mix);
+        self.pip_audio_mix = next_mix;
+        self.sync_player_volumes();
+        self.osd.show_action(label);
+    }
+
+    fn start_pip_channel(&mut self, ch_num: u16) {
+        let Some(ch) = self.channel_by_number(ch_num).cloned() else {
+            self.osd.show_action(&format!("PIP: NO CH {:02}", ch_num));
+            return;
+        };
+        if !Self::channel_supports_pip(&ch) {
+            self.osd.show_action("PIP: VIDEO CH ONLY");
+            return;
+        }
+        self.ensure_channel_episodes(&ch);
+        let now_unix = chrono::Utc::now().timestamp();
+        let Some(target) = ch.resolve_now(now_unix) else {
+            self.osd.show_action(&format!("PIP: CH {:02} LOADING", ch_num));
+            return;
+        };
+        if web_channel::is_web_channel_url(&target.stream_url)
+            || retro::is_retro_url(&target.stream_url)
+            || capture::is_capture_url(&target.stream_url)
+        {
+            self.osd.show_action("PIP: VIDEO CH ONLY");
+            return;
+        }
+        self.apply_pip_target(target, true);
+    }
+
+    fn apply_pip_target(&mut self, target: TuneTarget, show_osd: bool) {
+        let was_active = self.pip_player.is_some();
+        self.pip_player = None;
+        self.pip_image = None;
+        self.pip_frame_no = 0;
+        self.pip_last_ended_item = None;
+        self.pip_comp_cache = None;
+        // On fresh PiP activation, default to Both (0.5) over games/web/retro so MTV plays
+        // alongside PuzzleScript/SNES, or Main only (0.0) over another video channel.
+        // Preserve the user's chosen mix when auto-advancing between PiP videos!
+        if !was_active {
+            let main_is_non_video = self.web_player.is_some()
+                || self.retro_player.is_some()
+                || self.capture_player.is_some()
+                || self.player.is_none();
+            self.pip_audio_mix = if main_is_non_video { 0.5 } else { 0.0 };
+        }
+
+        let play_url = if target.provider_id == "mtv" {
+            self.mtv
+                .take_prefetched_url(&target.stream_url)
+                .unwrap_or_else(|| target.stream_url.clone())
+        } else {
+            target.stream_url.clone()
+        };
+        let (_, pip_gain) = victr_core::pip::pip_mix_gains(self.pip_audio_mix);
+        let init_vol = if !self.muted && self.s.sound && self.sim.power_on {
+            (self.s.volume * pip_gain * 100.0) as f64
+        } else {
+            0.0
+        };
+        let opts = StartOpts {
+            volume: init_vol,
+            crop: self.crop,
+            start: target.start_secs,
+            user_config: self.use_my_mpv,
+            audio_delay: 0.0,
+            audio_lang: self.app_cfg.audio_lang.clone(),
+            sub_lang: self.app_cfg.sub_lang.clone(),
+        };
+        // Pass `None` for the analog AudioRing so PiP plays via OS audio directly and never
+        // preempts Main's AudioRing session.
+        self.pip_player = Some(Player::start(&play_url, opts, None));
+        self.pip_watch = Some(ActiveWatch {
+            channel_number: target.channel_number,
+            provider_id: target.provider_id.clone(),
+            source_key: target.source_key.clone(),
+            channel_type: target.channel_type.clone(),
+            item_id: target.item.id.clone(),
+            title: target.item.short_label(),
+            callsign: target.callsign.clone(),
+            duration_secs: target.item.runtime_secs,
+            dwell_secs: 0.0,
+            reported_start: false,
+            marked_played: target.item.played,
+            last_progress_secs: 0.0,
+            last_pos: target.start_secs,
+            last_paused: false,
+        });
+        self.sync_player_volumes();
+        if show_osd {
+            self.osd.show_action(&format!("PIP: CH {:02} {}", target.channel_number, target.callsign));
+        }
+    }
+
+    fn stop_pip(&mut self) {
+        self.pip_player = None;
+        self.pip_watch = None;
+        self.pip_image = None;
+        self.pip_frame_no = 0;
+        self.pip_last_ended_item = None;
+        self.pip_consecutive_skips = 0;
+        self.pip_swapped = false;
+        self.pip_comp_cache = None;
+        self.sync_player_volumes();
+        self.osd.show_action("PIP OFF");
+    }
+
+    fn toggle_pip(&mut self) {
+        // When Guide is open, pressing PIP sends the highlighted channel straight to the PiP corner!
+        if self.guide.active {
+            let sel_ch = self
+                .guide_visible_channels()
+                .get(self.guide.selected_idx)
+                .map(|c| c.number)
+                .filter(|&n| n > 1);
+            if let Some(ch_num) = sel_ch {
+                self.guide.active = false;
+                self.guide.close_picker();
+                self.start_pip_channel(ch_num);
+                return;
+            }
+        }
+        if self.pip_player.is_some() {
+            self.stop_pip();
+            return;
+        }
+        // Auto-pick the smartest secondary video channel:
+        // 1) previous channel if video-playable, 2) first MTV music video channel, 3) first video channel.
+        let cur = self.current_channel;
+        let pick = self
+            .previous_channel
+            .filter(|&n| Some(n) != cur)
+            .and_then(|n| self.channel_by_number(n))
+            .filter(|c| Self::channel_supports_pip(c))
+            .map(|c| c.number)
+            .or_else(|| {
+                self.visible_channels()
+                    .into_iter()
+                    .find(|c| Some(c.number) != cur && c.provider_id == "mtv" && Self::channel_supports_pip(c))
+                    .map(|c| c.number)
+            })
+            .or_else(|| {
+                self.visible_channels()
+                    .into_iter()
+                    .find(|c| Some(c.number) != cur && Self::channel_supports_pip(c))
+                    .map(|c| c.number)
+            });
+        if let Some(ch_num) = pick {
+            self.start_pip_channel(ch_num);
+        } else {
+            self.osd.show_action("PIP: NO VIDEO CH");
+        }
+    }
+
+    fn swap_pip(&mut self) {
+        if self.pip_player.is_none() {
+            self.toggle_pip();
+            return;
+        }
+        self.pip_swapped = !self.pip_swapped;
+        // Mirror the Main ↔ PiP crossfader so audio follows whichever screen becomes BIG
+        // (0.0 Main <-> 1.0 PiP, while 0.5 Both stays 0.5 Both!).
+        self.pip_audio_mix = (1.0 - self.pip_audio_mix).clamp(0.0, 1.0);
+        self.pip_comp_cache = None;
+        self.sync_player_volumes();
+        let big_label = if self.pip_swapped {
+            self.pip_watch
+                .as_ref()
+                .map(|w| format!("SWAP: CH {:02} {}", w.channel_number, w.callsign))
+                .unwrap_or_else(|| "PIP SWAP".to_string())
+        } else {
+            self.active_watch
+                .as_ref()
+                .map(|w| format!("SWAP: CH {:02} {}", w.channel_number, w.callsign))
+                .unwrap_or_else(|| "PIP SWAP".to_string())
+        };
+        self.osd.show_action(&big_label);
+    }
+
+    fn cycle_pip_corner(&mut self) {
+        self.pip_corner = victr_core::pip::next_pip_corner(self.pip_corner);
+        self.pip_comp_cache = None;
+        if self.pip_player.is_some() {
+            self.osd
+                .show_action(&format!("PIP: {}", self.pip_corner.label().to_uppercase()));
+        } else {
+            self.osd
+                .show_action(&format!("PIP POS: {}", self.pip_corner.label().to_uppercase()));
+        }
+    }
+
+    fn toggle_pip_size(&mut self) {
+        self.pip_large = !self.pip_large;
+        self.pip_comp_cache = None;
+        self.osd
+            .show_action(if self.pip_large { "PIP: LARGE" } else { "PIP: NORMAL" });
     }
 
     fn show_info_osd(&mut self) {
@@ -3498,6 +3781,7 @@ impl CrtApp {
                     .collect();
 
                 let mut tune_req: Option<u16> = None;
+                let mut pip_req: Option<u16> = None;
                 let mut hide_req: Option<(String, String, String)> = None;
                 let mut unhide_req: Option<(String, String)> = None;
                 let mut save_edit = false;
@@ -3645,6 +3929,14 @@ impl CrtApp {
                                                 self.ch_mgr.edit_hidden = existing_ov.as_ref().is_some_and(|o| o.hidden);
                                             }
                                         }
+                                    }
+                                    if Self::channel_supports_pip(ch)
+                                        && ui
+                                            .small_button("PiP")
+                                            .on_hover_text("Play this channel in the Picture-in-Picture corner")
+                                            .clicked()
+                                    {
+                                        pip_req = Some(ch.number);
                                     }
                                     if ui.small_button("Tune").clicked() {
                                         tune_req = Some(ch.number);
@@ -3804,6 +4096,9 @@ impl CrtApp {
 
                 if let Some(n) = tune_req {
                     self.tune_channel(n);
+                }
+                if let Some(n) = pip_req {
+                    self.start_pip_channel(n);
                 }
                 if let Some((m, p, dn)) = hide_req {
                     let _ = self.channels_file.set_channel_hidden(&m, &p, true, Some(&dn));
@@ -5659,6 +5954,10 @@ impl CrtApp {
             self.video_frame_no = 0;
             self.s.pattern = Pattern::Video;
             self.reset_trails = true;
+            if self.pip_player.is_some() && self.pip_audio_mix < 0.25 {
+                self.pip_audio_mix = 0.5;
+            }
+            self.sync_player_volumes();
             return;
         }
         if retro::is_retro_url(&src) {
@@ -5708,6 +6007,10 @@ impl CrtApp {
             self.video_frame_no = 0;
             self.s.pattern = Pattern::Video;
             self.reset_trails = true;
+            if self.pip_player.is_some() && self.pip_audio_mix < 0.25 {
+                self.pip_audio_mix = 0.5;
+            }
+            self.sync_player_volumes();
             return;
         }
         if web_channel::is_web_channel_url(&src) {
@@ -5717,6 +6020,10 @@ impl CrtApp {
             self.video_frame_no = 0;
             self.s.pattern = Pattern::Video;
             self.reset_trails = true;
+            if self.pip_player.is_some() && self.pip_audio_mix < 0.25 {
+                self.pip_audio_mix = 0.5;
+            }
+            self.sync_player_volumes();
             return;
         }
         if self.mpv_bootstrap.is_busy() {
@@ -5729,9 +6036,14 @@ impl CrtApp {
         } else {
             self.pending_video_retry = None;
         }
+        let (main_gain, _) = self.pip_audio_gains();
         let ring = self.audio.as_ref().and_then(|a| a.active_ring());
         let opts = StartOpts {
-            volume: if self.muted || !self.s.sound { 0.0 } else { (self.s.volume * 100.0) as f64 },
+            volume: if !self.muted && self.s.sound && self.sim.power_on {
+                (self.s.volume * main_gain * 100.0) as f64
+            } else {
+                0.0
+            },
             crop: self.crop,
             start,
             user_config: self.use_my_mpv,
@@ -5741,6 +6053,7 @@ impl CrtApp {
         };
         self.last_track_osd_seq = 0;
         self.player = Some(Player::start(&src, opts, ring));
+        self.sync_player_volumes();
         self.video_name = if src.contains("://") {
             src.clone()
         } else {
@@ -6174,11 +6487,17 @@ impl CrtApp {
 
     fn update_audio(&mut self) {
         let tuning_static = self.is_tuning_static();
+        let (main_gain, _) = self.pip_audio_gains();
+        let retro_pip_scale = if self.retro_player.is_some() && self.pip_player.is_some() {
+            main_gain
+        } else {
+            1.0
+        };
         let Some(a) = &self.audio else { return };
         let s = &self.s;
         let mut p = a.params.lock().unwrap();
         p.enabled = s.sound;
-        p.volume = if self.muted { 0.0 } else { s.volume };
+        p.volume = if self.muted { 0.0 } else { s.volume * retro_pip_scale };
         p.tv_speaker = s.tv_speaker;
         p.mono = s.mono;
         p.screen_inches = s.screen_inches;
@@ -6223,9 +6542,11 @@ impl CrtApp {
 
     fn sound_controls(&mut self, ui: &mut egui::Ui) {
         let status = self.audio.as_ref().map(|a| a.status.lock().unwrap().clone()).unwrap_or_default();
+        let mut vol_dirty = false;
+        let mut sync_dirty = false;
+        let pip_active = self.pip_player.is_some();
+        let mut pip_mix = self.pip_audio_mix;
         let s = &mut self.s;
-        let player = &self.player;
-        let muted = self.muted;
         egui::CollapsingHeader::new(RichText::new("Sound").strong())
             .default_open(true)
             .show(ui, |ui| {
@@ -6236,15 +6557,66 @@ impl CrtApp {
                     )
                     .changed()
                 {
-                    if let Some(p) = player {
-                        p.volume(if s.sound && !muted { (s.volume * 100.0) as f64 } else { 0.0 });
-                    }
+                    vol_dirty = true;
                 }
                 if sl(ui, &mut s.volume, 0.0..=1.0, "Volume", "").changed() {
-                    if let Some(p) = player {
-                        p.volume(if s.sound && !muted { (s.volume * 100.0) as f64 } else { 0.0 });
-                    }
+                    vol_dirty = true;
                 }
+                // Picture-in-Picture A / Both / B audio crossfader
+                let (mg, pg) = victr_core::pip::pip_mix_gains(pip_mix);
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let lbl = if pip_active {
+                        RichText::new("PiP Audio Mix").strong().small()
+                    } else {
+                        RichText::new("PiP Audio Mix").weak().small()
+                    };
+                    ui.label(lbl);
+                    ui.label(
+                        RichText::new(format!("A {:>3}% · B {:>3}%", (mg * 100.0).round() as u32, (pg * 100.0).round() as u32))
+                            .monospace()
+                            .weak()
+                            .small(),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(pip_mix <= 0.05, "Main (A)")
+                        .on_hover_text("Play Main channel audio only (Shift+X cycles A / Both / B)")
+                        .clicked()
+                    {
+                        pip_mix = 0.0;
+                        vol_dirty = true;
+                    }
+                    if ui
+                        .selectable_label((pip_mix - 0.5).abs() <= 0.08, "Both (A+B)")
+                        .on_hover_text("Mix Main and PiP audio together at full level")
+                        .clicked()
+                    {
+                        pip_mix = 0.5;
+                        vol_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(pip_mix >= 0.95, "PiP (B)")
+                        .on_hover_text("Play PiP channel audio only")
+                        .clicked()
+                    {
+                        pip_mix = 1.0;
+                        vol_dirty = true;
+                    }
+                });
+                if sl(
+                    ui,
+                    &mut pip_mix,
+                    0.0..=1.0,
+                    "A ↔ B mix",
+                    "Crossfade between Main channel audio (0.0 = A), Both at full level (0.5 = A+B), and PiP channel audio (1.0 = B). Shortcut: Shift+X / Alt+Shift+X.",
+                )
+                .changed()
+                {
+                    vol_dirty = true;
+                }
+                ui.add_space(2.0);
                 ui.checkbox(&mut s.tv_speaker, "Through the TV's speaker")
                     .on_hover_text("Small cabinet speaker: thin bass, boxy resonance, dull treble. Its size follows the screen size.");
                 ui.checkbox(&mut s.mono, "Mono (most CRT TVs)");
@@ -6258,15 +6630,22 @@ impl CrtApp {
                 )
                 .changed()
                 {
-                    if let Some(p) = player {
-                        p.audio_delay(s.audio_sync_ms as f64 / 1000.0);
-                    }
+                    sync_dirty = true;
                 }
                 ui.checkbox(&mut s.test_tone, "1 kHz tone with colour bars");
                 if !status.is_empty() {
                     ui.label(RichText::new(status).weak().small());
                 }
             });
+        if vol_dirty {
+            self.pip_audio_mix = pip_mix.clamp(0.0, 1.0);
+            self.sync_player_volumes();
+        }
+        if sync_dirty {
+            if let Some(p) = &self.player {
+                p.audio_delay(self.s.audio_sync_ms as f64 / 1000.0);
+            }
+        }
     }
 
     fn load_image_bytes(&mut self, name: String, bytes: &[u8]) {
@@ -7569,6 +7948,7 @@ impl CrtApp {
                     if ui.add(egui::Button::new(pwr_label).selected(self.sim.power_on).small()).clicked() {
                         let on = !self.sim.power_on;
                         self.sim.set_power(on);
+                        self.sync_player_volumes();
                     }
                     if ui.small_button("Degauss").clicked() {
                         self.sim.degauss();
@@ -8358,6 +8738,7 @@ impl CrtApp {
             power_on: self.sim.power_on,
             muted: self.muted,
             guide_active: self.guide.active,
+            pip_active: self.pip_player.is_some(),
             crop_43: self.crop,
             chaos: self.s.chaos,
             vcr_shuttle_speed: self.vcr_shuttle_speed,
@@ -8402,6 +8783,7 @@ impl CrtApp {
             RemoteAction::Power => {
                 let on = !self.sim.power_on;
                 self.sim.set_power(on);
+                self.sync_player_volumes();
             }
             RemoteAction::Mute => self.toggle_mute(),
             RemoteAction::Info => self.show_info_osd(),
@@ -8531,6 +8913,10 @@ impl CrtApp {
             }
             RemoteAction::CycleAudio => self.cycle_audio_track(),
             RemoteAction::CycleSub => self.cycle_sub_track(),
+            RemoteAction::LastChannel => self.jump_last_channel(),
+            RemoteAction::TogglePip => self.toggle_pip(),
+            RemoteAction::PipSwap => self.swap_pip(),
+            RemoteAction::PipMove => self.cycle_pip_corner(),
             RemoteAction::ToggleCrop => self.toggle_crop(),
             RemoteAction::PixelPerfect => self.pixel_perfect_req = true,
             RemoteAction::Degauss => {
@@ -8623,6 +9009,7 @@ impl CrtApp {
                     {
                         let on = !self.sim.power_on;
                         self.sim.set_power(on);
+                        self.sync_player_volumes();
                     }
                     if ui
                         .add_sized([70.0, 26.0], egui::Button::new(RichText::new("MUTE").small()).selected(self.muted))
@@ -8919,6 +9306,39 @@ impl CrtApp {
                         self.cycle_sub_track();
                     }
                 });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([51.0, 22.0], egui::Button::new(RichText::new("LAST").small()))
+                        .on_hover_text("Jump to previous channel (L / Backspace / Alt+L)")
+                        .clicked()
+                    {
+                        self.jump_last_channel();
+                    }
+                    if ui
+                        .add_sized(
+                            [51.0, 22.0],
+                            egui::Button::new(RichText::new("PIP").small()).selected(self.pip_player.is_some()),
+                        )
+                        .on_hover_text("Toggle Picture-in-Picture — or send Guide channel to PiP (V / Alt+V)")
+                        .clicked()
+                    {
+                        self.toggle_pip();
+                    }
+                    if ui
+                        .add_sized([51.0, 22.0], egui::Button::new(RichText::new("SWAP").small()))
+                        .on_hover_text("Swap Main & PiP screens + audio focus (X / Alt+X)")
+                        .clicked()
+                    {
+                        self.swap_pip();
+                    }
+                    if ui
+                        .add_sized([51.0, 22.0], egui::Button::new(RichText::new("POS").small()))
+                        .on_hover_text("Move PiP corner — Shift+B toggles size (B / Alt+B)")
+                        .clicked()
+                    {
+                        self.cycle_pip_corner();
+                    }
+                });
 
                 ui.add_space(3.0);
                 ui.separator();
@@ -9007,6 +9427,7 @@ impl CrtApp {
             power_on: self.sim.power_on,
             muted: self.muted,
             guide_active: self.guide.active,
+            pip_active: self.pip_player.is_some(),
             crop_43: self.crop,
             chaos: self.s.chaos,
             vcr_shuttle_speed: self.vcr_shuttle_speed,
@@ -9846,6 +10267,68 @@ impl CrtApp {
                 self.cycle_sub_track();
                 remote_consumed = true;
             }
+            // Last Channel (L / Backspace, or Alt+L while gaming)
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::L)
+                    || (!retro_playing
+                        && !web_playing
+                        && !self.guide.active
+                        && (i.consume_key(egui::Modifiers::NONE, egui::Key::L)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)))
+            }) {
+                self.jump_last_channel();
+                remote_consumed = true;
+            }
+            // Picture-in-Picture (V in TV or Guide, Alt+V anywhere including games)
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::V)
+                    || (!retro_playing
+                        && !web_playing
+                        && i.consume_key(egui::Modifiers::NONE, egui::Key::V))
+            }) {
+                self.toggle_pip();
+                remote_consumed = true;
+            }
+            // PiP Audio Mix quick-cycle (Shift+X / Alt+Shift+X) & PiP Swap (X / Alt+X)
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::X)
+                    || (!retro_playing
+                        && !web_playing
+                        && !self.guide.active
+                        && i.consume_key(egui::Modifiers::SHIFT, egui::Key::X))
+            }) {
+                self.cycle_pip_audio_mix();
+                remote_consumed = true;
+            } else if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::X)
+                    || (!retro_playing
+                        && !web_playing
+                        && !self.guide.active
+                        && i.consume_key(egui::Modifiers::NONE, egui::Key::X))
+            }) {
+                self.swap_pip();
+                remote_consumed = true;
+            }
+            // PiP Corner Move (B / Alt+B) & Size Toggle (Shift+B / Alt+Shift+B)
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::B)
+                    || (!retro_playing
+                        && !web_playing
+                        && !self.guide.active
+                        && i.consume_key(egui::Modifiers::SHIFT, egui::Key::B))
+            }) {
+                self.toggle_pip_size();
+                remote_consumed = true;
+            } else if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::B)
+                    || (!retro_playing
+                        && !web_playing
+                        && !self.guide.active
+                        && i.consume_key(egui::Modifiers::NONE, egui::Key::B))
+            }) {
+                self.cycle_pip_corner();
+                remote_consumed = true;
+            }
             if self.s.chaos && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
                 self.sim.whack();
                 remote_consumed = true;
@@ -10379,6 +10862,69 @@ impl CrtApp {
                 self.osd.show_action("NEXT UP");
             }
         }
+
+        // Tick secondary Picture-in-Picture tuner: capture decoded frames, prefetch next MTV
+        // music video URL, and seamlessly advance to the next video/episode on EOF.
+        let mut pip_next_target: Option<TuneTarget> = None;
+        if let Some(pp) = &self.pip_player {
+            let (ended, pos, paused) = {
+                let sh = pp.shared.lock().unwrap();
+                if sh.frame_no != self.pip_frame_no {
+                    self.pip_frame_no = sh.frame_no;
+                    if let Some(f) = &sh.frame {
+                        self.image_counter += 1;
+                        self.pip_image = Some((self.image_counter, f.clone()));
+                    }
+                }
+                (sh.ended, sh.pos, sh.paused)
+            };
+            if let Some(w) = self.pip_watch.as_mut() {
+                w.last_pos = pos;
+                w.last_paused = paused;
+                if !paused && self.pip_frame_no > 0 {
+                    w.dwell_secs += real_dt;
+                }
+            }
+            if let Some((ch_num, item_id)) = self.pip_watch.as_ref().and_then(|w| {
+                (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
+                    .then(|| (w.channel_number, w.item_id.clone()))
+            }) {
+                if let Some(next_url) = self
+                    .channel_by_number(ch_num)
+                    .and_then(|ch| ch.next_after(&item_id))
+                    .map(|t| t.stream_url)
+                {
+                    self.mtv.prefetch_stream_url(&next_url);
+                }
+            }
+            if self.pip_frame_no > 0 {
+                self.pip_consecutive_skips = 0;
+            }
+            let is_pip_mtv_dead = ended
+                && self.pip_frame_no == 0
+                && self.pip_consecutive_skips < 5
+                && self.pip_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
+            if (ended && self.app_cfg.autoplay_next && self.pip_frame_no > 0) || is_pip_mtv_dead {
+                if let Some(w) = &self.pip_watch {
+                    if self.pip_last_ended_item.as_deref() != Some(w.item_id.as_str()) {
+                        let ch_num = w.channel_number;
+                        let item_id = w.item_id.clone();
+                        self.pip_last_ended_item = Some(item_id.clone());
+                        if is_pip_mtv_dead {
+                            self.pip_consecutive_skips = self.pip_consecutive_skips.saturating_add(1);
+                        }
+                        if let Some(ch) = self.channel_by_number(ch_num) {
+                            pip_next_target = ch.next_after(&item_id);
+                        }
+                    }
+                }
+            } else if !ended && self.pip_last_ended_item.is_some() {
+                self.pip_last_ended_item = None;
+            }
+        }
+        if let Some(next) = pip_next_target {
+            self.apply_pip_target(next, false);
+        }
         self.update_audio();
 
         let mut go_fullscreen = false;
@@ -10418,6 +10964,7 @@ impl CrtApp {
                                 {
                                     let on = !self.sim.power_on;
                                     self.sim.set_power(on);
+                                    self.sync_player_volumes();
                                 }
                                 if ui
                                     .button("Degauss")
@@ -11079,8 +11626,63 @@ impl CrtApp {
                     fi.image = Some(tt_frame);
                     fi.u.pattern = Pattern::Image.id();
                 } else {
-                    fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
-                    fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                    if self.pip_player.is_some() {
+                        let main_img = if self.s.pattern == Pattern::Video {
+                            self.video_image.as_ref()
+                        } else {
+                            self.image.as_ref()
+                        };
+                        let pip_img = self.pip_image.as_ref();
+                        let (big, small) = if self.pip_swapped {
+                            (pip_img, main_img)
+                        } else {
+                            (main_img, pip_img)
+                        };
+                        let key = (
+                            big.map(|(id, _)| *id).unwrap_or(0),
+                            small.map(|(id, _)| *id).unwrap_or(0),
+                            self.pip_corner,
+                            self.pip_large,
+                            self.pip_swapped,
+                        );
+                        let need_recomp = self
+                            .pip_comp_cache
+                            .as_ref()
+                            .map(|(k, _)| *k != key)
+                            .unwrap_or(true);
+                        if need_recomp {
+                            let label = if self.pip_swapped {
+                                self.active_watch
+                                    .as_ref()
+                                    .map(|w| format!("CH {:02} {}", w.channel_number, w.callsign))
+                            } else {
+                                self.pip_watch
+                                    .as_ref()
+                                    .map(|w| format!("CH {:02} {}", w.channel_number, w.callsign))
+                            };
+                            let comp = victr_core::pip::composite_pip_frame(
+                                big.map(|(_, f)| f.as_ref()),
+                                small.map(|(_, f)| f.as_ref()),
+                                self.pip_corner,
+                                self.pip_large,
+                                label.as_deref(),
+                            );
+                            self.image_counter += 1;
+                            self.pip_comp_cache = Some((key, (self.image_counter, Arc::new(comp))));
+                        }
+                        fi.image = self.pip_comp_cache.as_ref().map(|(_, img)| img.clone());
+                        if self.s.pattern != Pattern::Video {
+                            fi.u.pattern = Pattern::Image.id();
+                        }
+                        fi.badge = if !self.pip_swapped && self.s.pattern == Pattern::Video {
+                            self.current_active_badge()
+                        } else {
+                            None
+                        };
+                    } else {
+                        fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
+                        fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                    }
                     if let Some(t0) = self.seamless_fade_in_at {
                         let fade_in = (t0.elapsed().as_secs_f32() / 0.40).clamp(0.0, 1.0);
                         fi.u.contrast *= fade_in;

@@ -14,6 +14,7 @@ pub mod badge;
 pub mod gpu;
 pub mod guide;
 pub mod osd;
+pub mod pip;
 pub mod provider;
 pub mod settings;
 pub mod shaders;
