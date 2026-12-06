@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use victr_core::badge;
 use victr_core::gpu::{FrameInput, Gpu};
@@ -237,6 +237,203 @@ fn mux_video_and_s16le(video_path: &Path, audio_path: &Path, out_path: &Path) ->
         ));
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ Live Video Output (V4L2 Virtual Cam / OBS Stream)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoOutKind {
+    /// Linux `v4l2loopback` virtual camera device (e.g. `"/dev/video10"`).
+    VirtualCam(String),
+    /// Low-latency live network stream for OBS Media Source / VLC / LAN (e.g. `"udp://127.0.0.1:1234?pkt_size=1316"`, `"rtmp://..."`, `"srt://..."`).
+    NetworkStream(String),
+}
+
+impl VideoOutKind {
+    pub fn label(&self) -> String {
+        match self {
+            VideoOutKind::VirtualCam(dev) => format!("Virtual Cam ({dev})"),
+            VideoOutKind::NetworkStream(url) => format!("Stream ({url})"),
+        }
+    }
+
+    pub fn ffmpeg_output_args(&self) -> Vec<String> {
+        match self {
+            VideoOutKind::VirtualCam(dev) => vec![
+                "-vf".into(),
+                "format=yuv420p".into(),
+                "-f".into(),
+                "v4l2".into(),
+                dev.clone(),
+            ],
+            VideoOutKind::NetworkStream(url) => {
+                let low = url.trim().to_ascii_lowercase();
+                let fmt = if low.starts_with("rtmp://") || low.starts_with("rtmps://") {
+                    "flv"
+                } else {
+                    "mpegts"
+                };
+                vec![
+                    "-c:v".into(),
+                    "libx264".into(),
+                    "-preset".into(),
+                    "ultrafast".into(),
+                    "-tune".into(),
+                    "zerolatency".into(),
+                    "-b:v".into(),
+                    "8000k".into(),
+                    "-maxrate".into(),
+                    "10000k".into(),
+                    "-bufsize".into(),
+                    "4000k".into(),
+                    "-g".into(),
+                    "30".into(),
+                    "-pix_fmt".into(),
+                    "yuv420p".into(),
+                    "-f".into(),
+                    fmt.into(),
+                    url.trim().to_string(),
+                ]
+            }
+        }
+    }
+}
+
+/// Discovers Linux `/dev/video*` V4L2 devices and their human-readable driver labels.
+pub fn list_v4l2_outputs() -> Vec<(String, String)> {
+    let mut found: Vec<(u32, String, String)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/class/video4linux") else {
+        return Vec::new();
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        let Some(num_str) = name.strip_prefix("video") else { continue };
+        let Ok(num) = num_str.parse::<u32>() else { continue };
+        let dev = format!("/dev/{name}");
+        if !Path::new(&dev).exists() {
+            continue;
+        }
+        let label = std::fs::read_to_string(ent.path().join("name"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| name.clone());
+        found.push((num, dev, label));
+    }
+    found.sort_by_key(|(num, _, _)| *num);
+    found.into_iter().map(|(_, dev, lbl)| (dev, lbl)).collect()
+}
+
+pub struct LiveVideoOut {
+    pub kind: VideoOutKind,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub frames_sent: u64,
+    pub last_error: Arc<Mutex<String>>,
+    tx: Option<SyncSender<Vec<u8>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveVideoOut {
+    pub fn start(kind: VideoOutKind, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        let w = (width & !1).max(4);
+        let h = (height & !1).max(4);
+        let fps = fps.clamp(15, 60);
+
+        if let VideoOutKind::VirtualCam(ref dev) = kind {
+            if !Path::new(dev).exists() {
+                return Err(format!(
+                    "Virtual camera device {dev} not found (load v4l2loopback first)."
+                ));
+            }
+        }
+
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+        for a in kind.ffmpeg_output_args() {
+            cmd.arg(a);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Couldn't start ffmpeg video output: {e}"))?;
+
+        let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+        let last_error = Arc::new(Mutex::new(String::new()));
+        let err_bg = last_error.clone();
+        let (tx, rx) = sync_channel::<Vec<u8>>(2);
+        let join = std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+            drop(stdin);
+            let _ = child.kill();
+            if let Ok(out) = child.wait_with_output() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    *err_bg.lock().unwrap() = err;
+                }
+            }
+        });
+
+        Ok(Self {
+            kind,
+            width: w,
+            height: h,
+            fps,
+            frames_sent: 0,
+            last_error,
+            tx: Some(tx),
+            join: Some(join),
+        })
+    }
+
+    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+        // If the window/CRT resized, seamlessly restart the ffmpeg output pipe at the new size!
+        if w != self.width || h != self.height {
+            if let Ok(restarted) = Self::start(self.kind.clone(), w, h, self.fps) {
+                let prev_frames = self.frames_sent;
+                *self = restarted;
+                self.frames_sent = prev_frames;
+            } else {
+                return;
+            }
+        }
+        if let Some(ref tx) = self.tx {
+            if tx.try_send(rgba).is_ok() {
+                self.frames_sent += 1;
+            }
+        }
+    }
+
+    pub fn error_text(&self) -> String {
+        self.last_error.lock().unwrap().clone()
+    }
+}
+
+impl Drop for LiveVideoOut {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
 }
 
 // ------------------------------------------------------------------ Offline Deterministic Renderer
@@ -871,4 +1068,29 @@ pub fn render_show_offline(script_path: &Path, out_path: &Path) -> Result<(), St
         out_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_out_kind_generates_v4l2_mpegts_and_rtmp_ffmpeg_args() {
+        let vcam = VideoOutKind::VirtualCam("/dev/video10".into());
+        let args = vcam.ffmpeg_output_args();
+        assert!(args.contains(&"v4l2".to_string()));
+        assert!(args.contains(&"/dev/video10".to_string()));
+
+        let udp = VideoOutKind::NetworkStream("udp://127.0.0.1:1234?pkt_size=1316".into());
+        let uargs = udp.ffmpeg_output_args();
+        assert!(uargs.contains(&"mpegts".to_string()));
+        assert!(uargs.contains(&"zerolatency".to_string()));
+
+        let rtmp = VideoOutKind::NetworkStream("rtmp://localhost/live/victr".into());
+        let rargs = rtmp.ffmpeg_output_args();
+        assert!(rargs.contains(&"flv".to_string()));
+
+        // V4L2 discovery must succeed cleanly without panicking
+        let _ = list_v4l2_outputs();
+    }
 }

@@ -551,9 +551,14 @@ pub struct CrtApp {
     shutdown_flushes: Vec<std::thread::JoinHandle<()>>,
     fs_since: std::time::Instant,
     last_pointer_move: std::time::Instant,
-    // Live CRT-only video recorder, Stage Cue-Sheet director & Live UDP OSC receiver
+    // Live CRT-only video recorder, Virtual Cam / OBS stream out, Stage Cue-Sheet director & OSC
     recorder: Option<crate::recorder::LiveRecorder>,
     rec_status: String,
+    video_out: Option<crate::recorder::LiveVideoOut>,
+    vcam_devices: Vec<(String, String)>,
+    vcam_dev_input: String,
+    stream_out_url: String,
+    video_out_status: String,
     director: Option<crate::director::DirectorRuntime>,
     director_playing: bool,
     director_script_path: Option<PathBuf>,
@@ -586,7 +591,8 @@ impl Drop for CrtApp {
                 }
             }
         }
-        // Finalize any active live video recording cleanly before tearing down audio/video.
+        // Finalize any active live video recording & virtual cam/stream cleanly before tearing down.
+        self.video_out = None;
         if let Some(rec) = self.recorder.take() {
             let _ = rec.stop(self.audio.as_ref());
         }
@@ -1041,6 +1047,11 @@ impl CrtApp {
             last_pointer_move: std::time::Instant::now(),
             recorder: None,
             rec_status: String::new(),
+            video_out: None,
+            vcam_devices: crate::recorder::list_v4l2_outputs(),
+            vcam_dev_input: "/dev/video10".into(),
+            stream_out_url: "udp://127.0.0.1:1234?pkt_size=1316".into(),
+            video_out_status: String::new(),
             director: None,
             director_playing: false,
             director_script_path: None,
@@ -1322,9 +1333,40 @@ impl CrtApp {
         }
     }
 
+    pub fn start_video_out(&mut self, kind: crate::recorder::VideoOutKind) {
+        self.video_out = None;
+        let w = self.hdr_status.crt_window_px[0].max(640);
+        let h = self.hdr_status.crt_window_px[1].max(480);
+        let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
+        let lbl = kind.label();
+        match crate::recorder::LiveVideoOut::start(kind, w, h, fps) {
+            Ok(out) => {
+                self.video_out_status = format!("Live out active -> {lbl} ({}x{} @ {}fps)", out.width, out.height, out.fps);
+                self.video_out = Some(out);
+                self.osd.show_action("VIDEO OUT LIVE");
+            }
+            Err(e) => {
+                self.video_out_status = e;
+                self.osd.show_action("VIDEO OUT FAILED");
+            }
+        }
+    }
+
+    pub fn stop_video_out(&mut self) {
+        self.video_out = None;
+        self.video_out_status = "Live video output stopped.".into();
+        self.osd.show_action("VIDEO OUT OFF");
+    }
+
     pub fn push_recorded_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
-        if let Some(ref mut rec) = self.recorder {
-            rec.push_frame(w, h, rgba);
+        match (&mut self.recorder, &mut self.video_out) {
+            (Some(rec), Some(vout)) => {
+                vout.push_frame(w, h, rgba.clone());
+                rec.push_frame(w, h, rgba);
+            }
+            (Some(rec), None) => rec.push_frame(w, h, rgba),
+            (None, Some(vout)) => vout.push_frame(w, h, rgba),
+            (None, None) => {}
         }
     }
 
@@ -1373,6 +1415,101 @@ impl CrtApp {
                 if !self.rec_status.is_empty() {
                     ui.label(RichText::new(&self.rec_status).small().color(Color32::from_rgb(156, 224, 186)));
                 }
+
+                ui.add_space(4.0);
+                ui.separator();
+                // Live Video Output: OBS Virtual Camera (v4l2loopback) & Low-Latency OBS Network Stream
+                ui.label(RichText::new("Live Video Output (OBS / Virtual Camera)").strong().small());
+                let active_vcam = self
+                    .video_out
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.kind, crate::recorder::VideoOutKind::VirtualCam(_)));
+                let active_stream = self
+                    .video_out
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.kind, crate::recorder::VideoOutKind::NetworkStream(_)));
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Virtual Cam:").small());
+                    egui::ComboBox::from_id_salt("vcam_dev_combo")
+                        .selected_text(&self.vcam_dev_input)
+                        .width(145.0)
+                        .show_ui(ui, |ui| {
+                            for (dev, name) in &self.vcam_devices {
+                                ui.selectable_value(&mut self.vcam_dev_input, dev.clone(), format!("{dev} · {name}"));
+                            }
+                            ui.selectable_value(&mut self.vcam_dev_input, "/dev/video10".into(), "/dev/video10 (custom)");
+                        });
+                    ui.add(egui::TextEdit::singleline(&mut self.vcam_dev_input).desired_width(96.0));
+                    if ui.small_button("↻").on_hover_text("Rescan /dev/video* devices").clicked() {
+                        self.vcam_devices = crate::recorder::list_v4l2_outputs();
+                    }
+                    if active_vcam {
+                        if ui
+                            .small_button(RichText::new("■ Stop Cam").color(Color32::from_rgb(255, 110, 100)).strong())
+                            .clicked()
+                        {
+                            self.stop_video_out();
+                        }
+                    } else if ui
+                        .small_button("Start Virtual Cam")
+                        .on_hover_text("Feed clean CRT output into a v4l2loopback device for OBS / Discord / Zoom")
+                        .clicked()
+                    {
+                        let dev = self.vcam_dev_input.trim().to_string();
+                        self.start_video_out(crate::recorder::VideoOutKind::VirtualCam(dev));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("OBS Stream:").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.stream_out_url)
+                            .hint_text("udp://127.0.0.1:1234?pkt_size=1316")
+                            .desired_width(220.0),
+                    );
+                    if active_stream {
+                        if ui
+                            .small_button(RichText::new("■ Stop Stream").color(Color32::from_rgb(255, 110, 100)).strong())
+                            .clicked()
+                        {
+                            self.stop_video_out();
+                        }
+                    } else if ui
+                        .small_button("Start OBS Stream")
+                        .on_hover_text("Stream low-latency H.264 MPEG-TS (or RTMP/SRT) straight to an OBS Media Source")
+                        .clicked()
+                    {
+                        let url = self.stream_out_url.trim().to_string();
+                        self.start_video_out(crate::recorder::VideoOutKind::NetworkStream(url));
+                    }
+                });
+                if let Some(ref vout) = self.video_out {
+                    let err = vout.error_text();
+                    if !err.is_empty() {
+                        ui.label(RichText::new(format!("Output error: {err}")).small().color(Color32::from_rgb(248, 122, 108)));
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "● LIVE {} · {}x{} · {} frames",
+                                vout.kind.label(),
+                                vout.width,
+                                vout.height,
+                                vout.frames_sent
+                            ))
+                            .small()
+                            .monospace()
+                            .color(Color32::from_rgb(124, 242, 166)),
+                        );
+                    }
+                } else if !self.video_out_status.is_empty() {
+                    ui.label(RichText::new(&self.video_out_status).small().weak());
+                }
+                ui.label(
+                    RichText::new("OBS Media Source (zero setup): uncheck Local File → udp://127.0.0.1:1234?fifo_size=500000&overrun_nonfatal=1")
+                        .small()
+                        .monospace()
+                        .weak(),
+                );
 
                 ui.add_space(4.0);
                 ui.separator();
@@ -11990,6 +12127,19 @@ impl CrtApp {
                                 {
                                     self.toggle_recording();
                                 }
+                                if let Some(ref vout) = self.video_out {
+                                    if ui
+                                        .button(
+                                            RichText::new("● LIVE OUT")
+                                                .color(Color32::from_rgb(124, 242, 166))
+                                                .strong(),
+                                        )
+                                        .on_hover_text(format!("{} — click to stop", vout.kind.label()))
+                                        .clicked()
+                                    {
+                                        self.stop_video_out();
+                                    }
+                                }
                                 ui.separator();
                                 lamp(ui, self.sim.h_locked, "H", "Line oscillator locked to the incoming sync.");
                                 lamp(ui, self.sim.v_locked, "V", "Field oscillator locked (picture not rolling).");
@@ -13086,7 +13236,7 @@ impl CrtApp {
             focus_cmd,
             close_cmd: self.pending_close,
             take_screenshot,
-            record_frame: self.recorder.is_some(),
+            record_frame: self.recorder.is_some() || self.video_out.is_some(),
         }
     }
 }

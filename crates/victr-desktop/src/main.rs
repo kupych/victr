@@ -47,6 +47,8 @@ struct CliArgs {
     render_output: Option<PathBuf>,
     live_script: Option<PathBuf>,
     osc_port: Option<u16>,
+    vcam_dev: Option<String>,
+    stream_url: Option<String>,
     preset: Option<usize>,
     zoom: Option<f32>,
     pattern: Option<usize>,
@@ -66,6 +68,8 @@ fn parse_args() -> CliArgs {
     let mut render_output: Option<PathBuf> = None;
     let mut live_script: Option<PathBuf> = None;
     let mut osc_port: Option<u16> = None;
+    let mut vcam_dev: Option<String> = None;
+    let mut stream_url: Option<String> = None;
     let mut preset: Option<usize> = None;
     let mut zoom: Option<f32> = None;
     let mut pattern: Option<usize> = None;
@@ -105,6 +109,12 @@ fn parse_args() -> CliArgs {
             } else {
                 osc_port = Some(9000);
             }
+        } else if args[i] == "--vcam" && i + 1 < args.len() {
+            vcam_dev = Some(args[i + 1].clone());
+            i += 1;
+        } else if args[i] == "--stream" && i + 1 < args.len() {
+            stream_url = Some(args[i + 1].clone());
+            i += 1;
         } else if args[i] == "--preset" && i + 1 < args.len() {
             preset = args[i + 1].parse().ok();
             i += 1;
@@ -143,6 +153,8 @@ fn parse_args() -> CliArgs {
         render_output,
         live_script,
         osc_port,
+        vcam_dev,
+        stream_url,
         preset,
         zoom,
         pattern,
@@ -284,6 +296,11 @@ impl Runtime {
         }
         if let Some(ref script_p) = cli.live_script {
             app.load_director_script(script_p);
+        }
+        if let Some(ref dev) = cli.vcam_dev {
+            app.start_video_out(crate::recorder::VideoOutKind::VirtualCam(dev.clone()));
+        } else if let Some(ref url) = cli.stream_url {
+            app.start_video_out(crate::recorder::VideoOutKind::NetworkStream(url.clone()));
         }
         if cli.floating && !shot {
             app.set_floating_tv(true);
