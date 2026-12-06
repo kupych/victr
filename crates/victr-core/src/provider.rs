@@ -167,8 +167,8 @@ pub fn source_badge(provider_id: &str) -> &'static str {
         "CFG"
     } else if provider_id == "retro" {
         "GAME"
-    } else if provider_id == "mtv" {
-        "MTV"
+    } else if provider_id == "music_video" {
+        "MUSIC"
     } else if provider_id.starts_with("custom") {
         "EXT"
     } else {

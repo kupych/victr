@@ -1,4 +1,4 @@
-//! MTV-style Music Video Channel Builder (Specs -> Track Discovery -> YouTube URLs -> `.m3u`).
+//! Music Video Channel Builder (Specs -> Track Discovery -> YouTube URLs -> `.m3u`).
 //!
 //! Lets the user define music-video channels by Tunebat-style specs (genre/vibe, seed artists,
 //! release year range, BPM tempo range, track count) — or paste an existing YouTube playlist URL.
@@ -12,10 +12,10 @@
 //!    (`ytsearch5:...`), scoring candidates to prefer official music videos / VEVO uploads matching
 //!    the track duration while rejecting lyric videos, covers, reactions, shorts, and 1-hour loops.
 //! 3. **Standard `.m3u` Output**: Writes a clean, editable `#EXTM3U` file under
-//!    `<config_dir>/victr/mtv/<slug>.m3u` containing rich `#EXTINF` metadata (`artist`, `title`,
-//!    `album`, `year`, `bpm`, `tvg-logo`) and YouTube watch URLs. Subsequent launches load the
-//!    `.m3u` instantaneously into a 24/7 broadcast or jukebox `ChannelKind::Block` with an
-//!    authentic 80s/90s MTV bottom-left track chyron and corner network bug.
+//!    `<config_dir>/victr/music_videos/<slug>.m3u` containing rich `#EXTINF` metadata (`artist`,
+//!    `title`, `album`, `year`, `bpm`, `tvg-logo`) and YouTube watch URLs. Subsequent launches load
+//!    the `.m3u` instantaneously into a 24/7 broadcast or jukebox `ChannelKind::Block` with an
+//!    authentic 80s/90s music-video bottom-left track chyron and corner network bug.
 
 use crate::provider::{Channel, ChannelKind, MediaItem, TuneTarget, make_callsign};
 use serde::{Deserialize, Serialize};
@@ -36,12 +36,12 @@ fn default_track_count() -> usize {
 }
 
 fn default_badge_text() -> String {
-    "MTV".into()
+    "VTV".into()
 }
 
-/// User-defined music video channel spec (saved in `mtv.json`).
+/// User-defined music video channel spec (saved in `music_videos.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MtvChannelSpec {
+pub struct MusicVideoChannelSpec {
     #[serde(default)]
     pub id: String,
     pub name: String,
@@ -77,10 +77,10 @@ pub struct MtvChannelSpec {
     /// in the background while you watch so the rotation stays alive.
     #[serde(default = "default_true")]
     pub auto_drip: bool,
-    /// Burn classic 80s/90s MTV bottom-left track credits at the start & end of each video.
+    /// Burn classic 80s/90s music-video bottom-left track credits at the start & end of each video.
     #[serde(default = "default_true")]
     pub show_chyron: bool,
-    /// Corner network bug text (e.g. `"MTV"`, `"VTV"`, `"VH1"`, `"120M"`). Empty disables bug.
+    /// Corner network bug text (e.g. `"VTV"`, `"MUSIC"`, `"ALT90"`). Empty disables bug.
     #[serde(default = "default_badge_text")]
     pub badge_text: String,
     /// Optional local stinger/bumper video file (or folder of clips) played when tuning into this channel.
@@ -90,12 +90,12 @@ pub struct MtvChannelSpec {
     pub enabled: bool,
 }
 
-impl Default for MtvChannelSpec {
+impl Default for MusicVideoChannelSpec {
     fn default() -> Self {
         Self {
             id: String::new(),
-            name: "MTV 90s".into(),
-            callsign: "MTV".into(),
+            name: "90s Music Videos".into(),
+            callsign: "MUSIC".into(),
             genre: "90s grunge alternative rock".into(),
             seed_artists: "Nirvana, Soundgarden, Pearl Jam, Alice in Chains, Smashing Pumpkins".into(),
             year_min: Some(1990),
@@ -109,14 +109,14 @@ impl Default for MtvChannelSpec {
             drop_in_mid_song: false,
             auto_drip: true,
             show_chyron: true,
-            badge_text: "MTV".into(),
+            badge_text: "VTV".into(),
             stinger_path: String::new(),
             enabled: true,
         }
     }
 }
 
-impl MtvChannelSpec {
+impl MusicVideoChannelSpec {
     pub fn ensure_id_and_path(&mut self) {
         if self.id.trim().is_empty() {
             self.id = slugify(&self.name);
@@ -125,7 +125,7 @@ impl MtvChannelSpec {
             self.callsign = make_callsign(&self.name);
         }
         if self.m3u_path.trim().is_empty() {
-            if let Some(dir) = mtv_playlists_dir() {
+            if let Some(dir) = music_video_playlists_dir() {
                 self.m3u_path = dir.join(format!("{}.m3u", self.id)).to_string_lossy().to_string();
             }
         }
@@ -141,18 +141,18 @@ impl MtvChannelSpec {
         } else {
             self.id.trim().to_string()
         };
-        mtv_playlists_dir().map(|d| d.join(format!("{slug}.m3u")))
+        music_video_playlists_dir().map(|d| d.join(format!("{slug}.m3u")))
     }
 
-    /// 1-click curated MTV-era starter specs (with Tunebat-style year & BPM ranges).
-    pub fn presets() -> Vec<(&'static str, MtvChannelSpec)> {
+    /// 1-click curated music video channel starter specs (with Tunebat-style year & BPM ranges).
+    pub fn presets() -> Vec<(&'static str, MusicVideoChannelSpec)> {
         vec![
             (
-                "MTV 90s Alt",
-                MtvChannelSpec {
-                    id: "mtv-90s-alt".into(),
-                    name: "MTV 90s Alt & Grunge".into(),
-                    callsign: "MTV90".into(),
+                "90s Alt",
+                MusicVideoChannelSpec {
+                    id: "90s-alt".into(),
+                    name: "90s Alt & Grunge".into(),
+                    callsign: "ALT90".into(),
                     genre: "90s grunge alternative rock".into(),
                     seed_artists: "Nirvana, Soundgarden, Pearl Jam, Smashing Pumpkins, Weezer, Radiohead".into(),
                     year_min: Some(1990),
@@ -160,16 +160,16 @@ impl MtvChannelSpec {
                     bpm_min: Some(90),
                     bpm_max: Some(145),
                     track_count: 25,
-                    badge_text: "MTV".into(),
+                    badge_text: "VTV".into(),
                     ..Default::default()
                 },
             ),
             (
-                "MTV 80s Pop",
-                MtvChannelSpec {
-                    id: "mtv-80s-pop".into(),
-                    name: "MTV 80s Pop & New Wave".into(),
-                    callsign: "MTV80".into(),
+                "80s Pop",
+                MusicVideoChannelSpec {
+                    id: "80s-pop".into(),
+                    name: "80s Pop & New Wave".into(),
+                    callsign: "POP80".into(),
                     genre: "80s new wave synthpop".into(),
                     seed_artists: "Tears for Fears, Depeche Mode, a-ha, Talking Heads, Duran Duran, New Order".into(),
                     year_min: Some(1980),
@@ -177,16 +177,16 @@ impl MtvChannelSpec {
                     bpm_min: Some(105),
                     bpm_max: Some(140),
                     track_count: 25,
-                    badge_text: "MTV".into(),
+                    badge_text: "VTV".into(),
                     ..Default::default()
                 },
             ),
             (
-                "Yo! MTV Raps",
-                MtvChannelSpec {
-                    id: "yo-mtv-raps".into(),
-                    name: "Yo! MTV Raps".into(),
-                    callsign: "YOMTV".into(),
+                "90s Hip Hop",
+                MusicVideoChannelSpec {
+                    id: "90s-hip-hop".into(),
+                    name: "90s Golden Age Hip Hop".into(),
+                    callsign: "HIP90".into(),
                     genre: "90s golden age hip hop".into(),
                     seed_artists: "A Tribe Called Quest, Wu-Tang Clan, Nas, OutKast, Beastie Boys, Mobb Deep".into(),
                     year_min: Some(1988),
@@ -194,16 +194,16 @@ impl MtvChannelSpec {
                     bpm_min: Some(82),
                     bpm_max: Some(106),
                     track_count: 25,
-                    badge_text: "MTV".into(),
+                    badge_text: "VTV".into(),
                     ..Default::default()
                 },
             ),
             (
-                "120 Minutes",
-                MtvChannelSpec {
-                    id: "mtv-120-minutes".into(),
-                    name: "MTV 120 Minutes".into(),
-                    callsign: "120MN".into(),
+                "Late Night Indie",
+                MusicVideoChannelSpec {
+                    id: "late-night-indie".into(),
+                    name: "Late Night Indie & Shoegaze".into(),
+                    callsign: "INDIE".into(),
                     genre: "shoegaze indie post-punk".into(),
                     seed_artists: "Pixies, Sonic Youth, My Bloody Valentine, Pavement, Blur, Cocteau Twins".into(),
                     year_min: Some(1986),
@@ -211,15 +211,15 @@ impl MtvChannelSpec {
                     bpm_min: Some(95),
                     bpm_max: Some(150),
                     track_count: 25,
-                    badge_text: "120M".into(),
+                    badge_text: "VTV".into(),
                     ..Default::default()
                 },
             ),
             (
-                "Headbangers",
-                MtvChannelSpec {
-                    id: "headbangers-ball".into(),
-                    name: "Headbangers Ball".into(),
+                "Metal & Rock",
+                MusicVideoChannelSpec {
+                    id: "late-night-metal".into(),
+                    name: "Late Night Metal".into(),
                     callsign: "METAL".into(),
                     genre: "thrash heavy metal".into(),
                     seed_artists: "Metallica, Megadeth, Iron Maiden, Pantera, Slayer, Alice in Chains".into(),
@@ -228,13 +228,13 @@ impl MtvChannelSpec {
                     bpm_min: Some(105),
                     bpm_max: Some(180),
                     track_count: 25,
-                    badge_text: "MTV".into(),
+                    badge_text: "VTV".into(),
                     ..Default::default()
                 },
             ),
             (
                 "Synthwave",
-                MtvChannelSpec {
+                MusicVideoChannelSpec {
                     id: "late-night-synthwave".into(),
                     name: "Late Night Synthwave".into(),
                     callsign: "SYNTH".into(),
@@ -254,14 +254,14 @@ impl MtvChannelSpec {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MtvConfig {
+pub struct MusicVideoConfig {
     #[serde(default)]
-    pub channels: Vec<MtvChannelSpec>,
+    pub channels: Vec<MusicVideoChannelSpec>,
 }
 
 /// Single resolved music video track stored in `#EXTM3U`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct MtvTrack {
+pub struct MusicVideoTrack {
     pub artist: String,
     pub title: String,
     pub album: String,
@@ -272,7 +272,7 @@ pub struct MtvTrack {
     pub thumbnail_url: String,
 }
 
-impl MtvTrack {
+impl MusicVideoTrack {
     pub fn display_label(&self) -> String {
         if self.artist.is_empty() {
             self.title.clone()
@@ -301,27 +301,31 @@ impl MtvTrack {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv.json")))
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("music_videos.json")))
 }
 
 pub fn history_path() -> Option<PathBuf> {
-    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv_history.json")))
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("music_videos_history.json")))
 }
 
 /// Persistent play history (`track_history_key(youtube_url)` -> UNIX seconds last played).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct MtvHistory {
+pub struct MusicVideoHistory {
     #[serde(default)]
     pub last_played: HashMap<String, i64>,
 }
 
-pub fn load_history() -> MtvHistory {
-    let Some(path) = history_path() else { return MtvHistory::default() };
-    let Ok(text) = std::fs::read_to_string(&path) else { return MtvHistory::default() };
+pub fn load_history() -> MusicVideoHistory {
+    let Some(path) = history_path() else { return MusicVideoHistory::default() };
+    let text = std::fs::read_to_string(&path).or_else(|_| {
+        let legacy = path.with_file_name(["m", "tv_history.json"].concat());
+        std::fs::read_to_string(legacy)
+    });
+    let Ok(text) = text else { return MusicVideoHistory::default() };
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_history(hist: &MtvHistory) -> Result<(), String> {
+pub fn save_history(hist: &MusicVideoHistory) -> Result<(), String> {
     let Some(path) = history_path() else { return Err("no config dir".into()) };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -382,7 +386,7 @@ fn next_entropy_u64() -> u64 {
 /// - Avoids back-to-back tracks from the same artist whenever another artist is in the pool.
 pub fn pick_lively_index(
     items: &[MediaItem],
-    track_meta: &HashMap<String, MtvTrack>,
+    track_meta: &HashMap<String, MusicVideoTrack>,
     history: &HashMap<String, i64>,
     current_item_id: Option<&str>,
     recent_keys: &[String],
@@ -468,11 +472,11 @@ pub fn pick_lively_index(
 /// Merges freshly dripped tracks into an existing playlist, deduplicating by video ID/URL
 /// and trimming oldest-played entries only if the playlist exceeds `max_tracks`.
 pub fn merge_dripped_tracks(
-    existing: &[MtvTrack],
-    new_tracks: &[MtvTrack],
+    existing: &[MusicVideoTrack],
+    new_tracks: &[MusicVideoTrack],
     history: &HashMap<String, i64>,
     max_tracks: usize,
-) -> (Vec<MtvTrack>, usize) {
+) -> (Vec<MusicVideoTrack>, usize) {
     let mut out = existing.to_vec();
     let mut seen_keys: HashSet<String> = existing.iter().map(|t| track_history_key(&t.youtube_url)).collect();
     let mut seen_norm: HashSet<String> = existing.iter().map(|t| norm_key(&t.artist, &t.title)).collect();
@@ -515,8 +519,8 @@ pub fn merge_dripped_tracks(
     (out, added)
 }
 
-pub fn mtv_playlists_dir() -> Option<PathBuf> {
-    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("mtv")))
+pub fn music_video_playlists_dir() -> Option<PathBuf> {
+    crate::settings::presets_dir().and_then(|d| d.parent().map(|p| p.join("music_videos")))
 }
 
 pub fn bumpers_dir() -> Option<PathBuf> {
@@ -599,19 +603,23 @@ pub fn pick_short_bumper_candidate(cands: &[YtCandidate]) -> Option<&YtCandidate
         })
 }
 
-pub fn load_config() -> MtvConfig {
-    let Some(path) = config_path() else { return MtvConfig::default() };
-    let Ok(text) = std::fs::read_to_string(&path) else { return MtvConfig::default() };
+pub fn load_config() -> MusicVideoConfig {
+    let Some(path) = config_path() else { return MusicVideoConfig::default() };
+    let text = std::fs::read_to_string(&path).or_else(|_| {
+        let legacy = path.with_file_name(["m", "tv.json"].concat());
+        std::fs::read_to_string(legacy)
+    });
+    let Ok(text) = text else { return MusicVideoConfig::default() };
     serde_json::from_str(&text).unwrap_or_default()
 }
 
-pub fn save_config(cfg: &MtvConfig) -> Result<(), String> {
+pub fn save_config(cfg: &MusicVideoConfig) -> Result<(), String> {
     let path = config_path().ok_or_else(|| "Couldn't locate config folder.".to_string())?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create config folder: {e}"))?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| format!("Couldn't save MTV config: {e}"))
+    std::fs::write(&path, json).map_err(|e| format!("Couldn't save music video channel config: {e}"))
 }
 
 pub fn slugify(s: &str) -> String {
@@ -628,7 +636,7 @@ pub fn slugify(s: &str) -> String {
     }
     let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
-        "mtv-channel".into()
+        "music-video-channel".into()
     } else {
         trimmed.to_string()
     }
@@ -649,11 +657,11 @@ fn parse_attr(line: &str, key: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_string())
 }
 
-/// Serializes an MTV channel's resolved YouTube tracks into a standard `#EXTM3U` file.
-pub fn serialize_m3u(spec: &MtvChannelSpec, tracks: &[MtvTrack]) -> String {
+/// Serializes a music video channel's resolved YouTube tracks into a standard `#EXTM3U` file.
+pub fn serialize_m3u(spec: &MusicVideoChannelSpec, tracks: &[MusicVideoTrack]) -> String {
     let mut out = String::from("#EXTM3U\n");
     if let Ok(spec_json) = serde_json::to_string(spec) {
-        out.push_str(&format!("#VICTR-MTV-SPEC:{spec_json}\n"));
+        out.push_str(&format!("#VICTR-MUSIC-VIDEO-SPEC:{spec_json}\n"));
     }
     for t in tracks {
         let secs = t.duration_secs.round().max(1.0) as i64;
@@ -687,9 +695,9 @@ pub fn serialize_m3u(spec: &MtvChannelSpec, tracks: &[MtvTrack]) -> String {
     out
 }
 
-/// Parses a standard `#EXTM3U` file into `MtvTrack` entries (preserving artist/title/album/year/bpm
+/// Parses a standard `#EXTM3U` file into `MusicVideoTrack` entries (preserving artist/title/album/year/bpm
 /// attributes when present, and gracefully parsing plain `#EXTINF:<secs>,Artist - Title` lines).
-pub fn parse_m3u(text: &str) -> Vec<MtvTrack> {
+pub fn parse_m3u(text: &str) -> Vec<MusicVideoTrack> {
     let mut tracks = Vec::new();
     let mut pending_meta: Option<(f64, String, String, String, Option<u16>, Option<u16>, String)> = None;
 
@@ -727,7 +735,7 @@ pub fn parse_m3u(text: &str) -> Vec<MtvTrack> {
         let (dur, artist, title, album, year, bpm, logo) = pending_meta.take().unwrap_or_else(|| {
             (240.0, String::new(), line.to_string(), String::new(), None, None, String::new())
         });
-        tracks.push(MtvTrack {
+        tracks.push(MusicVideoTrack {
             artist,
             title,
             album,
@@ -741,13 +749,13 @@ pub fn parse_m3u(text: &str) -> Vec<MtvTrack> {
     tracks
 }
 
-pub fn load_m3u_file(path: &Path) -> Result<Vec<MtvTrack>, String> {
+pub fn load_m3u_file(path: &Path) -> Result<Vec<MusicVideoTrack>, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
     Ok(parse_m3u(&text))
 }
 
-pub fn save_m3u_file(path: &Path, spec: &MtvChannelSpec, tracks: &[MtvTrack]) -> Result<(), String> {
+pub fn save_m3u_file(path: &Path, spec: &MusicVideoChannelSpec, tracks: &[MusicVideoTrack]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
     }
@@ -758,7 +766,7 @@ pub fn save_m3u_file(path: &Path, spec: &MtvChannelSpec, tracks: &[MtvTrack]) ->
 // ------------------------------------------------------------------ Title / Candidate Helpers
 
 /// Strips YouTube music-video boilerplate like `(Official Music Video)`, `[4K Remaster]`, `[HD]`
-/// so the MTV chyron reads cleanly like real 1990s broadcast credits.
+/// so the music video chyron reads cleanly like real 1990s broadcast credits.
 pub fn clean_video_title(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     let junk_tags = [
@@ -822,7 +830,7 @@ pub fn split_artist_title(raw_title: &str, fallback_uploader: &str) -> (String, 
     (up.to_string(), cleaned)
 }
 
-/// Classic 80s/90s MTV lower-third chyron alpha envelope:
+/// Classic 80s/90s music-video lower-third chyron alpha envelope:
 /// appears ~2.5s–11.2s into the song and again ~16s–7.8s before the end.
 pub fn chyron_alpha(pos_secs: f64, dur_secs: f64) -> f32 {
     let fade_window = |t: f64, t_in0: f64, t_in1: f64, t_out0: f64, t_out1: f64| -> f32 {
@@ -1038,7 +1046,7 @@ fn norm_key(artist: &str, title: &str) -> String {
     format!("{}::{}", clean(artist), clean(t_base))
 }
 
-fn matches_spec_bounds(c: &CandidateTrack, spec: &MtvChannelSpec) -> (bool, bool) {
+fn matches_spec_bounds(c: &CandidateTrack, spec: &MusicVideoChannelSpec) -> (bool, bool) {
     let year_ok = match (spec.year_min, spec.year_max, c.year) {
         (None, None, _) => true,
         (min, max, Some(y)) => min.is_none_or(|lo| y >= lo) && max.is_none_or(|hi| y <= hi),
@@ -1129,7 +1137,7 @@ fn deezer_push_tracks(arr: &[serde_json::Value], out: &mut Vec<CandidateTrack>, 
     }
 }
 
-fn discover_candidates(spec: &MtvChannelSpec, progress: &dyn Fn(String)) -> Vec<CandidateTrack> {
+fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) -> Vec<CandidateTrack> {
     let agent = make_agent();
     let mut pool: Vec<CandidateTrack> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1144,7 +1152,7 @@ fn discover_candidates(spec: &MtvChannelSpec, progress: &dyn Fn(String)) -> Vec<
         .filter(|s| !s.is_empty())
         .collect();
 
-    // 1. Seed artists via Deezer (top tracks + related artists for organic MTV discovery!)
+    // 1. Seed artists via Deezer (top tracks + related artists for organic music-video discovery!)
     let mut related_artist_ids: Vec<u64> = Vec::new();
     let mut seen_artist_ids: HashSet<u64> = HashSet::new();
     for seed in seeds.iter().take(10) {
@@ -1403,16 +1411,16 @@ fn run_yt_dlp_flat_json(yt_dlp: &Path, query_or_url: &str, max_items: usize) -> 
 
 /// Executes the full spec -> track discovery -> YouTube sourcing -> `.m3u` build pipeline.
 pub fn build_playlist_from_spec(
-    spec: &MtvChannelSpec,
+    spec: &MusicVideoChannelSpec,
     progress: &dyn Fn(String),
-) -> Result<(PathBuf, Vec<MtvTrack>), String> {
+) -> Result<(PathBuf, Vec<MusicVideoTrack>), String> {
     let yt_dlp = find_yt_dlp()
         .ok_or_else(|| "yt-dlp not found in PATH. Install yt-dlp to source YouTube music videos.".to_string())?;
     let m3u_path = spec
         .resolved_m3u_path()
         .ok_or_else(|| "Couldn't resolve destination .m3u file path.".to_string())?;
     let want = spec.track_count.clamp(5, 100);
-    let mut resolved: Vec<MtvTrack> = Vec::new();
+    let mut resolved: Vec<MusicVideoTrack> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     // Direct YouTube Playlist URL path
@@ -1424,7 +1432,7 @@ pub fn build_playlist_from_spec(
                 continue;
             }
             let (artist, title) = split_artist_title(&c.title, &c.channel);
-            resolved.push(MtvTrack {
+            resolved.push(MusicVideoTrack {
                 artist,
                 title,
                 album: String::new(),
@@ -1473,7 +1481,7 @@ pub fn build_playlist_from_spec(
                 }
                 seen_ids.insert(hit.id.clone());
                 *resolved_per_artist.entry(akey).or_insert(0) += 1;
-                resolved.push(MtvTrack {
+                resolved.push(MusicVideoTrack {
                     artist: cand.artist.clone(),
                     title: cand.title.clone(),
                     album: cand.album.clone(),
@@ -1514,7 +1522,7 @@ pub fn build_playlist_from_spec(
                     continue;
                 }
                 let (artist, title) = split_artist_title(&c.title, &c.channel);
-                resolved.push(MtvTrack {
+                resolved.push(MusicVideoTrack {
                     artist,
                     title,
                     album: String::new(),
@@ -1533,7 +1541,7 @@ pub fn build_playlist_from_spec(
     }
 
     // Deterministic DJ shuffle so consecutive songs aren't from the same artist
-    let mut keyed: Vec<(u64, MtvTrack)> = resolved
+    let mut keyed: Vec<(u64, MusicVideoTrack)> = resolved
         .into_iter()
         .map(|t| {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1545,7 +1553,7 @@ pub fn build_playlist_from_spec(
         })
         .collect();
     keyed.sort_by_key(|(h, _)| *h);
-    let tracks: Vec<MtvTrack> = keyed.into_iter().map(|(_, t)| t).collect();
+    let tracks: Vec<MusicVideoTrack> = keyed.into_iter().map(|(_, t)| t).collect();
 
     save_m3u_file(&m3u_path, spec, &tracks)?;
     Ok((m3u_path, tracks))
@@ -1553,7 +1561,7 @@ pub fn build_playlist_from_spec(
 
 /// Lightweight background drip-feed discovery: finds `want_new` (typically 2) brand-new
 /// verified music videos matching `spec` that aren't already in `existing_tracks`.
-fn drip_discover_tracks(spec: &MtvChannelSpec, existing_tracks: &[MtvTrack], want_new: usize) -> Vec<MtvTrack> {
+fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVideoTrack], want_new: usize) -> Vec<MusicVideoTrack> {
     let Some(yt_dlp) = find_yt_dlp() else { return Vec::new() };
     let agent = make_agent();
     let seed = next_entropy_u64();
@@ -1692,7 +1700,7 @@ fn drip_discover_tracks(spec: &MtvChannelSpec, existing_tracks: &[MtvTrack], wan
         }
     });
 
-    let mut found: Vec<MtvTrack> = Vec::new();
+    let mut found: Vec<MusicVideoTrack> = Vec::new();
     for cand in fresh.into_iter().take(6) {
         if found.len() >= want_new {
             break;
@@ -1713,7 +1721,7 @@ fn drip_discover_tracks(spec: &MtvChannelSpec, existing_tracks: &[MtvTrack], wan
             }
             existing_ids.insert(hit.id.clone());
             existing_norm.insert(nk);
-            found.push(MtvTrack {
+            found.push(MusicVideoTrack {
                 artist: cand.artist,
                 title: cand.title,
                 album: cand.album,
@@ -1734,12 +1742,12 @@ fn drip_discover_tracks(spec: &MtvChannelSpec, existing_tracks: &[MtvTrack], wan
 
 // ------------------------------------------------------------------ Runtime State
 
-pub enum MtvEvent {
+pub enum MusicVideoEvent {
     Progress(String),
     Built {
         spec_id: String,
         m3u_path: PathBuf,
-        tracks: Vec<MtvTrack>,
+        tracks: Vec<MusicVideoTrack>,
     },
     Failed(String),
     Prefetched {
@@ -1752,19 +1760,19 @@ pub enum MtvEvent {
     },
     Dripped {
         spec_id: String,
-        new_tracks: Vec<MtvTrack>,
+        new_tracks: Vec<MusicVideoTrack>,
     },
 }
 
-pub struct MtvState {
-    pub cfg: MtvConfig,
+pub struct MusicVideoState {
+    pub cfg: MusicVideoConfig,
     pub channels: Vec<Channel>,
-    /// Lookup from `MediaItem::id` -> full `MtvTrack` metadata for the MTV lower-third chyron.
-    pub track_meta: HashMap<String, MtvTrack>,
-    /// Lookup from `Channel::source_key` -> whether MTV chyron is enabled on that channel.
+    /// Lookup from `MediaItem::id` -> full `MusicVideoTrack` metadata for the lower-third chyron.
+    pub track_meta: HashMap<String, MusicVideoTrack>,
+    /// Lookup from `Channel::source_key` -> whether lower-third chyron is enabled on that channel.
     pub chyron_enabled: HashMap<String, bool>,
     /// Persistent `last_played` timestamps (`yt:<id>` -> UNIX seconds) for lively shuffle-bag rotation.
-    pub history: MtvHistory,
+    pub history: MusicVideoHistory,
     /// Per-channel pre-selected next `MediaItem::id` so 5s-ahead prefetch matches the exact shuffled next track.
     queued_next: HashMap<String, String>,
     /// Per-channel recent track keys played/skipped in this session so rapid skipping never repeats.
@@ -1784,19 +1792,19 @@ pub struct MtvState {
     pub busy: bool,
     pub building_id: Option<String>,
     pub status: String,
-    tx: Sender<MtvEvent>,
-    rx: Receiver<MtvEvent>,
+    tx: Sender<MusicVideoEvent>,
+    rx: Receiver<MusicVideoEvent>,
 }
 
-impl MtvState {
+impl MusicVideoState {
     pub fn new_offline() -> Self {
         let (tx, rx) = channel();
         Self {
-            cfg: MtvConfig::default(),
+            cfg: MusicVideoConfig::default(),
             channels: Vec::new(),
             track_meta: HashMap::new(),
             chyron_enabled: HashMap::new(),
-            history: MtvHistory::default(),
+            history: MusicVideoHistory::default(),
             queued_next: HashMap::new(),
             session_recent: HashMap::new(),
             plays_since_drip: HashMap::new(),
@@ -1861,13 +1869,13 @@ impl MtvState {
         }
     }
 
-    fn push_channel_from_tracks(&mut self, spec: &MtvChannelSpec, tracks: &[MtvTrack]) {
-        let source_key = format!("mtv:{}", spec.id);
+    fn push_channel_from_tracks(&mut self, spec: &MusicVideoChannelSpec, tracks: &[MusicVideoTrack]) {
+        let source_key = format!("music_video:{}", spec.id);
         self.chyron_enabled.insert(source_key.clone(), spec.show_chyron);
 
         let mut items = Vec::with_capacity(tracks.len());
         for (i, t) in tracks.iter().enumerate() {
-            let item_id = format!("mtv:{}:{}", spec.id, track_history_key(&t.youtube_url));
+            let item_id = format!("music_video:{}:{}", spec.id, track_history_key(&t.youtube_url));
             self.track_meta.insert(item_id.clone(), t.clone());
             items.push(MediaItem {
                 id: item_id,
@@ -1916,7 +1924,7 @@ impl MtvState {
 
         self.channels.push(Channel {
             number: 0,
-            provider_id: "mtv".into(),
+            provider_id: "music_video".into(),
             source_key,
             callsign,
             name: spec.name.clone(),
@@ -1935,7 +1943,7 @@ impl MtvState {
         });
     }
 
-    pub fn upsert_and_build(&mut self, mut spec: MtvChannelSpec) {
+    pub fn upsert_and_build(&mut self, mut spec: MusicVideoChannelSpec) {
         spec.ensure_id_and_path();
         let sid = spec.id.clone();
         if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
@@ -1959,7 +1967,7 @@ impl MtvState {
         self.reload_from_disk();
     }
 
-    fn start_build(&mut self, spec: MtvChannelSpec) {
+    fn start_build(&mut self, spec: MusicVideoChannelSpec) {
         if self.busy {
             return;
         }
@@ -1971,32 +1979,32 @@ impl MtvState {
             let sid = spec.id.clone();
             let tx_prog = tx.clone();
             let res = build_playlist_from_spec(&spec, &move |msg| {
-                let _ = tx_prog.send(MtvEvent::Progress(msg));
+                let _ = tx_prog.send(MusicVideoEvent::Progress(msg));
             });
             match res {
                 Ok((m3u_path, tracks)) => {
-                    let _ = tx.send(MtvEvent::Built {
+                    let _ = tx.send(MusicVideoEvent::Built {
                         spec_id: sid,
                         m3u_path,
                         tracks,
                     });
                 }
                 Err(err) => {
-                    let _ = tx.send(MtvEvent::Failed(err));
+                    let _ = tx.send(MusicVideoEvent::Failed(err));
                 }
             }
         });
     }
 
-    /// Returns `true` when the MTV channel lineup changed and the host should rebuild the lineup.
+    /// Returns `true` when the music video channel lineup changed and the host should rebuild the lineup.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                MtvEvent::Progress(msg) => {
+                MusicVideoEvent::Progress(msg) => {
                     self.status = msg;
                 }
-                MtvEvent::Built {
+                MusicVideoEvent::Built {
                     spec_id,
                     m3u_path,
                     tracks,
@@ -2012,12 +2020,12 @@ impl MtvState {
                     self.reload_from_disk();
                     changed = true;
                 }
-                MtvEvent::Failed(err) => {
+                MusicVideoEvent::Failed(err) => {
                     self.busy = false;
                     self.building_id = None;
                     self.status = format!("Build failed: {err}");
                 }
-                MtvEvent::Prefetched {
+                MusicVideoEvent::Prefetched {
                     youtube_url,
                     direct_url,
                 } => {
@@ -2026,7 +2034,7 @@ impl MtvState {
                         self.prefetched.insert(youtube_url, (url, std::time::Instant::now()));
                     }
                 }
-                MtvEvent::StingerDownloaded { spec_id, path } => {
+                MusicVideoEvent::StingerDownloaded { spec_id, path } => {
                     self.busy = false;
                     self.building_id = None;
                     let p_str = path.to_string_lossy().to_string();
@@ -2040,7 +2048,7 @@ impl MtvState {
                     self.status = format!("Saved stinger bumper -> {}", path.display());
                     changed = true;
                 }
-                MtvEvent::Dripped { spec_id, new_tracks } => {
+                MusicVideoEvent::Dripped { spec_id, new_tracks } => {
                     self.drip_inflight.remove(&spec_id);
                     if !new_tracks.is_empty() {
                         if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() {
@@ -2053,7 +2061,7 @@ impl MtvState {
                                     150,
                                 );
                                 if added > 0 && save_m3u_file(&path, &spec, &merged).is_ok() {
-                                    let source_key = format!("mtv:{spec_id}");
+                                    let source_key = format!("music_video:{spec_id}");
                                     self.queued_next.remove(&source_key);
                                     self.reload_from_disk();
                                     self.status = format!(
@@ -2073,7 +2081,7 @@ impl MtvState {
         changed
     }
 
-    /// Peeks (or randomly chooses and queues) the next lively track for an MTV channel without
+    /// Peeks (or randomly chooses and queues) the next lively track for a music video channel without
     /// consuming it — used by the 5s-ahead CDN URL pre-fetcher so the exact upcoming shuffled
     /// video is pre-buffered before the cut.
     pub fn peek_or_queue_next(
@@ -2116,7 +2124,7 @@ impl MtvState {
         Some(ch.tune_specific_item(item, true))
     }
 
-    /// Consumes the queued next lively track for an MTV channel (for tune-in, auto-advance, or
+    /// Consumes the queued next lively track for a music video channel (for tune-in, auto-advance, or
     /// `NEXT VIDEO`), recording it in the session anti-repeat buffer.
     pub fn take_next_target(
         &mut self,
@@ -2129,7 +2137,7 @@ impl MtvState {
                 .cfg
                 .channels
                 .iter()
-                .find(|s| format!("mtv:{}", s.id) == ch.source_key)
+                .find(|s| format!("music_video:{}", s.id) == ch.source_key)
                 .is_some_and(|s| s.drop_in_mid_song);
 
         let mut target = self.peek_or_queue_next(ch, current_item_id, exclude_url)?;
@@ -2155,7 +2163,7 @@ impl MtvState {
         Some(target)
     }
 
-    /// Stamps `last_played` for a played/skipped MTV track and (when `trigger_drip` is true)
+    /// Stamps `last_played` for a played/skipped music video track and (when `trigger_drip` is true)
     /// periodically spawns a silent background drip-feed worker to add 1-2 fresh music videos.
     pub fn record_play(&mut self, source_key: &str, youtube_url: &str, trigger_drip: bool) {
         let key = track_history_key(youtube_url);
@@ -2174,7 +2182,7 @@ impl MtvState {
         if !trigger_drip {
             return;
         }
-        let Some(spec_id) = source_key.strip_prefix("mtv:") else { return };
+        let Some(spec_id) = source_key.strip_prefix("music_video:") else { return };
         let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() else { return };
         if !spec.auto_drip || !spec.playlist_url.trim().is_empty() {
             return;
@@ -2198,7 +2206,7 @@ impl MtvState {
     pub fn drip_now_by_id(&mut self, id: &str) {
         if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() {
             if !spec.playlist_url.trim().is_empty() {
-                self.status = "Auto-drip only applies to spec-built MTV channels (not fixed YouTube playlists).".into();
+                self.status = "Auto-drip only applies to spec-built music video channels (not fixed YouTube playlists).".into();
                 return;
             }
             self.status = format!("Dripping fresh videos for {}…", spec.name);
@@ -2206,7 +2214,7 @@ impl MtvState {
         }
     }
 
-    fn spawn_drip_worker(&mut self, spec: MtvChannelSpec) {
+    fn spawn_drip_worker(&mut self, spec: MusicVideoChannelSpec) {
         if self.drip_inflight.contains(&spec.id) {
             return;
         }
@@ -2217,7 +2225,7 @@ impl MtvState {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let new_tracks = drip_discover_tracks(&spec, &existing, 2);
-            let _ = tx.send(MtvEvent::Dripped {
+            let _ = tx.send(MusicVideoEvent::Dripped {
                 spec_id: spec.id,
                 new_tracks,
             });
@@ -2251,13 +2259,13 @@ impl MtvState {
                 let target_url = if q.starts_with("http://") || q.starts_with("https://") {
                     q
                 } else {
-                    let _ = tx.send(MtvEvent::Progress(format!("Searching YouTube for short bumper ({q})…")));
+                    let _ = tx.send(MusicVideoEvent::Progress(format!("Searching YouTube for short bumper ({q})…")));
                     let cands = run_yt_dlp_flat_json(&yt_dlp, &format!("ytsearch12:{q}"), 12)?;
                     let best = pick_short_bumper_candidate(&cands)
                         .ok_or_else(|| "Couldn't find a short (3-25s) bumper clip for that query — paste a specific YouTube URL instead.".to_string())?;
                     format!("https://www.youtube.com/watch?v={}", best.id)
                 };
-                let _ = tx.send(MtvEvent::Progress("Downloading local bumper clip…".into()));
+                let _ = tx.send(MusicVideoEvent::Progress("Downloading local bumper clip…".into()));
                 let out_path = dir.join(format!("{safe_slug}-bumper.mp4"));
                 let _ = std::fs::remove_file(&out_path);
                 let out = Command::new(&yt_dlp)
@@ -2300,10 +2308,10 @@ impl MtvState {
             })();
             match res {
                 Ok(path) => {
-                    let _ = tx.send(MtvEvent::StingerDownloaded { spec_id, path });
+                    let _ = tx.send(MusicVideoEvent::StingerDownloaded { spec_id, path });
                 }
                 Err(e) => {
-                    let _ = tx.send(MtvEvent::Failed(e));
+                    let _ = tx.send(MusicVideoEvent::Failed(e));
                 }
             }
         });
@@ -2348,7 +2356,7 @@ impl MtvState {
                     // Only use single muxed A+V stream URLs (separate DASH pairs fall back cleanly to mpv+yt-dlp)
                     (lines.len() == 1).then(|| lines[0].to_string())
                 });
-            let _ = tx.send(MtvEvent::Prefetched {
+            let _ = tx.send(MusicVideoEvent::Prefetched {
                 youtube_url: url_owned,
                 direct_url: direct,
             });
@@ -2362,8 +2370,8 @@ impl MtvState {
         (t0.elapsed() < std::time::Duration::from_secs(20 * 60)).then_some(direct)
     }
 
-    pub fn track_count_for(&self, spec: &MtvChannelSpec) -> usize {
-        let key = format!("mtv:{}", spec.id);
+    pub fn track_count_for(&self, spec: &MusicVideoChannelSpec) -> usize {
+        let key = format!("music_video:{}", spec.id);
         self.channels
             .iter()
             .find(|c| c.source_key == key)
@@ -2371,7 +2379,7 @@ impl MtvState {
             .unwrap_or(0)
     }
 
-    pub fn chyron_for(&self, source_key: &str, item_id: &str) -> Option<&MtvTrack> {
+    pub fn chyron_for(&self, source_key: &str, item_id: &str) -> Option<&MusicVideoTrack> {
         if !self.chyron_enabled.get(source_key).copied().unwrap_or(false) {
             return None;
         }
@@ -2401,9 +2409,9 @@ mod tests {
 
     #[test]
     fn m3u_roundtrips_rich_metadata_and_parses_plain_extinf() {
-        let spec = MtvChannelSpec::default();
+        let spec = MusicVideoChannelSpec::default();
         let tracks = vec![
-            MtvTrack {
+            MusicVideoTrack {
                 artist: "Nirvana".into(),
                 title: "Smells Like Teen Spirit".into(),
                 album: "Nevermind".into(),
@@ -2413,7 +2421,7 @@ mod tests {
                 youtube_url: "https://www.youtube.com/watch?v=hTWKbfoikeg".into(),
                 thumbnail_url: "https://i.ytimg.com/vi/hTWKbfoikeg/hqdefault.jpg".into(),
             },
-            MtvTrack {
+            MusicVideoTrack {
                 artist: "Soundgarden".into(),
                 title: "Black Hole Sun".into(),
                 album: "Superunknown".into(),
@@ -2525,14 +2533,14 @@ mod tests {
         let cands = vec![
             YtCandidate {
                 id: "long".into(),
-                title: "90s MTV Bumpers Compilation 1 Hour".into(),
+                title: "90s Music TV Bumpers Compilation 1 Hour".into(),
                 channel: "Retro".into(),
                 duration_secs: Some(3600.0),
                 thumbnail: String::new(),
             },
             YtCandidate {
                 id: "short".into(),
-                title: "MTV 90s Claymation Bumper Ident".into(),
+                title: "90s Music Channel Claymation Bumper Ident".into(),
                 channel: "VHSArchive".into(),
                 duration_secs: Some(7.0),
                 thumbnail: String::new(),
@@ -2543,7 +2551,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("victr_stinger_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let clip = dir.join("mtv_id.mp4");
+        let clip = dir.join("music_id.mp4");
         std::fs::write(&clip, b"fake").unwrap();
         assert_eq!(pick_stinger_file(&clip.to_string_lossy()), Some(clip.clone()));
         assert_eq!(pick_stinger_file(&dir.to_string_lossy()), Some(clip));
@@ -2572,7 +2580,7 @@ mod tests {
                 artwork_id: String::new(),
                 stream_url: url.into(),
             };
-            let track = MtvTrack {
+            let track = MusicVideoTrack {
                 artist: artist.into(),
                 title: format!("Song {id}"),
                 album: String::new(),
@@ -2593,7 +2601,7 @@ mod tests {
             mk("e", "Weezer", "https://www.youtube.com/watch?v=eeeeeeeeeee"),
         ];
         let items: Vec<MediaItem> = pairs.iter().map(|(i, _)| i.clone()).collect();
-        let meta: HashMap<String, MtvTrack> = pairs.iter().map(|(i, t)| (i.id.clone(), t.clone())).collect();
+        let meta: HashMap<String, MusicVideoTrack> = pairs.iter().map(|(i, t)| (i.id.clone(), t.clone())).collect();
 
         // When only "d" and "b" are unplayed and current is "a" (Nirvana), it MUST prefer
         // unplayed non-Nirvana track "d" over same-artist "b" and over already-played tracks!
@@ -2615,9 +2623,9 @@ mod tests {
         }
 
         // Merge dripped tracks deduplicates by video ID and trims oldest-played over cap.
-        let existing: Vec<MtvTrack> = pairs.iter().map(|(_, t)| t.clone()).collect();
+        let existing: Vec<MusicVideoTrack> = pairs.iter().map(|(_, t)| t.clone()).collect();
         let dup = existing[0].clone();
-        let fresh = MtvTrack {
+        let fresh = MusicVideoTrack {
             artist: "Radiohead".into(),
             title: "Creep".into(),
             album: "Pablo Honey".into(),

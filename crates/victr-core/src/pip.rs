@@ -104,7 +104,7 @@ pub fn next_pip_audio_preset(mix: f32) -> (f32, &'static str) {
 ///
 /// - `big` may be `None` (black raster) or any `(w, h, rgba8)` buffer (scaled cleanly to `640×480`).
 /// - `small` may be `None` while the PiP tuner is buffering; in that case a classic dark-blue
-///   Sony sub-tuner screen with optional `tuning_label` (e.g. `"CH 42 MTV"`) is rendered inside
+///   Sony sub-tuner screen with optional `tuning_label` (e.g. `"CH 42 MUSIC"`) is rendered inside
 ///   the framed inset.
 pub fn composite_pip_frame(
     big: Option<&(usize, usize, Vec<u8>)>,
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn scales_non_640x480_big_and_renders_tuning_slate_when_small_missing() {
         let big = solid_frame(256, 224, [15, 90, 45, 255]); // SNES-style retro frame
-        let out = composite_pip_frame(Some(&big), None, BadgeCorner::BottomRight, false, Some("CH 42 MTV"));
+        let out = composite_pip_frame(Some(&big), None, BadgeCorner::BottomRight, false, Some("CH 42 MUSIC"));
         assert_eq!((out.0, out.1), (640, 480));
         // Background outside inset is scaled big frame.
         assert_eq!(px_at(&out, 100, 100), [15, 90, 45, 255]);

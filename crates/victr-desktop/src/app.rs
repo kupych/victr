@@ -9,7 +9,7 @@ use crate::idle::IdleInhibitor;
 use crate::jellyfin::JellyfinManager;
 use crate::m3u::M3uManager;
 use crate::mpv::{Player, StartOpts};
-use crate::mtv::{MtvChannelSpec, MtvState};
+use crate::music_video::{MusicVideoChannelSpec, MusicVideoState};
 use crate::mpv_bootstrap::{self, BootstrapState, MpvBootstrap};
 use crate::osd::TvOsd;
 use crate::plex::PlexManager;
@@ -419,7 +419,7 @@ pub struct CrtApp {
     plex: PlexManager,
     folders: FoldersManager,
     m3u: M3uManager,
-    mtv: MtvState,
+    music_video: MusicVideoState,
     custom: CustomProviderManager,
     channels_file: ChannelsFileManager,
     retro: RetroManager,
@@ -460,12 +460,12 @@ pub struct CrtApp {
     m3u_ch_logo: String,
     m3u_ch_is_web: bool,
     m3u_pl_url: String,
-    mtv_draft: MtvChannelSpec,
-    mtv_year_min: String,
-    mtv_year_max: String,
-    mtv_bpm_min: String,
-    mtv_bpm_max: String,
-    mtv_consecutive_skips: u8,
+    music_video_draft: MusicVideoChannelSpec,
+    music_video_year_min: String,
+    music_video_year_max: String,
+    music_video_bpm_min: String,
+    music_video_bpm_max: String,
+    music_video_consecutive_skips: u8,
     seamless_transition: bool,
     seamless_started_at: std::time::Instant,
     seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
@@ -882,10 +882,10 @@ impl CrtApp {
             } else {
                 M3uManager::new()
             },
-            mtv: if screenshot_mode && !std::env::var_os("VICTR_GUIDE_CONNECT").is_some() {
-                MtvState::new_offline()
+            music_video: if screenshot_mode && !std::env::var_os("VICTR_GUIDE_CONNECT").is_some() {
+                MusicVideoState::new_offline()
             } else {
-                MtvState::new()
+                MusicVideoState::new()
             },
             custom: if screenshot_mode && !std::env::var_os("VICTR_GUIDE_CONNECT").is_some() {
                 CustomProviderManager::new_offline()
@@ -939,12 +939,12 @@ impl CrtApp {
             m3u_ch_logo: String::new(),
             m3u_ch_is_web: false,
             m3u_pl_url: String::new(),
-            mtv_draft: MtvChannelSpec::default(),
-            mtv_year_min: "1990".into(),
-            mtv_year_max: "1999".into(),
-            mtv_bpm_min: "90".into(),
-            mtv_bpm_max: "145".into(),
-            mtv_consecutive_skips: 0,
+            music_video_draft: MusicVideoChannelSpec::default(),
+            music_video_year_min: "1990".into(),
+            music_video_year_max: "1999".into(),
+            music_video_bpm_min: "90".into(),
+            music_video_bpm_max: "145".into(),
+            music_video_consecutive_skips: 0,
             seamless_transition: false,
             seamless_started_at: std::time::Instant::now(),
             seamless_outgoing_frame: None,
@@ -1679,7 +1679,7 @@ impl CrtApp {
     }
 
     fn any_source_busy(&self) -> bool {
-        self.jellyfin.busy || self.plex.busy || self.folders.busy || self.m3u.busy || self.mtv.busy || self.custom.busy
+        self.jellyfin.busy || self.plex.busy || self.folders.busy || self.m3u.busy || self.music_video.busy || self.custom.busy
     }
 
     fn raw_provider_channels(&self) -> Vec<&Channel> {
@@ -1689,7 +1689,7 @@ impl CrtApp {
                 + self.plex.channels.len()
                 + self.folders.channels.len()
                 + self.m3u.channels.len()
-                + self.mtv.channels.len()
+                + self.music_video.channels.len()
                 + self.custom.channels.len()
                 + 1,
         );
@@ -1701,7 +1701,7 @@ impl CrtApp {
         out.extend(self.plex.channels.iter());
         out.extend(self.folders.channels.iter());
         out.extend(self.m3u.channels.iter());
-        out.extend(self.mtv.channels.iter());
+        out.extend(self.music_video.channels.iter());
         out.extend(self.custom.channels.iter());
         out
     }
@@ -1741,7 +1741,7 @@ impl CrtApp {
                 + self.plex.channels.len()
                 + self.folders.channels.len()
                 + self.m3u.channels.len()
-                + self.mtv.channels.len()
+                + self.music_video.channels.len()
                 + self.custom.channels.len()
                 + self.channels_file.channels.len()
                 + 1,
@@ -1754,7 +1754,7 @@ impl CrtApp {
         raw.extend(self.plex.channels.iter().cloned());
         raw.extend(self.folders.channels.iter().cloned());
         raw.extend(self.m3u.channels.iter().cloned());
-        raw.extend(self.mtv.channels.iter().cloned());
+        raw.extend(self.music_video.channels.iter().cloned());
         raw.extend(self.custom.channels.iter().cloned());
         let block_res = channels_file::build_block_channels(&self.channels_file.cfg, &raw);
         if !block_res.hidden_source_keys.is_empty() {
@@ -1890,14 +1890,14 @@ impl CrtApp {
             .and_then(|n| self.channel_by_number(n))
             .and_then(|ch| ch.badge.clone().map(|b| (b, ch.callsign.clone())));
 
-        // Optional authentic 80s/90s MTV bottom-left lower-third track chyron (intro & outro credits)
-        let mtv_chyron = self.big_watch().and_then(|w| {
-            if w.provider_id != "mtv" {
+        // Optional authentic 80s/90s music-video bottom-left lower-third track chyron (intro & outro credits)
+        let music_video_chyron = self.big_watch().and_then(|w| {
+            if w.provider_id != "music_video" {
                 return None;
             }
-            let track = self.mtv.chyron_for(&w.source_key, &w.item_id)?;
-            let mut a = crate::mtv::chyron_alpha(w.last_pos, w.duration_secs);
-            // If the user dropped in mid-video on a 24/7 live MTV channel, pop up the
+            let track = self.music_video.chyron_for(&w.source_key, &w.item_id)?;
+            let mut a = crate::music_video::chyron_alpha(w.last_pos, w.duration_secs);
+            // If the user dropped in mid-video on a 24/7 live music video channel, pop up the
             // lower-third track credits briefly once picture locks in.
             if w.last_pos > 12.0 && w.dwell_secs >= 1.5 && w.dwell_secs <= 8.5 {
                 let d = w.dwell_secs;
@@ -1921,7 +1921,7 @@ impl CrtApp {
             })
         });
 
-        if ch_badge.is_none() && mtv_chyron.is_none() {
+        if ch_badge.is_none() && music_video_chyron.is_none() {
             return None;
         }
 
@@ -1937,8 +1937,8 @@ impl CrtApp {
         } else {
             (None, "none".to_string())
         };
-        let chyron_key = match &mtv_chyron {
-            Some((a, t, sub, q)) => format!("|mtv={a}/{t}/{sub}/{q}"),
+        let chyron_key = match &music_video_chyron {
+            Some((a, t, sub, q)) => format!("|mv={a}/{t}/{sub}/{q}"),
             None => String::new(),
         };
         let key = format!("{base_key}{chyron_key}");
@@ -1954,8 +1954,8 @@ impl CrtApp {
         } else {
             vec![0u8; badge::BADGE_W * badge::BADGE_H * 4]
         };
-        if let Some((ref artist, ref title, ref sub, q)) = mtv_chyron {
-            badge::stamp_mtv_chyron(&mut rgba, artist, title, sub, q as f32 / 16.0);
+        if let Some((ref artist, ref title, ref sub, q)) = music_video_chyron {
+            badge::stamp_music_video_chyron(&mut rgba, artist, title, sub, q as f32 / 16.0);
         }
         self.badge_version = self.badge_version.wrapping_add(1).max(1);
         let entry = (self.badge_version, Arc::new(rgba));
@@ -2388,7 +2388,7 @@ impl CrtApp {
     fn resolve_channel_stinger(&self, provider_id: &str, source_key: &str) -> Option<PathBuf> {
         if let Some(ov) = self.channels_file.find_override(source_key, provider_id) {
             if let Some(ref s) = ov.stinger {
-                if let Some(p) = crate::mtv::pick_stinger_file(s) {
+                if let Some(p) = crate::music_video::pick_stinger_file(s) {
                     return Some(p);
                 }
             }
@@ -2402,15 +2402,15 @@ impl CrtApp {
             };
             let block_id = format!("cfg:block:{idx}:{}", def.name.trim());
             if source_key == expected_id || source_key == block_id {
-                if let Some(p) = crate::mtv::pick_stinger_file(s) {
+                if let Some(p) = crate::music_video::pick_stinger_file(s) {
                     return Some(p);
                 }
             }
         }
-        if provider_id == "mtv" {
-            for spec in &self.mtv.cfg.channels {
-                if format!("mtv:{}", spec.id) == source_key {
-                    if let Some(p) = crate::mtv::pick_stinger_file(&spec.stinger_path) {
+        if provider_id == "music_video" {
+            for spec in &self.music_video.cfg.channels {
+                if format!("music_video:{}", spec.id) == source_key {
+                    if let Some(p) = crate::music_video::pick_stinger_file(&spec.stinger_path) {
                         return Some(p);
                     }
                 }
@@ -2453,7 +2453,7 @@ impl CrtApp {
                 self.sim.switch_channel();
                 self.apply_channel_profile(&target.channel_type, target.profile_override.as_deref());
                 if target.stream_url.contains("youtube.com") || target.stream_url.contains("youtu.be") {
-                    self.mtv.prefetch_stream_url(&target.stream_url);
+                    self.music_video.prefetch_stream_url(&target.stream_url);
                 }
                 self.pending_after_stinger = Some(target.clone());
                 self.playing_stinger = true;
@@ -2511,8 +2511,8 @@ impl CrtApp {
             });
             let _ = settings::save_app_config(&self.app_cfg);
         }
-        let play_url = if target.provider_id == "mtv" {
-            self.mtv
+        let play_url = if target.provider_id == "music_video" {
+            self.music_video
                 .take_prefetched_url(&target.stream_url)
                 .unwrap_or_else(|| target.stream_url.clone())
         } else {
@@ -2520,9 +2520,9 @@ impl CrtApp {
         };
         self.start_video_at(play_url, target.start_secs);
         self.video_name = format!("CH {:02} {}", target.channel_number, target.channel_name);
-        // On seamless MTV video transitions, let the authentic MTV lower-third chyron introduce
+        // On seamless music video transitions, let the authentic lower-third chyron introduce
         // the next track instead of flashing the green TV channel-change OSD.
-        if !(seamless && target.provider_id == "mtv") {
+        if !(seamless && target.provider_id == "music_video") {
             let sub = if target.is_live_clock {
                 format!("LIVE · {}", target.item.short_label())
             } else {
@@ -2589,18 +2589,18 @@ impl CrtApp {
             let ch_num = w.channel_number;
             let item_id = w.item_id.clone();
             let source_key = w.source_key.clone();
-            let is_mtv_ch = w.provider_id == "mtv";
+            let is_mv_ch = w.provider_id == "music_video";
             let Some(ch) = self.channel_by_number(ch_num).cloned() else { return };
             let target = if delta > 0 {
-                if is_mtv_ch {
-                    if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                        self.mtv.record_play(&source_key, &url, false);
+                if is_mv_ch {
+                    if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                        self.music_video.record_play(&source_key, &url, false);
                     }
                     let main_url = self
                         .active_watch
                         .as_ref()
-                        .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
-                    self.mtv.take_next_target(&ch, Some(&item_id), main_url.as_deref())
+                        .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                    self.music_video.take_next_target(&ch, Some(&item_id), main_url.as_deref())
                 } else {
                     ch.next_after(&item_id)
                 }
@@ -2608,9 +2608,9 @@ impl CrtApp {
                 ch.prev_before(&item_id)
             };
             if let Some(t) = target {
-                let is_mtv = t.provider_id == "mtv";
+                let is_mv = t.provider_id == "music_video";
                 self.apply_pip_target(t, false);
-                self.osd.show_action(match (is_mtv, delta > 0) {
+                self.osd.show_action(match (is_mv, delta > 0) {
                     (true, true) => "NEXT VIDEO",
                     (true, false) => "PREV VIDEO",
                     (false, true) => "NEXT EPISODE",
@@ -2632,19 +2632,19 @@ impl CrtApp {
         let ch_num = w.channel_number;
         let item_id = w.item_id.clone();
         let source_key = w.source_key.clone();
-        let is_mtv_ch = w.provider_id == "mtv";
+        let is_mv_ch = w.provider_id == "music_video";
         let Some(ch) = self.channel_by_number(ch_num).cloned() else { return };
         let target = if delta > 0 {
-            if is_mtv_ch {
+            if is_mv_ch {
                 // Stamp the skipped track so it goes to the back of the shuffle-bag rotation.
-                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                    self.mtv.record_play(&source_key, &url, false);
+                if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.music_video.record_play(&source_key, &url, false);
                 }
                 let pip_url = self
                     .pip_watch
                     .as_ref()
-                    .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
-                self.mtv.take_next_target(&ch, Some(&item_id), pip_url.as_deref())
+                    .and_then(|pw| self.music_video.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                self.music_video.take_next_target(&ch, Some(&item_id), pip_url.as_deref())
             } else {
                 ch.next_after(&item_id)
             }
@@ -2652,9 +2652,9 @@ impl CrtApp {
             ch.prev_before(&item_id)
         };
         if let Some(t) = target {
-            let is_mtv = t.provider_id == "mtv";
+            let is_mv = t.provider_id == "music_video";
             self.apply_tune_target_mode(t, true);
-            self.osd.show_action(match (is_mtv, delta > 0) {
+            self.osd.show_action(match (is_mv, delta > 0) {
                 (true, true) => "NEXT VIDEO",
                 (true, false) => "PREV VIDEO",
                 (false, true) => "NEXT EPISODE",
@@ -2682,7 +2682,7 @@ impl CrtApp {
         if !self.has_channels() {
             return;
         }
-        self.mtv_consecutive_skips = 0;
+        self.music_video_consecutive_skips = 0;
         if number == 1 {
             self.playing_stinger = false;
             self.pending_after_stinger = None;
@@ -2739,12 +2739,12 @@ impl CrtApp {
             }
         }
         let now_unix = chrono::Utc::now().timestamp();
-        let resolved = if ch.provider_id == "mtv" {
+        let resolved = if ch.provider_id == "music_video" {
             let pip_url = self
                 .pip_watch
                 .as_ref()
-                .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
-            self.mtv.take_next_target(&ch, None, pip_url.as_deref())
+                .and_then(|pw| self.music_video.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+            self.music_video.take_next_target(&ch, None, pip_url.as_deref())
         } else {
             ch.resolve_now(now_unix)
         };
@@ -2963,12 +2963,12 @@ impl CrtApp {
         }
         self.ensure_channel_episodes(&ch);
         let now_unix = chrono::Utc::now().timestamp();
-        let resolved = if ch.provider_id == "mtv" {
+        let resolved = if ch.provider_id == "music_video" {
             let main_url = self
                 .active_watch
                 .as_ref()
-                .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
-            self.mtv.take_next_target(&ch, None, main_url.as_deref())
+                .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+            self.music_video.take_next_target(&ch, None, main_url.as_deref())
         } else {
             ch.resolve_now(now_unix)
         };
@@ -3002,8 +3002,8 @@ impl CrtApp {
         self.pip_last_ended_item = None;
         self.pip_last_track_osd_seq = 0;
         self.pip_comp_cache = None;
-        // On fresh PiP activation, default to Both (0.5) over games/web/retro so MTV plays
-        // alongside PuzzleScript/SNES, or Main only (0.0) over another video channel.
+        // On fresh PiP activation, default to Both (0.5) over games/web/retro so music video
+        // channels play alongside PuzzleScript/SNES, or Main only (0.0) over another video channel.
         // Preserve the user's chosen mix when auto-advancing between PiP videos!
         if !was_active {
             let main_is_non_video = self.web_player.is_some()
@@ -3013,8 +3013,8 @@ impl CrtApp {
             self.pip_audio_mix = if main_is_non_video { 0.5 } else { 0.0 };
         }
 
-        let play_url = if target.provider_id == "mtv" {
-            self.mtv
+        let play_url = if target.provider_id == "music_video" {
+            self.music_video
                 .take_prefetched_url(&target.stream_url)
                 .unwrap_or_else(|| target.stream_url.clone())
         } else {
@@ -3103,7 +3103,7 @@ impl CrtApp {
             return;
         }
         // Auto-pick the smartest secondary video channel:
-        // 1) previous channel if video-playable, 2) first MTV music video channel, 3) first video channel.
+        // 1) previous channel if video-playable, 2) first music video channel, 3) first video channel.
         let cur = self.current_channel;
         let pick = self
             .previous_channel
@@ -3114,7 +3114,7 @@ impl CrtApp {
             .or_else(|| {
                 self.visible_channels()
                     .into_iter()
-                    .find(|c| Some(c.number) != cur && c.provider_id == "mtv" && Self::channel_supports_pip(c))
+                    .find(|c| Some(c.number) != cur && c.provider_id == "music_video" && Self::channel_supports_pip(c))
                     .map(|c| c.number)
             })
             .or_else(|| {
@@ -4114,12 +4114,12 @@ impl CrtApp {
                                                     .as_ref()
                                                     .and_then(|o| o.stinger.clone())
                                                     .or_else(|| {
-                                                        if ch.provider_id == "mtv" {
-                                                            self.mtv
+                                                        if ch.provider_id == "music_video" {
+                                                            self.music_video
                                                                 .cfg
                                                                 .channels
                                                                 .iter()
-                                                                .find(|s| format!("mtv:{}", s.id) == ch.source_key)
+                                                                .find(|s| format!("music_video:{}", s.id) == ch.source_key)
                                                                 .map(|s| s.stinger_path.clone())
                                                         } else {
                                                             None
@@ -5389,54 +5389,54 @@ impl CrtApp {
                         }
                     });
 
-                // ---- Source 4b: MTV Music Video Channels (Specs -> YouTube -> .m3u)
-                let mtv_count = self.mtv.channels.len();
-                let mtv_hdr = if mtv_count > 0 {
-                    format!("MTV Music Video Channels ({mtv_count} ch)")
+                // ---- Source 4b: Music Video Channels (Specs -> YouTube -> .m3u)
+                let mv_count = self.music_video.channels.len();
+                let mv_hdr = if mv_count > 0 {
+                    format!("Music Video Channels ({mv_count} ch)")
                 } else {
-                    "MTV Music Video Channels (YouTube → .m3u)".to_string()
+                    "Music Video Channels (YouTube → .m3u)".to_string()
                 };
-                egui::CollapsingHeader::new(RichText::new(mtv_hdr).strong().small())
-                    .id_salt("src_mtv")
-                    .default_open(mtv_count > 0 || self.mtv.busy)
+                egui::CollapsingHeader::new(RichText::new(mv_hdr).strong().small())
+                    .id_salt("src_music_video")
+                    .default_open(mv_count > 0 || self.music_video.busy)
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Build an MTV-style music video channel from Tunebat-style specs (genre, era, BPM, seed artists) or a YouTube playlist URL. ViCTR discovers matching tracks, sources official YouTube videos via yt-dlp, and saves a reusable .m3u playlist.")
+                            RichText::new("Build a music video channel from Tunebat-style specs (genre, era, BPM, seed artists) or a YouTube playlist URL. ViCTR discovers matching tracks, sources official YouTube videos via yt-dlp, and saves a reusable .m3u playlist.")
                                 .small()
                                 .weak(),
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Presets:").small().weak());
-                            for (lbl, preset) in MtvChannelSpec::presets() {
+                            for (lbl, preset) in MusicVideoChannelSpec::presets() {
                                 if ui.small_button(lbl).clicked() {
-                                    self.mtv_year_min = preset.year_min.map(|v| v.to_string()).unwrap_or_default();
-                                    self.mtv_year_max = preset.year_max.map(|v| v.to_string()).unwrap_or_default();
-                                    self.mtv_bpm_min = preset.bpm_min.map(|v| v.to_string()).unwrap_or_default();
-                                    self.mtv_bpm_max = preset.bpm_max.map(|v| v.to_string()).unwrap_or_default();
-                                    self.mtv_draft = preset;
+                                    self.music_video_year_min = preset.year_min.map(|v| v.to_string()).unwrap_or_default();
+                                    self.music_video_year_max = preset.year_max.map(|v| v.to_string()).unwrap_or_default();
+                                    self.music_video_bpm_min = preset.bpm_min.map(|v| v.to_string()).unwrap_or_default();
+                                    self.music_video_bpm_max = preset.bpm_max.map(|v| v.to_string()).unwrap_or_default();
+                                    self.music_video_draft = preset;
                                 }
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Name").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.name)
-                                    .hint_text("MTV 90s")
+                                egui::TextEdit::singleline(&mut self.music_video_draft.name)
+                                    .hint_text("90s Music Videos")
                                     .desired_width(150.0),
                             );
                             ui.label(RichText::new("Bug").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.badge_text)
-                                    .hint_text("MTV")
+                                egui::TextEdit::singleline(&mut self.music_video_draft.badge_text)
+                                    .hint_text("VTV")
                                     .desired_width(52.0),
                             );
                             ui.label(RichText::new("Videos").small());
-                            ui.add(egui::DragValue::new(&mut self.mtv_draft.track_count).range(5..=100));
+                            ui.add(egui::DragValue::new(&mut self.music_video_draft.track_count).range(5..=100));
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Genre / Vibe").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.genre)
+                                egui::TextEdit::singleline(&mut self.music_video_draft.genre)
                                     .hint_text("90s grunge, 80s synthpop, hip hop…")
                                     .desired_width(250.0),
                             );
@@ -5444,7 +5444,7 @@ impl CrtApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Seed Artists").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.seed_artists)
+                                egui::TextEdit::singleline(&mut self.music_video_draft.seed_artists)
                                     .hint_text("Nirvana, Soundgarden, Pearl Jam…")
                                     .desired_width(250.0),
                             );
@@ -5452,26 +5452,26 @@ impl CrtApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Years").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_year_min)
+                                egui::TextEdit::singleline(&mut self.music_video_year_min)
                                     .hint_text("1990")
                                     .desired_width(48.0),
                             );
                             ui.label("–");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_year_max)
+                                egui::TextEdit::singleline(&mut self.music_video_year_max)
                                     .hint_text("1999")
                                     .desired_width(48.0),
                             );
                             ui.add_space(6.0);
                             ui.label(RichText::new("BPM").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_bpm_min)
+                                egui::TextEdit::singleline(&mut self.music_video_bpm_min)
                                     .hint_text("90")
                                     .desired_width(42.0),
                             );
                             ui.label("–");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_bpm_max)
+                                egui::TextEdit::singleline(&mut self.music_video_bpm_max)
                                     .hint_text("145")
                                     .desired_width(42.0),
                             );
@@ -5479,7 +5479,7 @@ impl CrtApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Or YT Playlist").small());
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.playlist_url)
+                                egui::TextEdit::singleline(&mut self.music_video_draft.playlist_url)
                                     .hint_text("Optional https://youtube.com/playlist?list=…")
                                     .desired_width(245.0),
                             );
@@ -5488,7 +5488,7 @@ impl CrtApp {
                             ui.label(RichText::new("Stinger").small())
                                 .on_hover_text("Local bumper clip, folder of bumpers, or a YouTube URL to download locally and play on tune-in instead of Teletext");
                             ui.add(
-                                egui::TextEdit::singleline(&mut self.mtv_draft.stinger_path)
+                                egui::TextEdit::singleline(&mut self.music_video_draft.stinger_path)
                                     .hint_text("Optional bumper clip, folder, or YT URL…")
                                     .desired_width(185.0),
                             );
@@ -5497,49 +5497,49 @@ impl CrtApp {
                                     .add_filter("Video", &["mp4", "webm", "mkv", "mov", "avi", "ts", "m4v"])
                                     .pick_file()
                                 {
-                                    self.mtv_draft.stinger_path = p.to_string_lossy().to_string();
+                                    self.music_video_draft.stinger_path = p.to_string_lossy().to_string();
                                 }
                             }
-                            let is_url = self.mtv_draft.stinger_path.trim().starts_with("http://")
-                                || self.mtv_draft.stinger_path.trim().starts_with("https://");
-                            let grab_lbl = if is_url { "Download Clip" } else { "Grab MTV Bumper" };
+                            let is_url = self.music_video_draft.stinger_path.trim().starts_with("http://")
+                                || self.music_video_draft.stinger_path.trim().starts_with("https://");
+                            let grab_lbl = if is_url { "Download Clip" } else { "Grab Bumper" };
                             if ui
-                                .add_enabled(!self.mtv.busy, egui::Button::new(grab_lbl).small())
+                                .add_enabled(!self.music_video.busy, egui::Button::new(grab_lbl).small())
                                 .on_hover_text("Download a short local station-ID bumper into ~/.config/victr/bumpers/ so tuning in plays it immediately while the first music video buffers")
                                 .clicked()
                             {
-                                let slug = if self.mtv_draft.name.trim().is_empty() {
-                                    "mtv".to_string()
+                                let slug = if self.music_video_draft.name.trim().is_empty() {
+                                    "music-video".to_string()
                                 } else {
-                                    crate::mtv::slugify(&self.mtv_draft.name)
+                                    crate::music_video::slugify(&self.music_video_draft.name)
                                 };
                                 let existing_id = self
-                                    .mtv
+                                    .music_video
                                     .cfg
                                     .channels
                                     .iter()
                                     .find(|c| c.id == slug)
                                     .map(|c| c.id.clone());
                                 let query_or_url = if is_url {
-                                    self.mtv_draft.stinger_path.trim().to_string()
+                                    self.music_video_draft.stinger_path.trim().to_string()
                                 } else {
-                                    "90s mtv bumper ident commercial".to_string()
+                                    "90s music television bumper ident commercial".to_string()
                                 };
-                                self.mtv.download_stinger_async(&query_or_url, &slug, existing_id);
+                                self.music_video.download_stinger_async(&query_or_url, &slug, existing_id);
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(&mut self.mtv_draft.auto_drip, "Auto-drip new videos")
+                            ui.checkbox(&mut self.music_video_draft.auto_drip, "Auto-drip new videos")
                                 .on_hover_text("Silently discover and add 1-2 fresh matching music videos into the .m3u every few songs so the channel stays alive");
-                            ui.checkbox(&mut self.mtv_draft.drop_in_mid_song, "Drop in mid-song")
+                            ui.checkbox(&mut self.music_video_draft.drop_in_mid_song, "Drop in mid-song")
                                 .on_hover_text("Start partway into the first song on tune-in like channel-surfing live cable; off (default) starts cleanly at 0:00");
-                            ui.checkbox(&mut self.mtv_draft.show_chyron, "MTV lower-third credits")
+                            ui.checkbox(&mut self.music_video_draft.show_chyron, "Music video lower-third credits")
                                 .on_hover_text("Burn classic 80s/90s Artist & Song credits at the start and end of each video");
-                            let can_build = !self.mtv.busy
-                                && !self.mtv_draft.name.trim().is_empty()
-                                && (!self.mtv_draft.genre.trim().is_empty()
-                                    || !self.mtv_draft.seed_artists.trim().is_empty()
-                                    || !self.mtv_draft.playlist_url.trim().is_empty());
+                            let can_build = !self.music_video.busy
+                                && !self.music_video_draft.name.trim().is_empty()
+                                && (!self.music_video_draft.genre.trim().is_empty()
+                                    || !self.music_video_draft.seed_artists.trim().is_empty()
+                                    || !self.music_video_draft.playlist_url.trim().is_empty());
                             if ui
                                 .add_enabled(
                                     can_build,
@@ -5547,35 +5547,35 @@ impl CrtApp {
                                 )
                                 .clicked()
                             {
-                                let mut spec = self.mtv_draft.clone();
-                                spec.id = crate::mtv::slugify(&spec.name);
+                                let mut spec = self.music_video_draft.clone();
+                                spec.id = crate::music_video::slugify(&spec.name);
                                 spec.m3u_path.clear();
-                                spec.year_min = self.mtv_year_min.trim().parse().ok();
-                                spec.year_max = self.mtv_year_max.trim().parse().ok();
-                                spec.bpm_min = self.mtv_bpm_min.trim().parse().ok();
-                                spec.bpm_max = self.mtv_bpm_max.trim().parse().ok();
-                                self.mtv.upsert_and_build(spec);
+                                spec.year_min = self.music_video_year_min.trim().parse().ok();
+                                spec.year_max = self.music_video_year_max.trim().parse().ok();
+                                spec.bpm_min = self.music_video_bpm_min.trim().parse().ok();
+                                spec.bpm_max = self.music_video_bpm_max.trim().parse().ok();
+                                self.music_video.upsert_and_build(spec);
                             }
                         });
-                        if !self.mtv.status.is_empty() {
-                            let col = if self.mtv.busy {
+                        if !self.music_video.status.is_empty() {
+                            let col = if self.music_video.busy {
                                 Color32::from_rgb(235, 175, 100)
-                            } else if self.mtv.status.starts_with("Build failed") {
+                            } else if self.music_video.status.starts_with("Build failed") {
                                 Color32::from_rgb(248, 122, 108)
                             } else {
                                 Color32::from_rgb(112, 236, 184)
                             };
-                            ui.label(RichText::new(&self.mtv.status).small().color(col));
+                            ui.label(RichText::new(&self.music_video.status).small().color(col));
                         }
-                        if !self.mtv.cfg.channels.is_empty() {
+                        if !self.music_video.cfg.channels.is_empty() {
                             ui.separator();
-                            let specs_snap = self.mtv.cfg.channels.clone();
+                            let specs_snap = self.music_video.cfg.channels.clone();
                             let mut rebuild_id: Option<String> = None;
                             let mut drip_id: Option<String> = None;
                             let mut remove_id: Option<String> = None;
                             let mut toggle_id: Option<(String, bool)> = None;
                             for spec in &specs_snap {
-                                let n_vids = self.mtv.track_count_for(spec);
+                                let n_vids = self.music_video.track_count_for(spec);
                                 ui.horizontal_wrapped(|ui| {
                                     let mut en = spec.enabled;
                                     if ui.checkbox(&mut en, "").changed() {
@@ -5592,7 +5592,7 @@ impl CrtApp {
                                         drip_id = Some(spec.id.clone());
                                     }
                                     if ui
-                                        .add_enabled(!self.mtv.busy, egui::Button::new("Rebuild").small())
+                                        .add_enabled(!self.music_video.busy, egui::Button::new("Rebuild").small())
                                         .on_hover_text("Re-run track discovery & YouTube sourcing into the .m3u file")
                                         .clicked()
                                     {
@@ -5603,13 +5603,13 @@ impl CrtApp {
                                         .on_hover_text("Load these specs back into the builder above")
                                         .clicked()
                                     {
-                                        self.mtv_year_min = spec.year_min.map(|v| v.to_string()).unwrap_or_default();
-                                        self.mtv_year_max = spec.year_max.map(|v| v.to_string()).unwrap_or_default();
-                                        self.mtv_bpm_min = spec.bpm_min.map(|v| v.to_string()).unwrap_or_default();
-                                        self.mtv_bpm_max = spec.bpm_max.map(|v| v.to_string()).unwrap_or_default();
-                                        self.mtv_draft = spec.clone();
+                                        self.music_video_year_min = spec.year_min.map(|v| v.to_string()).unwrap_or_default();
+                                        self.music_video_year_max = spec.year_max.map(|v| v.to_string()).unwrap_or_default();
+                                        self.music_video_bpm_min = spec.bpm_min.map(|v| v.to_string()).unwrap_or_default();
+                                        self.music_video_bpm_max = spec.bpm_max.map(|v| v.to_string()).unwrap_or_default();
+                                        self.music_video_draft = spec.clone();
                                     }
-                                    if ui.small_button("×").on_hover_text("Remove MTV channel").clicked() {
+                                    if ui.small_button("×").on_hover_text("Remove music video channel").clicked() {
                                         remove_id = Some(spec.id.clone());
                                     }
                                 });
@@ -5618,21 +5618,21 @@ impl CrtApp {
                                 }
                             }
                             if let Some((id, en)) = toggle_id {
-                                if let Some(s) = self.mtv.cfg.channels.iter_mut().find(|c| c.id == id) {
+                                if let Some(s) = self.music_video.cfg.channels.iter_mut().find(|c| c.id == id) {
                                     s.enabled = en;
                                 }
-                                let _ = crate::mtv::save_config(&self.mtv.cfg);
-                                self.mtv.reload_from_disk();
+                                let _ = crate::music_video::save_config(&self.music_video.cfg);
+                                self.music_video.reload_from_disk();
                                 self.rebuild_lineup();
                             }
                             if let Some(id) = rebuild_id {
-                                self.mtv.rebuild_by_id(&id);
+                                self.music_video.rebuild_by_id(&id);
                             }
                             if let Some(id) = drip_id {
-                                self.mtv.drip_now_by_id(&id);
+                                self.music_video.drip_now_by_id(&id);
                             }
                             if let Some(id) = remove_id {
-                                self.mtv.remove_by_id(&id);
+                                self.music_video.remove_by_id(&id);
                                 self.rebuild_lineup();
                             }
                         }
@@ -10062,13 +10062,13 @@ impl CrtApp {
         let px_changed = self.plex.poll();
         let dir_changed = self.folders.poll();
         let m3u_changed = self.m3u.poll();
-        let mtv_changed = self.mtv.poll();
-        if let Some(stinger_p) = self.mtv.last_downloaded_stinger.take() {
-            self.mtv_draft.stinger_path = stinger_p;
+        let mv_changed = self.music_video.poll();
+        if let Some(stinger_p) = self.music_video.last_downloaded_stinger.take() {
+            self.music_video_draft.stinger_path = stinger_p;
         }
         let cus_changed = self.custom.poll();
         let (cf_changed, cf_hot) = self.channels_file.poll();
-        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mtv_changed || cus_changed || cf_changed;
+        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mv_changed || cus_changed || cf_changed;
         if any_changed {
             self.rebuild_lineup();
         }
@@ -11045,37 +11045,37 @@ impl CrtApp {
             if rebuild_after_tick {
                 self.rebuild_lineup();
             }
-            // Stamp MTV play history after 8s dwell (and trigger background drip-feed discovery)
+            // Stamp music video play history after 8s dwell (and trigger background drip-feed discovery)
             if let Some((source_key, item_id)) = self.active_watch.as_mut().and_then(|w| {
-                if w.provider_id == "mtv" && !w.reported_start && w.dwell_secs >= 8.0 {
+                if w.provider_id == "music_video" && !w.reported_start && w.dwell_secs >= 8.0 {
                     w.reported_start = true;
                     Some((w.source_key.clone(), w.item_id.clone()))
                 } else {
                     None
                 }
             }) {
-                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                    self.mtv.record_play(&source_key, &url, true);
+                if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.music_video.record_play(&source_key, &url, true);
                 }
             }
-            // Pre-resolve the exact queued next MTV music video's direct CDN stream URL in the
+            // Pre-resolve the exact queued next music video's direct CDN stream URL in the
             // background once the current video has played for 5 seconds so transitions cut cleanly
             // to black and open in ~200ms without waiting on yt-dlp.
             if let Some((ch_num, item_id)) = self.active_watch.as_ref().and_then(|w| {
-                (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
+                (w.provider_id == "music_video" && w.dwell_secs >= 5.0)
                     .then(|| (w.channel_number, w.item_id.clone()))
             }) {
                 if let Some(ch) = self.channel_by_number(ch_num).cloned() {
                     let pip_url = self
                         .pip_watch
                         .as_ref()
-                        .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                        .and_then(|pw| self.music_video.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
                     if let Some(next_url) = self
-                        .mtv
+                        .music_video
                         .peek_or_queue_next(&ch, Some(&item_id), pip_url.as_deref())
                         .map(|t| t.stream_url)
                     {
-                        self.mtv.prefetch_stream_url(&next_url);
+                        self.music_video.prefetch_stream_url(&next_url);
                     }
                 }
             }
@@ -11088,33 +11088,33 @@ impl CrtApp {
                 }
             } else {
                 if self.video_frame_no > 0 {
-                    self.mtv_consecutive_skips = 0;
+                    self.music_video_consecutive_skips = 0;
                 }
-                let is_mtv_dead_video = ended
+                let is_mv_dead_video = ended
                     && self.video_frame_no == 0
-                    && self.mtv_consecutive_skips < 5
-                    && self.active_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
-                if (ended && self.app_cfg.autoplay_next && self.video_frame_no > 0) || is_mtv_dead_video {
+                    && self.music_video_consecutive_skips < 5
+                    && self.active_watch.as_ref().is_some_and(|w| w.provider_id == "music_video");
+                if (ended && self.app_cfg.autoplay_next && self.video_frame_no > 0) || is_mv_dead_video {
                     if let Some(w) = &self.active_watch {
                         if self.last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                             let ch_num = w.channel_number;
                             let item_id = w.item_id.clone();
                             let source_key = w.source_key.clone();
-                            let is_mtv = w.provider_id == "mtv";
+                            let is_mv = w.provider_id == "music_video";
                             self.last_ended_item = Some(item_id.clone());
-                            if is_mtv_dead_video {
-                                self.mtv_consecutive_skips = self.mtv_consecutive_skips.saturating_add(1);
-                                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                                    self.mtv.record_play(&source_key, &url, false);
+                            if is_mv_dead_video {
+                                self.music_video_consecutive_skips = self.music_video_consecutive_skips.saturating_add(1);
+                                if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                                    self.music_video.record_play(&source_key, &url, false);
                                 }
                             }
                             if let Some(ch) = self.channel_by_number(ch_num).cloned() {
-                                if is_mtv {
+                                if is_mv {
                                     let pip_url = self
                                         .pip_watch
                                         .as_ref()
-                                        .and_then(|pw| self.mtv.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
-                                    auto_next_target = self.mtv.take_next_target(&ch, Some(&item_id), pip_url.as_deref());
+                                        .and_then(|pw| self.music_video.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()));
+                                    auto_next_target = self.music_video.take_next_target(&ch, Some(&item_id), pip_url.as_deref());
                                 } else {
                                     auto_next_target = ch.next_after(&item_id);
                                 }
@@ -11175,14 +11175,14 @@ impl CrtApp {
             }
         }
         if let Some(next) = auto_next_target {
-            let show_next_osd = next.provider_id != "mtv";
+            let show_next_osd = next.provider_id != "music_video";
             self.apply_tune_target_mode(next, true);
             if show_next_osd {
                 self.osd.show_action("NEXT UP");
             }
         }
 
-        // Tick secondary Picture-in-Picture tuner: capture decoded frames, prefetch next MTV
+        // Tick secondary Picture-in-Picture tuner: capture decoded frames, prefetch next
         // music video URL, and seamlessly advance to the next video/episode on EOF.
         let mut pip_next_target: Option<TuneTarget> = None;
         if let Some(pp) = &self.pip_player {
@@ -11214,63 +11214,63 @@ impl CrtApp {
                 }
             }
             if let Some((source_key, item_id)) = self.pip_watch.as_mut().and_then(|w| {
-                if w.provider_id == "mtv" && !w.reported_start && w.dwell_secs >= 8.0 {
+                if w.provider_id == "music_video" && !w.reported_start && w.dwell_secs >= 8.0 {
                     w.reported_start = true;
                     Some((w.source_key.clone(), w.item_id.clone()))
                 } else {
                     None
                 }
             }) {
-                if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                    self.mtv.record_play(&source_key, &url, true);
+                if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                    self.music_video.record_play(&source_key, &url, true);
                 }
             }
             if let Some((ch_num, item_id)) = self.pip_watch.as_ref().and_then(|w| {
-                (w.provider_id == "mtv" && w.dwell_secs >= 5.0)
+                (w.provider_id == "music_video" && w.dwell_secs >= 5.0)
                     .then(|| (w.channel_number, w.item_id.clone()))
             }) {
                 if let Some(ch) = self.channel_by_number(ch_num).cloned() {
                     let main_url = self
                         .active_watch
                         .as_ref()
-                        .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                        .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
                     if let Some(next_url) = self
-                        .mtv
+                        .music_video
                         .peek_or_queue_next(&ch, Some(&item_id), main_url.as_deref())
                         .map(|t| t.stream_url)
                     {
-                        self.mtv.prefetch_stream_url(&next_url);
+                        self.music_video.prefetch_stream_url(&next_url);
                     }
                 }
             }
             if self.pip_frame_no > 0 {
                 self.pip_consecutive_skips = 0;
             }
-            let is_pip_mtv_dead = ended
+            let is_pip_mv_dead = ended
                 && self.pip_frame_no == 0
                 && self.pip_consecutive_skips < 5
-                && self.pip_watch.as_ref().is_some_and(|w| w.provider_id == "mtv");
-            if (ended && self.app_cfg.autoplay_next && self.pip_frame_no > 0) || is_pip_mtv_dead {
+                && self.pip_watch.as_ref().is_some_and(|w| w.provider_id == "music_video");
+            if (ended && self.app_cfg.autoplay_next && self.pip_frame_no > 0) || is_pip_mv_dead {
                 if let Some(w) = &self.pip_watch {
                     if self.pip_last_ended_item.as_deref() != Some(w.item_id.as_str()) {
                         let ch_num = w.channel_number;
                         let item_id = w.item_id.clone();
                         let source_key = w.source_key.clone();
-                        let is_mtv = w.provider_id == "mtv";
+                        let is_mv = w.provider_id == "music_video";
                         self.pip_last_ended_item = Some(item_id.clone());
-                        if is_pip_mtv_dead {
+                        if is_pip_mv_dead {
                             self.pip_consecutive_skips = self.pip_consecutive_skips.saturating_add(1);
-                            if let Some(url) = self.mtv.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                                self.mtv.record_play(&source_key, &url, false);
+                            if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                                self.music_video.record_play(&source_key, &url, false);
                             }
                         }
                         if let Some(ch) = self.channel_by_number(ch_num).cloned() {
-                            if is_mtv {
+                            if is_mv {
                                 let main_url = self
                                     .active_watch
                                     .as_ref()
-                                    .and_then(|mw| self.mtv.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
-                                pip_next_target = self.mtv.take_next_target(&ch, Some(&item_id), main_url.as_deref());
+                                    .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                                pip_next_target = self.music_video.take_next_target(&ch, Some(&item_id), main_url.as_deref());
                             } else {
                                 pip_next_target = ch.next_after(&item_id);
                             }

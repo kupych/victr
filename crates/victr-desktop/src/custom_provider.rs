@@ -929,9 +929,9 @@ mod tests {
             "provider_name": "Retro Feed",
             "channels": [
                 {
-                    "id": "mtv",
+                    "id": "music80",
                     "name": "80s Music Videos",
-                    "callsign": "MTV80",
+                    "callsign": "POP80",
                     "kind": "live",
                     "stream_url": "https://example.com/80s.m3u8",
                     "now_title": "Take On Me"

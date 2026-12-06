@@ -90,7 +90,7 @@ fn default_scale() -> f32 {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NetworkBadge {
-    /// Custom badge text (e.g. `"TOON"`, `"AS"`, `"MTV"`). Empty falls back to channel callsign.
+    /// Custom badge text (e.g. `"TOON"`, `"AS"`, `"VTV"`). Empty falls back to channel callsign.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// Optional local file path (relative to `<config_dir>/victr/` or absolute) or `http(s)://` URL to a PNG/JPEG/GIF/BMP logo.
@@ -608,11 +608,11 @@ pub fn render_image_badge(badge: &NetworkBadge, img_w: usize, img_h: usize, img_
     blit_sprite_to_frame(img_w, img_h, img_rgba, dst_w, dst_h, badge.corner, badge.opacity, tint)
 }
 
-/// Composites an authentic 1980s/90s MTV bottom-left music-video lower-third credit block
+/// Composites an authentic 1980s/90s music-video bottom-left lower-third credit block
 /// (Artist / `"Song Title"` / optional Album · Year) onto an existing 640×480 premultiplied
 /// RGBA8 pre-broadcast badge canvas so the credits pass through real NTSC chroma bleed,
 /// scanlines, shadow mask, and phosphor glow.
-pub fn stamp_mtv_chyron(
+pub fn stamp_music_video_chyron(
     frame_rgba: &mut [u8],
     artist: &str,
     title: &str,
@@ -825,9 +825,9 @@ mod tests {
     }
 
     #[test]
-    fn mtv_chyron_stamps_premultiplied_bottom_left_pixels() {
+    fn music_video_chyron_stamps_premultiplied_bottom_left_pixels() {
         let mut frame = vec![0u8; BADGE_W * BADGE_H * 4];
-        stamp_mtv_chyron(&mut frame, "Nirvana", "Smells Like Teen Spirit", "Nevermind · 1991", 0.9);
+        stamp_music_video_chyron(&mut frame, "Nirvana", "Smells Like Teen Spirit", "Nevermind · 1991", 0.9);
         let mut bl_lit = 0usize;
         for y in (BADGE_H * 2 / 3)..BADGE_H {
             for x in 0..(BADGE_W / 2) {
@@ -839,6 +839,6 @@ mod tests {
                 }
             }
         }
-        assert!(bl_lit > 200, "expected visible MTV chyron pixels in bottom-left");
+        assert!(bl_lit > 200, "expected visible music video chyron pixels in bottom-left");
     }
 }
