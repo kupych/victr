@@ -40,6 +40,7 @@ pub struct FrameOutput {
     pub focus_cmd: bool,
     pub close_cmd: bool,
     pub take_screenshot: Option<PathBuf>,
+    pub record_frame: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -550,6 +551,16 @@ pub struct CrtApp {
     shutdown_flushes: Vec<std::thread::JoinHandle<()>>,
     fs_since: std::time::Instant,
     last_pointer_move: std::time::Instant,
+    // Live CRT-only video recorder, Stage Cue-Sheet director & Live UDP OSC receiver
+    recorder: Option<crate::recorder::LiveRecorder>,
+    rec_status: String,
+    director: Option<crate::director::DirectorRuntime>,
+    director_playing: bool,
+    director_script_path: Option<PathBuf>,
+    director_chyron: Option<crate::director::ActiveChyron>,
+    osc_server: Option<crate::osc::OscServer>,
+    osc_port_input: String,
+    osc_status: String,
 }
 
 impl Drop for CrtApp {
@@ -575,6 +586,11 @@ impl Drop for CrtApp {
                 }
             }
         }
+        // Finalize any active live video recording cleanly before tearing down audio/video.
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.stop(self.audio.as_ref());
+        }
+        self.osc_server = None;
         // Stop mpv / web browser / retro console / external capture first.
         self.player = None;
         self.pip_player = None;
@@ -1023,6 +1039,15 @@ impl CrtApp {
             shutdown_flushes: Vec::new(),
             fs_since: std::time::Instant::now(),
             last_pointer_move: std::time::Instant::now(),
+            recorder: None,
+            rec_status: String::new(),
+            director: None,
+            director_playing: false,
+            director_script_path: None,
+            director_chyron: None,
+            osc_server: None,
+            osc_port_input: "9000".into(),
+            osc_status: String::new(),
         };
         app.sys_check = crate::sys_check::SystemCheck::run(app.retro.cores.len());
         updater::cleanup_old_exe();
@@ -1083,6 +1108,364 @@ impl CrtApp {
             }
         }
         self.hdr_status = status;
+    }
+
+    pub fn start_osc_server(&mut self, port: u16) {
+        self.osc_port_input = port.to_string();
+        match crate::osc::OscServer::start(port) {
+            Ok(srv) => {
+                self.osc_status = format!("Listening for OSC on UDP 0.0.0.0:{port}");
+                self.osc_server = Some(srv);
+                self.osd.show_action(&format!("OSC UDP :{port}"));
+            }
+            Err(e) => {
+                self.osc_status = e;
+            }
+        }
+    }
+
+    pub fn stop_osc_server(&mut self) {
+        self.osc_server = None;
+        self.osc_status = "OSC listener stopped.".into();
+    }
+
+    pub fn load_director_script(&mut self, path: &std::path::Path) {
+        match crate::director::ShowScript::load_file(path) {
+            Ok(script) => {
+                if let Some(ref preset_name) = script.preset {
+                    if let Some(sel) = self.find_preset_by_name(preset_name) {
+                        self.apply_preset(sel);
+                    } else if let Some(ps) = crate::director::resolve_preset_by_name(preset_name) {
+                        self.s = ps;
+                    }
+                }
+                if let Some(ref src) = script.source {
+                    let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                    self.apply_director_source(src, base);
+                }
+                let label = if script.name.is_empty() {
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("script").to_string()
+                } else {
+                    script.name.clone()
+                };
+                self.director = Some(crate::director::DirectorRuntime::new(script));
+                self.director_playing = true;
+                self.director_script_path = Some(path.to_path_buf());
+                self.osd.show_action(&format!("CUE: {label}"));
+            }
+            Err(e) => {
+                self.rec_status = e;
+            }
+        }
+    }
+
+    fn apply_director_source(&mut self, src: &crate::director::ShowSource, base_dir: &std::path::Path) {
+        let resolve = |raw: &str| {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { base_dir.join(p) }
+        };
+        match src {
+            crate::director::ShowSource::Video { video, start } => {
+                let p = resolve(video);
+                self.start_video_at(p.to_string_lossy().to_string(), *start);
+            }
+            crate::director::ShowSource::Image { image } => {
+                let p = resolve(image);
+                if let Ok(img) = image::open(&p) {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                    self.image_counter += 1;
+                    self.image = Some((self.image_counter, Arc::new((w, h, rgba.into_raw()))));
+                    self.image_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_string();
+                    self.s.pattern = Pattern::Image;
+                }
+            }
+            crate::director::ShowSource::Nes { nes } => {
+                let p = resolve(nes);
+                let url = format!("retro://{}?core={}", p.to_string_lossy(), crate::nes::BARE_METAL_NES_CORE_NAME);
+                self.start_video_at(url, 0.0);
+            }
+            crate::director::ShowSource::Pattern { pattern } => {
+                if let Some(pat) = crate::director::parse_pattern_name(pattern) {
+                    self.player = None;
+                    self.web_player = None;
+                    self.retro_player = None;
+                    self.capture_player = None;
+                    self.video_raw_composite = None;
+                    self.s.pattern = pat;
+                }
+            }
+        }
+    }
+
+    fn apply_director_action(&mut self, act: crate::director::DirectorAction) {
+        use crate::director::DirectorAction;
+        match act {
+            DirectorAction::PowerOn => self.sim.set_power(true),
+            DirectorAction::PowerOff => self.sim.set_power(false),
+            DirectorAction::PowerOffInstant => {
+                self.sim.power_on = false;
+                self.sim.warm = 0.0;
+                self.sim.off_t = 10.0;
+            }
+            DirectorAction::PowerToggle => self.sim.set_power(!self.sim.power_on),
+            DirectorAction::Degauss => self.sim.degauss(),
+            DirectorAction::Whack => {
+                self.sim.whack();
+            }
+            DirectorAction::ChannelSwitch => self.sim.switch_channel(),
+            DirectorAction::Preset(name) => {
+                if let Some(sel) = self.find_preset_by_name(&name) {
+                    self.apply_preset(sel);
+                } else if let Some(ps) = crate::director::resolve_preset_by_name(&name) {
+                    let keep_pat = self.s.pattern;
+                    self.s = ps;
+                    if self.player.is_some() || self.retro_player.is_some() || self.web_player.is_some() {
+                        self.s.pattern = Pattern::Video;
+                    } else if self.image.is_some() && keep_pat == Pattern::Image {
+                        self.s.pattern = Pattern::Image;
+                    }
+                    self.reset_trails = true;
+                }
+            }
+            DirectorAction::OsdChannel { ch, callsign, sub } => {
+                self.osd.show_channel(ch, &callsign, &sub, self.s.mono);
+            }
+            DirectorAction::OsdAction(text) => {
+                self.osd.show_action(&text);
+            }
+            DirectorAction::Chyron { artist, title, sub, duration } => {
+                self.director_chyron = Some(crate::director::ActiveChyron {
+                    artist,
+                    title,
+                    sub,
+                    elapsed: 0.0,
+                    duration,
+                });
+            }
+            DirectorAction::Source(src) => {
+                let base = self
+                    .director_script_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .to_path_buf();
+                self.apply_director_source(&src, &base);
+            }
+            DirectorAction::NesReset => {
+                if let Some(rp) = &self.retro_player {
+                    rp.reset();
+                }
+            }
+            DirectorAction::NesPower => {
+                if let Some(rp) = &self.retro_player {
+                    rp.power_toggle();
+                }
+            }
+            DirectorAction::NesPullCart => {
+                if let Some(rp) = &self.retro_player {
+                    rp.pull_cart_toggle();
+                }
+            }
+            DirectorAction::NesTiltCart => {
+                if let Some(rp) = &self.retro_player {
+                    rp.tilt_cart();
+                }
+            }
+            DirectorAction::NesPad(mask) => {
+                if let Some(rp) = &self.retro_player {
+                    let mut rm = 0u32;
+                    if (mask & crate::nes::cpu::NES_BTN_A) != 0 { rm |= retro::BTN_A; }
+                    if (mask & crate::nes::cpu::NES_BTN_B) != 0 { rm |= retro::BTN_B; }
+                    if (mask & crate::nes::cpu::NES_BTN_SELECT) != 0 { rm |= retro::BTN_SELECT; }
+                    if (mask & crate::nes::cpu::NES_BTN_START) != 0 { rm |= retro::BTN_START; }
+                    if (mask & crate::nes::cpu::NES_BTN_UP) != 0 { rm |= retro::BTN_UP; }
+                    if (mask & crate::nes::cpu::NES_BTN_DOWN) != 0 { rm |= retro::BTN_DOWN; }
+                    if (mask & crate::nes::cpu::NES_BTN_LEFT) != 0 { rm |= retro::BTN_LEFT; }
+                    if (mask & crate::nes::cpu::NES_BTN_RIGHT) != 0 { rm |= retro::BTN_RIGHT; }
+                    rp.key_mask.store(rm, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn toggle_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            match rec.stop(self.audio.as_ref()) {
+                Ok(path) => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video.mp4");
+                    self.rec_status = format!("Saved recording -> {}", path.display());
+                    self.osd.show_action(&format!("SAVED {name}"));
+                    self.status_toast = Some((self.rec_status.clone(), std::time::Instant::now()));
+                }
+                Err(e) => {
+                    self.rec_status = format!("Recording error: {e}");
+                    self.osd.show_action("REC ERROR");
+                }
+            }
+            return;
+        }
+        let w = self.hdr_status.crt_window_px[0].max(640);
+        let h = self.hdr_status.crt_window_px[1].max(480);
+        let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
+        let out_path = crate::recorder::default_recording_path();
+        match crate::recorder::LiveRecorder::start(out_path.clone(), w, h, fps, self.audio.as_ref()) {
+            Ok(rec) => {
+                self.rec_status = format!("Recording {}x{} @ {}fps -> {}", rec.width, rec.height, rec.fps, out_path.display());
+                self.recorder = Some(rec);
+                self.osd.show_action("REC STARTED");
+            }
+            Err(e) => {
+                self.rec_status = e;
+                self.osd.show_action("REC FAILED");
+            }
+        }
+    }
+
+    pub fn push_recorded_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+        if let Some(ref mut rec) = self.recorder {
+            rec.push_frame(w, h, rgba);
+        }
+    }
+
+    fn show_control_controls(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new(RichText::new("Video Recorder & Stage Show Control (Cues / OSC)").strong())
+            .id_salt("sec_show_control")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Record clean, UI-free CRT video + analog TV audio to H.264 .mp4, preview stage-lighting cue sheets, or accept live UDP OSC messages from Chataigne / ossia score / QLab / Ableton / DMX rigs.")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(4.0);
+                // Live Video Recorder
+                ui.horizontal_wrapped(|ui| {
+                    let is_rec = self.recorder.is_some();
+                    let rec_txt = if let Some(ref rec) = self.recorder {
+                        let secs = rec.started_at.elapsed().as_secs();
+                        RichText::new(format!("■ Stop REC ({}:{:02})", secs / 60, secs % 60))
+                            .color(Color32::from_rgb(255, 110, 100))
+                            .strong()
+                    } else {
+                        RichText::new("● Record CRT Video (Ctrl+R)")
+                            .color(Color32::from_rgb(245, 130, 120))
+                            .strong()
+                    };
+                    if ui
+                        .button(rec_txt)
+                        .on_hover_text("Capture clean CRT-only output + TV audio to ~/Videos/victr_*.mp4")
+                        .clicked()
+                    {
+                        self.toggle_recording();
+                    }
+                    if is_rec {
+                        if let Some(ref rec) = self.recorder {
+                            ui.label(
+                                RichText::new(format!("{}x{} · {} frames", rec.width, rec.height, rec.frames_written))
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                            );
+                        }
+                    }
+                });
+                if !self.rec_status.is_empty() {
+                    ui.label(RichText::new(&self.rec_status).small().color(Color32::from_rgb(156, 224, 186)));
+                }
+
+                ui.add_space(4.0);
+                ui.separator();
+                // Stage Cue Sheet Controls
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("Load Cue Sheet…")
+                        .on_hover_text("Load and play a JSON stage cue sheet live on the CRT")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Cue Sheet JSON", &["json"])
+                            .pick_file()
+                        {
+                            self.load_director_script(&p);
+                        }
+                    }
+                    if ui
+                        .small_button("Save Sample Cue Sheet…")
+                        .on_hover_text("Write a ready-to-edit example stage cue sheet demonstrating timecode, beats, fades, LFO FX, chyrons, and multi-fixture OSC paths")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name("victr_show.cue.json")
+                            .add_filter("Cue Sheet JSON", &["json"])
+                            .save_file()
+                        {
+                            match std::fs::write(&p, crate::director::sample_cue_sheet_json()) {
+                                Ok(()) => self.rec_status = format!("Saved sample cue sheet -> {}", p.display()),
+                                Err(e) => self.rec_status = format!("Couldn't save sample: {e}"),
+                            }
+                        }
+                    }
+                    if self.director.is_some() {
+                        if ui.small_button(if self.director_playing { "Pause Show" } else { "Play Show" }).clicked() {
+                            self.director_playing = !self.director_playing;
+                        }
+                        if ui.small_button("Restart").clicked() {
+                            if let Some(p) = self.director_script_path.clone() {
+                                self.load_director_script(&p);
+                            }
+                        }
+                        if ui.small_button("Stop").clicked() {
+                            self.director = None;
+                            self.director_playing = false;
+                        }
+                    }
+                });
+                if let Some(ref d) = self.director {
+                    let cue_lbl = if d.active_cue_name.is_empty() { "—" } else { &d.active_cue_name };
+                    ui.label(
+                        RichText::new(format!("Show t={:.2}s · Active cue: {cue_lbl}", d.time_s))
+                            .small()
+                            .monospace()
+                            .color(Color32::from_rgb(232, 186, 102)),
+                    );
+                }
+                ui.label(
+                    RichText::new("Offline headless render CLI:  victr --render show.cue.json -o out.mp4")
+                        .small()
+                        .monospace()
+                        .weak(),
+                );
+
+                ui.add_space(4.0);
+                ui.separator();
+                // Live UDP OSC Receiver
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Live OSC UDP Port:").small());
+                    ui.add(egui::TextEdit::singleline(&mut self.osc_port_input).desired_width(56.0));
+                    if self.osc_server.is_some() {
+                        if ui.small_button("Stop OSC").clicked() {
+                            self.stop_osc_server();
+                        }
+                    } else if ui.small_button("Start OSC").clicked() {
+                        let port = self.osc_port_input.trim().parse::<u16>().unwrap_or(9000);
+                        self.start_osc_server(port);
+                    }
+                });
+                if !self.osc_status.is_empty() {
+                    ui.label(RichText::new(&self.osc_status).small().weak());
+                }
+                if let Some(ref srv) = self.osc_server {
+                    if !srv.last_received.is_empty() {
+                        ui.label(
+                            RichText::new(format!("Last OSC: {}", srv.last_received))
+                                .small()
+                                .monospace()
+                                .color(Color32::from_rgb(112, 236, 184)),
+                        );
+                    }
+                }
+            });
     }
 
     pub fn sync_gpu_telemetry(&mut self, active_quality: QualityMode, internal_px: [u32; 2], window_px: [u32; 2]) {
@@ -1922,6 +2305,12 @@ impl CrtApp {
                     track.chyron_subline(),
                     q,
                 )
+            })
+        })
+        .or_else(|| {
+            self.director_chyron.as_ref().and_then(|c| {
+                let q = (c.alpha() * 16.0).round() as u8;
+                (q > 0).then(|| (c.artist.clone(), c.title.clone(), c.sub.clone(), q))
             })
         });
 
@@ -8594,6 +8983,7 @@ impl CrtApp {
                             }
                             SettingsTab::Sound => {
                                 self.sound_controls(ui);
+                                self.show_control_controls(ui);
                                 self.system_check_controls(ui);
                                 self.about_controls(ui);
                             }
@@ -10294,9 +10684,63 @@ impl CrtApp {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let ctrl_1 = !ctx.text_edit_focused()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1));
+        let ctrl_r = !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R));
         let ctrl_q = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q));
         if ctrl_q {
             self.begin_quit();
+        }
+        if ctrl_r {
+            self.toggle_recording();
+        }
+
+        // Poll live UDP OSC messages & tick active Stage Cue Sheet director
+        if self.osc_server.is_some() {
+            let msgs = self.osc_server.as_mut().unwrap().drain();
+            if !msgs.is_empty() {
+                let mut view = crate::director::ViewControl {
+                    zoom: self.zoom,
+                    pan_x: self.pan[0],
+                    pan_y: self.pan[1],
+                };
+                let mut acts = Vec::new();
+                for m in &msgs {
+                    if let Some(a) = crate::director::dispatch_live_osc(m, &mut self.s, &mut view) {
+                        acts.push(a);
+                    }
+                }
+                self.zoom = view.zoom;
+                self.pan = [view.pan_x, view.pan_y];
+                for a in acts {
+                    self.apply_director_action(a);
+                }
+            }
+        }
+        if self.director_playing && self.director.is_some() {
+            let mut view = crate::director::ViewControl {
+                zoom: self.zoom,
+                pan_x: self.pan[0],
+                pan_y: self.pan[1],
+            };
+            let acts = {
+                let d = self.director.as_mut().unwrap();
+                let next_t = d.time_s + real_dt as f64;
+                d.evaluate(next_t, real_dt, &mut self.s, &mut view)
+            };
+            self.zoom = view.zoom;
+            self.pan = [view.pan_x, view.pan_y];
+            for a in acts {
+                self.apply_director_action(a);
+            }
+            if self.director.as_ref().is_some_and(|d| d.finished) {
+                self.director_playing = false;
+            }
+        }
+        if let Some(ref mut ch) = self.director_chyron {
+            ch.elapsed += real_dt;
+            if ch.elapsed >= ch.duration {
+                self.director_chyron = None;
+            }
         }
         if let Some(t0) = self.quitting_since {
             // Exit cleanly once the CRT raster dot-collapse & phosphor fade completes (~1.25 s).
@@ -11531,6 +11975,21 @@ impl CrtApp {
                                 if ui.button("Fullscreen").on_hover_text("Just the TV, no settings (F11). Press F11 or Esc to come back.").clicked() {
                                     go_fullscreen = true;
                                 }
+                                let rec_btn = if let Some(ref rec) = self.recorder {
+                                    let secs = rec.started_at.elapsed().as_secs();
+                                    RichText::new(format!("■ REC {}:{:02}", secs / 60, secs % 60))
+                                        .color(Color32::from_rgb(255, 96, 90))
+                                        .strong()
+                                } else {
+                                    RichText::new("● REC").color(Color32::from_rgb(240, 130, 120))
+                                };
+                                if ui
+                                    .button(rec_btn)
+                                    .on_hover_text("Record clean CRT-only video + TV audio to ~/Videos/*.mp4 (Ctrl+R)")
+                                    .clicked()
+                                {
+                                    self.toggle_recording();
+                                }
                                 ui.separator();
                                 lamp(ui, self.sim.h_locked, "H", "Line oscillator locked to the incoming sync.");
                                 lamp(ui, self.sim.v_locked, "V", "Field oscillator locked (picture not rolling).");
@@ -12627,6 +13086,7 @@ impl CrtApp {
             focus_cmd,
             close_cmd: self.pending_close,
             take_screenshot,
+            record_frame: self.recorder.is_some(),
         }
     }
 }

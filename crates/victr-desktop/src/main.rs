@@ -10,6 +10,7 @@ mod audio;
 mod capture;
 mod channels_file;
 mod custom_provider;
+mod director;
 mod folders;
 mod hyprland;
 mod idle;
@@ -20,8 +21,10 @@ mod mpv;
 mod mpv_bootstrap;
 mod music_video;
 mod nes;
+mod osc;
 mod phone_remote;
 mod plex;
+mod recorder;
 mod remote_ui;
 mod retro;
 mod sys_check;
@@ -40,6 +43,10 @@ use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 struct CliArgs {
     screenshot: Option<PathBuf>,
+    render_script: Option<PathBuf>,
+    render_output: Option<PathBuf>,
+    live_script: Option<PathBuf>,
+    osc_port: Option<u16>,
     preset: Option<usize>,
     zoom: Option<f32>,
     pattern: Option<usize>,
@@ -55,6 +62,10 @@ struct CliArgs {
 fn parse_args() -> CliArgs {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
+    let mut render_script: Option<PathBuf> = None;
+    let mut render_output: Option<PathBuf> = None;
+    let mut live_script: Option<PathBuf> = None;
+    let mut osc_port: Option<u16> = None;
     let mut preset: Option<usize> = None;
     let mut zoom: Option<f32> = None;
     let mut pattern: Option<usize> = None;
@@ -74,6 +85,26 @@ fn parse_args() -> CliArgs {
         if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(PathBuf::from(&args[i + 1]));
             i += 1;
+        } else if args[i] == "--render" && i + 1 < args.len() {
+            render_script = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() {
+            render_output = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if args[i] == "--script" && i + 1 < args.len() {
+            live_script = Some(PathBuf::from(&args[i + 1]));
+            i += 1;
+        } else if args[i] == "--osc" {
+            if i + 1 < args.len() {
+                if let Ok(p) = args[i + 1].parse::<u16>() {
+                    osc_port = Some(p);
+                    i += 1;
+                } else {
+                    osc_port = Some(9000);
+                }
+            } else {
+                osc_port = Some(9000);
+            }
         } else if args[i] == "--preset" && i + 1 < args.len() {
             preset = args[i + 1].parse().ok();
             i += 1;
@@ -108,6 +139,10 @@ fn parse_args() -> CliArgs {
     }
     CliArgs {
         screenshot,
+        render_script,
+        render_output,
+        live_script,
+        osc_port,
         preset,
         zoom,
         pattern,
@@ -243,6 +278,12 @@ impl Runtime {
         }
         if let Some(t) = cli.degauss_at {
             app.set_degauss_time(t);
+        }
+        if let Some(port) = cli.osc_port {
+            app.start_osc_server(port);
+        }
+        if let Some(ref script_p) = cli.live_script {
+            app.load_director_script(script_p);
         }
         if cli.floating && !shot {
             app.set_floating_tv(true);
@@ -548,6 +589,13 @@ impl Runtime {
             self.egui_renderer.free_texture(&id);
         }
 
+        // 3b. Clean CRT-only live video recording capture (UI-free!)
+        if out.record_frame {
+            if let Ok((w, h, rgba)) = self.gpu.capture_crt_rgba8(&self.device, &self.queue) {
+                self.app.push_recorded_frame(w, h, rgba);
+            }
+        }
+
         // 4. Headless / CLI screenshot capture (clean SDR PNG readback)
         if let Some(path) = out.take_screenshot {
             match self.gpu.capture_sdr_rgba8(&self.device, &self.queue) {
@@ -674,6 +722,27 @@ fn main() {
     }
 
     let cli = parse_args();
+
+    // Headless deterministic offline video render (`victr --render show.json -o out.mp4`)
+    if let Some(script_path) = &cli.render_script {
+        let out_path = cli.render_output.clone().unwrap_or_else(|| {
+            let stem = script_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("victr_render");
+            script_path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(format!("{stem}.mp4"))
+        });
+        match recorder::render_show_offline(script_path, &out_path) {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("[victr render] Error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Launched from the mpv shortcut while the TV is already open: hand it over.
     if cli.screenshot.is_none() {

@@ -4,7 +4,7 @@
 
 pub use victr_core::audio_dsp::*;
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ pub struct AudioEngine {
     pub params: Arc<Mutex<AudioParams>>,
     pub ring: Arc<AudioRing>,
     pub status: Arc<Mutex<String>>,
+    pub rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
     sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 }
@@ -29,17 +30,29 @@ impl AudioEngine {
         let params = Arc::new(Mutex::new(AudioParams::default()));
         let ring = AudioRing::new();
         let status = Arc::new(Mutex::new("Looking for a sound output…".to_string()));
+        let rec_tap = Arc::new(Mutex::new(None));
         let sink_state = Arc::new(AtomicU8::new(SINK_PROBING));
         let stop = Arc::new(AtomicBool::new(false));
-        let (p2, r2, s2, ss2, st2) = (
+        let (p2, r2, s2, t2, ss2, st2) = (
             params.clone(),
             ring.clone(),
             status.clone(),
+            rec_tap.clone(),
             sink_state.clone(),
             stop.clone(),
         );
-        std::thread::spawn(move || run_output(p2, r2, s2, ss2, st2));
-        AudioEngine { params, ring, status, sink_state, stop }
+        std::thread::spawn(move || run_output(p2, r2, s2, t2, ss2, st2));
+        AudioEngine { params, ring, status, rec_tap, sink_state, stop }
+    }
+
+    pub fn set_rec_tap(&self, file: std::fs::File) {
+        *self.rec_tap.lock().unwrap() = Some(BufWriter::with_capacity(32768, file));
+    }
+
+    pub fn clear_rec_tap(&self) {
+        if let Some(mut w) = self.rec_tap.lock().unwrap().take() {
+            let _ = w.flush();
+        }
     }
 
     /// Returns `Some(ring)` only when a local audio sink process is actually consuming
@@ -65,14 +78,15 @@ impl AudioEngine {
         }
         self.sink_state.store(SINK_PROBING, Ordering::SeqCst);
         *self.status.lock().unwrap() = "Looking for a sound output…".to_string();
-        let (p2, r2, s2, ss2, st2) = (
+        let (p2, r2, s2, t2, ss2, st2) = (
             self.params.clone(),
             self.ring.clone(),
             self.status.clone(),
+            self.rec_tap.clone(),
             self.sink_state.clone(),
             self.stop.clone(),
         );
-        std::thread::spawn(move || run_output(p2, r2, s2, ss2, st2));
+        std::thread::spawn(move || run_output(p2, r2, s2, t2, ss2, st2));
     }
 }
 
@@ -169,6 +183,7 @@ fn run_output(
     params: Arc<Mutex<AudioParams>>,
     ring: Arc<AudioRing>,
     status: Arc<Mutex<String>>,
+    rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
     sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 ) {
@@ -214,6 +229,11 @@ fn run_output(
                 let b = s.to_le_bytes();
                 bytes[2 * k] = b[0];
                 bytes[2 * k + 1] = b[1];
+            }
+            if let Ok(mut tap_guard) = rec_tap.try_lock() {
+                if let Some(ref mut w) = *tap_guard {
+                    let _ = w.write_all(&bytes);
+                }
             }
             if stdin.write_all(&bytes).is_err() {
                 break written > (RATE as usize) * 4; // ran for a while: it was a real sink

@@ -298,7 +298,7 @@ struct GpuUniforms {
 
 const _: () = assert!(std::mem::size_of::<GpuUniforms>() == 40 * 16);
 
-const UNIFORM_SLOTS: usize = 6; // 0: main, 1..=4: 4 glass blur passes, 5: SDR screenshot present
+const UNIFORM_SLOTS: usize = 7; // 0: main, 1..=4: 4 glass blur passes, 5: SDR screenshot, 6: clean CRT-only video capture
 
 fn align_up(val: usize, align: usize) -> usize {
     let a = align.max(1);
@@ -385,6 +385,8 @@ pub struct Gpu {
     view: Option<ViewTargets>,
 
     ui_tex: Target,
+    rec_target: Option<Target>,
+    rec_readback: Option<(u32, u32, u32, wgpu::Buffer)>,
     surface_config: wgpu::SurfaceConfiguration,
     surface_mode: SurfaceMode,
     hdr_supported: bool,
@@ -546,6 +548,77 @@ impl Gpu {
         want_hdr: bool,
         prefer_pq: bool,
     ) -> Self {
+        let (surface_config, surface_mode, has_scrgb, has_pq) =
+            choose_surface_config(surface, adapter, width, height, want_hdr, prefer_pq, false);
+        surface.configure(device, &surface_config);
+        Self::new_inner(
+            device,
+            queue,
+            adapter,
+            Some(surface),
+            surface_config,
+            surface_mode,
+            has_scrgb,
+            has_pq,
+            want_hdr,
+            prefer_pq,
+            width,
+            height,
+        )
+    }
+
+    /// Creates a headless GPU renderer (no window/surface required) for deterministic offline
+    /// video rendering (`victr --render show.json -o out.mp4`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_headless(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapter: &wgpu::Adapter,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: width.max(4),
+            height: height.max(4),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 1,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+        };
+        Self::new_inner(
+            device,
+            queue,
+            adapter,
+            None,
+            surface_config,
+            SurfaceMode::SdrUnorm,
+            false,
+            false,
+            false,
+            false,
+            width.max(4),
+            height.max(4),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        adapter: &wgpu::Adapter,
+        surface: Option<&wgpu::Surface<'_>>,
+        surface_config: wgpu::SurfaceConfiguration,
+        surface_mode: SurfaceMode,
+        has_scrgb: bool,
+        has_pq: bool,
+        want_hdr: bool,
+        prefer_pq: bool,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let info = adapter.get_info();
         let device_type_kind = info.device_type;
         let device_type_label = match device_type_kind {
@@ -572,10 +645,7 @@ impl Gpu {
         }
         .to_string();
 
-        let (surface_config, surface_mode, has_scrgb, has_pq) =
-            choose_surface_config(surface, adapter, width, height, want_hdr, prefer_pq, false);
         let hdr_supported = has_scrgb || has_pq;
-        surface.configure(device, &surface_config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("victr_crt_shaders"),
@@ -917,6 +987,8 @@ impl Gpu {
             burn_cur: 0,
             view: None,
             ui_tex,
+            rec_target: None,
+            rec_readback: None,
             surface_config,
             surface_mode,
             hdr_supported,
@@ -936,7 +1008,9 @@ impl Gpu {
             reported_sdr_nits: None,
             reported_edr_headroom: None,
         };
-        gpu.refresh_hdr_info(surface, adapter);
+        if let Some(surf) = surface {
+            gpu.refresh_hdr_info(surf, adapter);
+        }
         gpu
     }
 
@@ -1413,6 +1487,16 @@ impl Gpu {
         shot_u.hdr0[0] = SurfaceMode::SdrUnorm.shader_mode();
         self.write_slot(5, &shot_u);
 
+        // Slot 6: Clean CRT-only SDR unorm mode for live video recording & offline render
+        // (fills 0..rec_w x 0..rec_h with opaque alpha and zero egui UI overlay).
+        let rec_w = (full_w & !1).max(4);
+        let rec_h = (full_h & !1).max(4);
+        let mut rec_u = base_u;
+        rec_u.hdr0[0] = SurfaceMode::SdrUnorm.shader_mode();
+        rec_u.cutoff[3] = 0.0;
+        rec_u.crt_rect = [0.0, 0.0, rec_w as f32, rec_h as f32];
+        self.write_slot(6, &rec_u);
+
         queue.write_buffer(&self.uniform_buf, 0, &self.uniform_staging);
 
         if fi.clear_burn {
@@ -1707,6 +1791,87 @@ impl Gpu {
             let start = row * bytes_per_row as usize;
             let row_slice = &mapped[start..start + (w * 4) as usize];
             out.extend_from_slice(row_slice);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok((w, h, out))
+    }
+
+    /// Captures a clean, UI-free SDR `Rgba8Unorm` frame of ONLY the CRT television output
+    /// (at `crt_internal_px`, even dimensions for H.264 `yuv420p` compatibility) using cached
+    /// GPU readback buffers for smooth 60 fps recording and headless offline rendering.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_crt_rgba8(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(u32, u32, Vec<u8>), String> {
+        let raw_w = self.crt_window_px[0].max(4);
+        let raw_h = self.crt_window_px[1].max(4);
+        // Round down to even dimensions for H.264 yuv420p compatibility
+        let w = (raw_w & !1).max(4);
+        let h = (raw_h & !1).max(4);
+
+        let need_alloc = self
+            .rec_readback
+            .as_ref()
+            .map(|(rw, rh, _, _)| *rw != w || *rh != h)
+            .unwrap_or(true);
+        if need_alloc {
+            let target = make_target(device, "crt_rec_rgba8", w, h, wgpu::TextureFormat::Rgba8Unorm);
+            let bpr = align_up((w * 4) as usize, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) as u32;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("crt_rec_readback"),
+                size: (bpr * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.rec_target = Some(target);
+            self.rec_readback = Some((w, h, bpr, buf));
+        }
+
+        let target = self.rec_target.as_ref().unwrap();
+        let (_, _, bytes_per_row, readback) = self.rec_readback.as_ref().unwrap();
+        let bpr = *bytes_per_row;
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("crt_rec_encoder"),
+        });
+        let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
+        let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+        self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+        encoder.copy_texture_to_buffer(
+            target._tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| format!("capture channel error: {e}"))?
+            .map_err(|e| format!("capture map error: {e}"))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("capture map range error: {e}"))?;
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        let row_bytes = (w * 4) as usize;
+        if bpr as usize == row_bytes {
+            out.extend_from_slice(&mapped[..row_bytes * h as usize]);
+        } else {
+            for row in 0..h as usize {
+                let start = row * bpr as usize;
+                out.extend_from_slice(&mapped[start..start + row_bytes]);
+            }
         }
         drop(mapped);
         readback.unmap();

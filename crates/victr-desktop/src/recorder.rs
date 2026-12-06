@@ -1,0 +1,874 @@
+//! FFmpeg Video Recorder (Live In-App `Ctrl+R`) & Deterministic Headless Offline Renderer
+//! (`victr --render show.json -o out.mp4`).
+//!
+//! Outputs crisp, universally compatible H.264 `.mp4` (`yuv420p`, `+faststart`, 320 kbps AAC)
+//! ready to drop straight into DaVinci Resolve, Final Cut, Premiere, CapCut, or alongside
+//! iPhone 15 Pro Max / Insta360 X5 footage.
+
+use crate::audio::{AudioEngine, AudioParams, AudioRing, Processor, RATE as AUDIO_RATE};
+use crate::director::{
+    DirectorAction, DirectorRuntime, ShowScript, ShowSource, ViewControl, parse_pattern_name,
+    resolve_preset_by_name,
+};
+use crate::nes::cart::CartBusState;
+use crate::nes::cpu::Nes;
+use crate::nes::ntsc::{NES_H, NES_W, NesNtscEncoder, render_dac_rgba_fallback};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::Arc;
+use std::time::Instant;
+use victr_core::badge;
+use victr_core::gpu::{FrameInput, Gpu};
+use victr_core::osd::TvOsd;
+use victr_core::settings::{self, Input, Pattern, Settings};
+use victr_core::sim::Sim;
+
+/// Returns a timestamped default output path under `~/Videos/victr_YYYYMMDD_HHMMSS.mp4`.
+pub fn default_recording_path() -> PathBuf {
+    let dir = std::env::var_os("HOME")
+        .map(|h| {
+            let home = PathBuf::from(h);
+            let p = home.join("Videos");
+            if p.is_dir() { p } else { home }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    dir.join(format!("victr_{ts}.mp4"))
+}
+
+// ------------------------------------------------------------------ Live In-App Recorder
+
+pub struct LiveRecorder {
+    pub out_path: PathBuf,
+    tmp_video_path: PathBuf,
+    tmp_audio_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub started_at: Instant,
+    pub frames_written: u64,
+    pub dropped_frames: u64,
+    tx: Option<SyncSender<Vec<u8>>>,
+    join: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl LiveRecorder {
+    pub fn start(
+        out_path: PathBuf,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio: Option<&AudioEngine>,
+    ) -> Result<Self, String> {
+        let w = (width & !1).max(4);
+        let h = (height & !1).max(4);
+        let fps = fps.clamp(15, 120);
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let stem = out_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("victr_rec");
+        let tmp_dir = out_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_video_path = tmp_dir.join(format!(".{stem}_vid.mp4"));
+        let tmp_audio_path = tmp_dir.join(format!(".{stem}_aud.s16le"));
+
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{w}x{h}"),
+                "-r",
+                &fps.to_string(),
+                "-i",
+                "pipe:0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "16",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&tmp_video_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Couldn't start ffmpeg (is ffmpeg installed?): {e}"))?;
+
+        let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+        if let Some(eng) = audio {
+            if let Ok(f) = File::create(&tmp_audio_path) {
+                eng.set_rec_tap(f);
+            }
+        }
+
+        let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let join = std::thread::spawn(move || {
+            while let Ok(frame) = rx.recv() {
+                if let Err(e) = stdin.write_all(&frame) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("ffmpeg video pipe closed: {e}"));
+                }
+            }
+            drop(stdin);
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("ffmpeg encode failed: {}", err.trim()));
+            }
+            Ok(())
+        });
+
+        Ok(Self {
+            out_path,
+            tmp_video_path,
+            tmp_audio_path,
+            width: w,
+            height: h,
+            fps,
+            started_at: Instant::now(),
+            frames_written: 0,
+            dropped_frames: 0,
+            tx: Some(tx),
+            join: Some(join),
+        })
+    }
+
+    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+        if w != self.width || h != self.height {
+            self.dropped_frames += 1;
+            return;
+        }
+        if let Some(ref tx) = self.tx {
+            match tx.try_send(rgba) {
+                Ok(()) => self.frames_written += 1,
+                Err(TrySendError::Full(_)) => self.dropped_frames += 1,
+                Err(TrySendError::Disconnected(_)) => {
+                    self.dropped_frames += 1;
+                }
+            }
+        }
+    }
+
+    pub fn stop(mut self, audio: Option<&AudioEngine>) -> Result<PathBuf, String> {
+        if let Some(eng) = audio {
+            eng.clear_rec_tap();
+        }
+        // Close channel so background thread closes ffmpeg stdin and finishes encoding
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            match j.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = std::fs::remove_file(&self.tmp_video_path);
+                    let _ = std::fs::remove_file(&self.tmp_audio_path);
+                    return Err(e);
+                }
+                Err(_) => return Err("recorder thread panicked".into()),
+            }
+        }
+
+        let has_audio = std::fs::metadata(&self.tmp_audio_path)
+            .map(|m| m.len() > 4096)
+            .unwrap_or(false);
+        if has_audio {
+            mux_video_and_s16le(&self.tmp_video_path, &self.tmp_audio_path, &self.out_path)?;
+            let _ = std::fs::remove_file(&self.tmp_video_path);
+            let _ = std::fs::remove_file(&self.tmp_audio_path);
+        } else {
+            let _ = std::fs::remove_file(&self.tmp_audio_path);
+            std::fs::rename(&self.tmp_video_path, &self.out_path)
+                .map_err(|e| format!("Couldn't move recorded video: {e}"))?;
+        }
+        Ok(self.out_path)
+    }
+}
+
+fn mux_video_and_s16le(video_path: &Path, audio_path: &Path, out_path: &Path) -> Result<(), String> {
+    let out = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(video_path)
+        .args([
+            "-f",
+            "s16le",
+            "-ar",
+            &AUDIO_RATE.to_string(),
+            "-ac",
+            "2",
+            "-i",
+        ])
+        .arg(audio_path)
+        .args([
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "320k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(out_path)
+        .output()
+        .map_err(|e| format!("ffmpeg mux failed to launch: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg mux failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ Offline Deterministic Renderer
+
+struct VideoDecoder {
+    child: Child,
+    stdout: std::process::ChildStdout,
+    w: usize,
+    h: usize,
+    frame_buf: Vec<u8>,
+}
+
+impl VideoDecoder {
+    fn open(path: &Path, fps: f64, start_secs: f64) -> Result<(Self, Option<f64>), String> {
+        let (src_w, src_h, dur) = probe_video_info(path).unwrap_or((640, 480, None));
+        // Decode at CRT-friendly resolution preserving exact aspect ratio (max 960 wide so shader
+        // NTSC sampling is crisp and fast).
+        let scale_w = src_w.clamp(320, 960) & !1;
+        let scale_h = (((scale_w as f64 * src_h as f64 / src_w.max(1) as f64).round() as u32)
+            .clamp(240, 720))
+            & !1;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error"]);
+        if start_secs > 0.001 {
+            cmd.args(["-ss", &format!("{start_secs:.4}")]);
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .args([
+                "-vf",
+                &format!("fps={fps:.6},scale={scale_w}:{scale_h}:flags=lanczos"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Couldn't spawn ffmpeg decoder for {}: {e}", path.display()))?;
+        let stdout = child.stdout.take().ok_or("decoder stdout unavailable")?;
+        let w = scale_w as usize;
+        let h = scale_h as usize;
+        Ok((
+            Self {
+                child,
+                stdout,
+                w,
+                h,
+                frame_buf: vec![0u8; w * h * 4],
+            },
+            dur.map(|d| (d - start_secs).max(0.5)),
+        ))
+    }
+
+    fn next_frame(&mut self) -> Option<(usize, usize, Vec<u8>)> {
+        match self.stdout.read_exact(&mut self.frame_buf) {
+            Ok(()) => Some((self.w, self.h, self.frame_buf.clone())),
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct AudioDecoder {
+    child: Child,
+    stdout: std::process::ChildStdout,
+}
+
+impl AudioDecoder {
+    fn open(path: &Path, start_secs: f64) -> Option<Self> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error"]);
+        if start_secs > 0.001 {
+            cmd.args(["-ss", &format!("{start_secs:.4}")]);
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .args([
+                "-vn",
+                "-f",
+                "s16le",
+                "-ar",
+                &AUDIO_RATE.to_string(),
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        Some(Self { child, stdout })
+    }
+
+    /// Reads `frames` stereo s16le audio frames (zero-padding cleanly on EOF).
+    fn read_stereo_s16(&mut self, frames: usize) -> Vec<u8> {
+        let need = frames * 4;
+        let mut out = vec![0u8; need];
+        let mut got = 0usize;
+        while got < need {
+            match self.stdout.read(&mut out[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        out
+    }
+}
+
+impl Drop for AudioDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn probe_video_info(path: &Path) -> Option<(u32, u32, Option<f64>)> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height:format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = txt.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let w: u32 = lines.first()?.parse().ok()?;
+    let h: u32 = lines.get(1)?.parse().ok()?;
+    let dur: Option<f64> = lines.get(2).and_then(|s| s.parse().ok());
+    Some((w, h, dur))
+}
+
+fn resolve_asset_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        base_dir.join(p)
+    }
+}
+
+struct OfflineNesState {
+    rom_bytes: Vec<u8>,
+    nes: Nes,
+    powered: bool,
+    pulled: bool,
+    tilt_step: u32,
+    cic_frame: u32,
+}
+
+fn fill_audio_params(p: &mut AudioParams, s: &Settings, sim: &Sim) {
+    p.enabled = s.sound;
+    p.volume = s.volume;
+    p.tv_speaker = s.tv_speaker;
+    p.mono = s.mono;
+    p.screen_inches = s.screen_inches;
+    p.whine = s.whine;
+    p.power_on = sim.power_on;
+    p.warm = sim.warm;
+    p.degauss_t = sim.degauss_t;
+    p.channel_switch_t = sim.channel_switch_t;
+    p.whack_t = sim.whack_t;
+    p.splash_static = 0.0;
+    p.test_tone = s.test_tone && s.pattern == Pattern::ColorBars;
+    let (c_sig_drop, c_noise, c_ghost, c_track, c_warble, c_hum, c_ripple) = sim.chaos_audio_offsets();
+    let (ch_ft, ch_tr) = sim.channel_aft_offsets();
+    p.rf = s.input == Input::Rf;
+    p.snr_db = (s.signal_db - c_sig_drop - ch_ft.abs() * 8.0).max(-25.0);
+    p.fine_tune = (s.fine_tune + ch_ft).clamp(-1.0, 1.0);
+    p.hum = (s.hum + c_hum).clamp(0.0, 1.0);
+    p.impulse = s.impulse;
+    p.vcr = s.vcr;
+    p.tracking = (s.tracking + c_track + ch_tr).clamp(-1.0, 1.0);
+    p.tape_wear = s.tape_wear;
+    p.dropouts = s.dropouts;
+    p.ghost = (s.ghost_amp.abs() + c_ghost.abs()).clamp(0.0, 1.0);
+    p.extra_noise = (s.extra_noise + c_noise).clamp(0.0, 0.5);
+    p.wow = (s.timebase_jitter + c_warble).clamp(0.0, 2.0);
+    p.head_switch = s.head_switch;
+    let (shuttle_int, shuttle_spd) = sim.shuttle_audio_state();
+    p.shuttle = shuttle_int;
+    p.shuttle_speed = shuttle_spd;
+    p.age = (s.age_hours / 40000.0).clamp(0.0, 1.0);
+    p.ripple = (s.ripple + c_ripple).clamp(0.0, 2.0);
+}
+
+/// Runs a complete, frame-exact headless GPU render of `script_path` into `out_path` (`.mp4`).
+pub fn render_show_offline(script_path: &Path, out_path: &Path) -> Result<(), String> {
+    let script = ShowScript::load_file(script_path)?;
+    let base_dir = script_path.parent().unwrap_or_else(|| Path::new("."));
+    let w = (script.width & !1).max(320);
+    let h = (script.height & !1).max(240);
+    let fps = script.fps.clamp(15.0, 120.0);
+    let dt = 1.0 / fps;
+    let quality = script.quality_mode();
+
+    eprintln!(
+        "[victr render] Initializing headless GPU ({w}x{h} @ {fps:.2} fps, {:?})…",
+        quality
+    );
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| format!("No headless GPU adapter available: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("victr_offline_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| format!("Couldn't create headless GPU device: {e}"))?;
+
+    let mut gpu = Gpu::new_headless(&device, &queue, &adapter, w, h);
+
+    let mut s: Settings = script
+        .preset
+        .as_deref()
+        .and_then(resolve_preset_by_name)
+        .unwrap_or_else(|| settings::preset(0));
+    let mut view = ViewControl::default();
+    let mut sim = Sim::new();
+    let mut osd = TvOsd::new();
+    let mut director = DirectorRuntime::new(script.clone());
+
+    let mut video_dec: Option<VideoDecoder> = None;
+    let mut audio_dec: Option<AudioDecoder> = None;
+    let mut static_img: Option<(u64, Arc<(usize, usize, Vec<u8>)>)> = None;
+    let mut nes_state: Option<OfflineNesState> = None;
+    let mut detected_video_dur: Option<f64> = None;
+    let mut img_counter = 1u64;
+
+    let load_source = |src: &ShowSource,
+                           s: &mut Settings,
+                           video_dec: &mut Option<VideoDecoder>,
+                           audio_dec: &mut Option<AudioDecoder>,
+                           static_img: &mut Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
+                           nes_state: &mut Option<OfflineNesState>,
+                           img_counter: &mut u64|
+     -> Result<Option<f64>, String> {
+        *video_dec = None;
+        *audio_dec = None;
+        *static_img = None;
+        *nes_state = None;
+        match src {
+            ShowSource::Video { video, start } => {
+                let p = resolve_asset_path(base_dir, video);
+                let (vd, dur) = VideoDecoder::open(&p, fps, *start)?;
+                *audio_dec = AudioDecoder::open(&p, *start);
+                *video_dec = Some(vd);
+                s.pattern = Pattern::Video;
+                Ok(dur)
+            }
+            ShowSource::Image { image } => {
+                let p = resolve_asset_path(base_dir, image);
+                let img = image::open(&p)
+                    .map_err(|e| format!("Couldn't open image {}: {e}", p.display()))?
+                    .to_rgba8();
+                let (iw, ih) = (img.width() as usize, img.height() as usize);
+                *img_counter += 1;
+                *static_img = Some((*img_counter, Arc::new((iw, ih, img.into_raw()))));
+                s.pattern = Pattern::Image;
+                Ok(None)
+            }
+            ShowSource::Nes { nes } => {
+                let p = resolve_asset_path(base_dir, nes);
+                let rom_bytes = std::fs::read(&p)
+                    .map_err(|e| format!("Couldn't read NES ROM {}: {e}", p.display()))?;
+                let machine = Nes::from_ines(&rom_bytes, AUDIO_RATE as f64)?;
+                *nes_state = Some(OfflineNesState {
+                    rom_bytes,
+                    nes: machine,
+                    powered: true,
+                    pulled: false,
+                    tilt_step: 0,
+                    cic_frame: 0,
+                });
+                s.pattern = Pattern::Video;
+                Ok(None)
+            }
+            ShowSource::Pattern { pattern } => {
+                s.pattern = parse_pattern_name(pattern).unwrap_or(Pattern::DemoScene);
+                Ok(None)
+            }
+        }
+    };
+
+    if let Some(ref src) = script.source {
+        detected_video_dur = load_source(
+            src,
+            &mut s,
+            &mut video_dec,
+            &mut audio_dec,
+            &mut static_img,
+            &mut nes_state,
+            &mut img_counter,
+        )?;
+    }
+
+    let duration_s = script
+        .duration
+        .or(detected_video_dur)
+        .unwrap_or_else(|| director.inferred_duration_s())
+        .max(0.5);
+    let total_frames = (duration_s * fps).round().max(1.0) as u64;
+
+    if let Some(parent) = out_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let stem = out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("render");
+    let tmp_dir = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_video = tmp_dir.join(format!(".{stem}_render_vid.mp4"));
+    let tmp_audio = tmp_dir.join(format!(".{stem}_render_aud.s16le"));
+
+    let mut enc_child = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &format!("{fps:.6}"),
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            &script.crf.clamp(0, 40).to_string(),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&tmp_video)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Couldn't start ffmpeg encoder: {e}"))?;
+    let mut enc_stdin = enc_child.stdin.take().ok_or("ffmpeg encoder stdin unavailable")?;
+
+    let mut aud_writer = BufWriter::with_capacity(
+        65536,
+        File::create(&tmp_audio).map_err(|e| format!("Couldn't create temp audio file: {e}"))?,
+    );
+    let audio_ring = AudioRing::new();
+    let audio_session = audio_ring.begin_session();
+    let mut audio_proc = Processor::new();
+    let mut audio_params = AudioParams::default();
+    let never_stop = AtomicBool::new(false);
+    let mut audio_sample_acc = 0.0f64;
+
+    let mut last_video_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)> = None;
+    let mut rgba_fallback = vec![0u8; NES_W * NES_H * 4];
+    let mut badge_version = 0u64;
+    let started = Instant::now();
+    let crt_rect = [0.0, 0.0, w as f32, h as f32];
+
+    eprintln!(
+        "[victr render] Rendering {total_frames} frames ({duration_s:.2}s) -> {}",
+        out_path.display()
+    );
+
+    for frame_idx in 0..total_frames {
+        let t = frame_idx as f64 * dt;
+
+        // 1. Evaluate Stage Cue Sheet (fades, LFO FX, one-shot actions)
+        let actions = director.evaluate(t, dt as f32, &mut s, &mut view);
+        for act in actions {
+            match act {
+                DirectorAction::PowerOn => sim.set_power(true),
+                DirectorAction::PowerOff => sim.set_power(false),
+                DirectorAction::PowerOffInstant => {
+                    sim.power_on = false;
+                    sim.warm = 0.0;
+                    sim.off_t = 10.0;
+                }
+                DirectorAction::PowerToggle => sim.set_power(!sim.power_on),
+                DirectorAction::Degauss => sim.degauss(),
+                DirectorAction::Whack => {
+                    sim.whack();
+                }
+                DirectorAction::ChannelSwitch => sim.switch_channel(),
+                DirectorAction::Preset(name) => {
+                    if let Some(ps) = resolve_preset_by_name(&name) {
+                        let keep_pat = s.pattern;
+                        s = ps;
+                        if video_dec.is_some() || nes_state.is_some() {
+                            s.pattern = Pattern::Video;
+                        } else if static_img.is_some() {
+                            s.pattern = Pattern::Image;
+                        } else {
+                            s.pattern = keep_pat;
+                        }
+                    }
+                }
+                DirectorAction::OsdChannel { ch, callsign, sub } => {
+                    osd.show_channel(ch, &callsign, &sub, s.mono);
+                }
+                DirectorAction::OsdAction(text) => {
+                    osd.show_action(&text);
+                }
+                DirectorAction::Chyron { .. } => {}
+                DirectorAction::Source(src) => {
+                    let _ = load_source(
+                        &src,
+                        &mut s,
+                        &mut video_dec,
+                        &mut audio_dec,
+                        &mut static_img,
+                        &mut nes_state,
+                        &mut img_counter,
+                    );
+                }
+                DirectorAction::NesReset => {
+                    if let Some(ref mut ns) = nes_state {
+                        ns.nes.reset();
+                        sim.switch_channel();
+                    }
+                }
+                DirectorAction::NesPower => {
+                    if let Some(ref mut ns) = nes_state {
+                        ns.powered = !ns.powered;
+                        if ns.powered {
+                            if let Ok(mut fresh) = Nes::from_ines(&ns.rom_bytes, AUDIO_RATE as f64) {
+                                if ns.pulled {
+                                    fresh.cart.bus_state = CartBusState::Pulled;
+                                }
+                                ns.nes = fresh;
+                            }
+                        }
+                        sim.switch_channel();
+                    }
+                }
+                DirectorAction::NesPullCart => {
+                    if let Some(ref mut ns) = nes_state {
+                        ns.pulled = !ns.pulled;
+                        ns.nes.cart.bus_state = if ns.pulled {
+                            CartBusState::Pulled
+                        } else {
+                            CartBusState::Seated
+                        };
+                        sim.switch_channel();
+                    }
+                }
+                DirectorAction::NesTiltCart => {
+                    if let Some(ref mut ns) = nes_state {
+                        ns.tilt_step = ns.tilt_step.wrapping_add(1);
+                        ns.pulled = false;
+                        ns.nes.cart.bus_state = CartBusState::Tilted {
+                            chr_mask: 0x0080u16.wrapping_mul((ns.tilt_step & 7) as u16 + 1) & 0x1FFF,
+                            data_xor: 0x55,
+                            prg_bit_mask: 0,
+                        };
+                        sim.switch_channel();
+                    }
+                }
+                DirectorAction::NesPad(mask) => {
+                    if let Some(ref mut ns) = nes_state {
+                        ns.nes.pad1_state = mask;
+                    }
+                }
+            }
+        }
+
+        // 2. Step video / NES source frame & collect audio samples
+        let mut raw_composite = None;
+        let mut cur_image = static_img.clone();
+
+        audio_sample_acc += AUDIO_RATE as f64 / fps;
+        let aud_frames_this_tick = audio_sample_acc.floor() as usize;
+        audio_sample_acc -= aud_frames_this_tick as f64;
+
+        let mut raw_passthrough_s16: Option<Vec<u8>> = None;
+
+        if let Some(ref mut vd) = video_dec {
+            if let Some((fw, fh, data)) = vd.next_frame() {
+                img_counter += 1;
+                last_video_frame = Some((img_counter, Arc::new((fw, fh, data))));
+            }
+            cur_image = last_video_frame.clone();
+            if let Some(ref mut ad) = audio_dec {
+                let s16 = ad.read_stereo_s16(aud_frames_this_tick);
+                if script.audio_dsp {
+                    audio_ring.push_s16_session(audio_session, &s16, &never_stop);
+                } else {
+                    raw_passthrough_s16 = Some(s16);
+                }
+            }
+        } else if let Some(ref mut ns) = nes_state {
+            if !ns.powered {
+                img_counter += 1;
+                raw_composite = Some((img_counter, Arc::new(NesNtscEncoder::encode_power_off_field())));
+            } else if ns.pulled {
+                let field = ns.nes.step_frame();
+                let mut aud = ns.nes.take_audio_stereo();
+                for x in &mut aud {
+                    *x *= 0.35;
+                }
+                audio_ring.push_f32_session_realtime(audio_session, &aud);
+                img_counter += 1;
+                raw_composite = Some((img_counter, Arc::new(field)));
+                ns.cic_frame = ns.cic_frame.wrapping_add(1);
+            } else {
+                let field = ns.nes.step_frame();
+                let aud = ns.nes.take_audio_stereo();
+                audio_ring.push_f32_session_realtime(audio_session, &aud);
+                render_dac_rgba_fallback(&ns.nes.ppu.dac_pixels, &mut rgba_fallback);
+                img_counter += 1;
+                cur_image = Some((img_counter, Arc::new((NES_W, NES_H, rgba_fallback.clone()))));
+                img_counter += 1;
+                raw_composite = Some((img_counter, Arc::new(field)));
+            }
+        }
+
+        // 3. Step CRT Simulation + OSD + Chyron
+        sim.advance(dt);
+        let mut fi: FrameInput = sim.field(&s, view.to_view_array(), dt as f32);
+        fi.quality = quality;
+        fi.image = cur_image;
+        if let Some(rc) = raw_composite {
+            fi.raw_composite = Some(rc);
+            fi.u.interlaced = 0; // authentic 240p for bare-metal NES
+        }
+        if let Some(osd_entry) = osd.render() {
+            fi.osd = Some(osd_entry);
+        }
+        if let Some(ref ch) = director.chyron {
+            let a = ch.alpha();
+            if a > 0.01 {
+                let mut canvas = vec![0u8; badge::BADGE_W * badge::BADGE_H * 4];
+                badge::stamp_music_video_chyron(&mut canvas, &ch.artist, &ch.title, &ch.sub, a);
+                badge_version += 1;
+                fi.badge = Some((badge_version, Arc::new(canvas)));
+            }
+        }
+
+        // 4. Render CRT on GPU & read back clean RGBA8 frame into ffmpeg
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("offline_crt_frame"),
+        });
+        gpu.render_crt(&device, &queue, &mut encoder, &fi, crt_rect);
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let (_cw, _ch, rgba) = gpu.capture_crt_rgba8(&device, &queue)?;
+        enc_stdin
+            .write_all(&rgba)
+            .map_err(|e| format!("ffmpeg encoder write error on frame {frame_idx}: {e}"))?;
+
+        // 5. Render exact synchronized 48 kHz stereo audio for this frame
+        if let Some(raw_s16) = raw_passthrough_s16 {
+            aud_writer.write_all(&raw_s16).map_err(|e| e.to_string())?;
+        } else if aud_frames_this_tick > 0 {
+            fill_audio_params(&mut audio_params, &s, &sim);
+            let mut s16_buf = vec![0i16; aud_frames_this_tick * 2];
+            audio_proc.process(&audio_params, &audio_ring, &mut s16_buf);
+            let mut bytes = Vec::with_capacity(s16_buf.len() * 2);
+            for smp in s16_buf {
+                bytes.extend_from_slice(&smp.to_le_bytes());
+            }
+            aud_writer.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+
+        if frame_idx % (fps.round().max(1.0) as u64) == 0 || frame_idx + 1 == total_frames {
+            let el = started.elapsed().as_secs_f64().max(0.001);
+            let pct = (frame_idx + 1) as f64 * 100.0 / total_frames as f64;
+            let spd = (frame_idx + 1) as f64 / el;
+            eprint!(
+                "\r[victr render] [{}/{}] {:5.1}% · {:.1}s / {:.1}s · {:.1} fps   ",
+                frame_idx + 1,
+                total_frames,
+                pct,
+                t,
+                duration_s,
+                spd
+            );
+        }
+    }
+    eprintln!();
+
+    drop(enc_stdin);
+    let _ = aud_writer.flush();
+    drop(aud_writer);
+
+    let enc_out = enc_child.wait_with_output().map_err(|e| e.to_string())?;
+    if !enc_out.status.success() {
+        let _ = std::fs::remove_file(&tmp_video);
+        let _ = std::fs::remove_file(&tmp_audio);
+        return Err(format!(
+            "ffmpeg video encode failed: {}",
+            String::from_utf8_lossy(&enc_out.stderr).trim()
+        ));
+    }
+
+    mux_video_and_s16le(&tmp_video, &tmp_audio, out_path)?;
+    let _ = std::fs::remove_file(&tmp_video);
+    let _ = std::fs::remove_file(&tmp_audio);
+
+    eprintln!(
+        "[victr render] Done in {:.1}s -> {}",
+        started.elapsed().as_secs_f64(),
+        out_path.display()
+    );
+    Ok(())
+}
