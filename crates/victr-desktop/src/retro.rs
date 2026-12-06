@@ -214,6 +214,12 @@ pub fn discover_cores(custom_dir: &str) -> Vec<CoreInfo> {
     let ext_want = core_file_ext();
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
+    // Always register ViCTR's built-in bare-metal Rust NES core (direct 2C02 12-phase NTSC wire).
+    seen.insert(crate::nes::BARE_METAL_NES_CORE_NAME.to_string());
+    out.push(CoreInfo {
+        name: crate::nes::BARE_METAL_NES_CORE_NAME.into(),
+        path: PathBuf::from(crate::nes::BARE_METAL_NES_SENTINEL),
+    });
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -341,7 +347,8 @@ pub fn select_core_for_rom<'a>(
         }
     } else {
         match ext.as_str() {
-            "nes" | "fds" | "unif" => &["mesen", "fceumm", "nestopia", "quicknes"],
+            "nes" => &[crate::nes::BARE_METAL_NES_CORE_NAME, "mesen", "fceumm", "nestopia", "quicknes"],
+            "fds" | "unif" => &["mesen", "fceumm", "nestopia", "quicknes"],
             "sfc" | "smc" | "fig" | "swc" => &["bsnes", "snes9x", "mesen-s", "bsnes_mercury"],
             "md" | "gen" | "smd" | "sms" | "gg" | "sg" => &["genesis_plus_gx", "picodrive", "blastem"],
             "gba" => &["mgba", "vba_next", "vbam", "gpsp"],
@@ -2902,6 +2909,8 @@ unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, index: c_uint,
 
 pub struct RetroShared {
     pub frame: Option<Arc<(usize, usize, Vec<u8>)>>,
+    /// Direct hardware raw `910×263` NTSC composite voltage field (used by Built-in Bare-Metal NES).
+    pub raw_composite: Option<Arc<victr_core::gpu::RawCompositeField>>,
     pub frame_no: u64,
     pub core_name: String,
     pub game_name: String,
@@ -2911,7 +2920,7 @@ pub struct RetroShared {
     pub running: bool,
 }
 
-enum RetroCmd {
+pub(crate) enum RetroCmd {
     TogglePause,
     Reset,
     SaveState,
@@ -2944,6 +2953,7 @@ impl RetroPlayer {
         let (tx, _rx) = channel();
         let shared = Arc::new(Mutex::new(RetroShared {
             frame: Some(render_standby_frame(ch_num, msg)),
+            raw_composite: None,
             frame_no: 1,
             core_name: String::new(),
             game_name: "INSERT CARTRIDGE".into(),
@@ -2986,6 +2996,7 @@ impl RetroPlayer {
 
         let shared = Arc::new(Mutex::new(RetroShared {
             frame: None,
+            raw_composite: None,
             frame_no: 0,
             core_name: core_name.clone(),
             game_name: game_name.clone(),
@@ -3005,21 +3016,70 @@ impl RetroPlayer {
         let stop_bg = stop.clone();
 
         let join = std::thread::spawn(move || {
-            if let Err(err) = run_core_loop(
-                &core_path,
-                &rom_path,
-                ring,
-                gamepad_device,
-                core_options,
-                &sh_bg,
-                km_bg,
-                gp_paused_bg,
-                &stop_bg,
-                rx,
-            ) {
+            let is_builtin_nes = core_path.to_string_lossy() == crate::nes::BARE_METAL_NES_SENTINEL;
+            let res = if is_builtin_nes {
+                match crate::nes::run_bare_metal_nes_loop(
+                    &rom_path,
+                    ring.clone(),
+                    gamepad_device.clone(),
+                    &sh_bg,
+                    km_bg.clone(),
+                    gp_paused_bg.clone(),
+                    &stop_bg,
+                    rx,
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.contains("Mapper ") && !stop_bg.load(Ordering::SeqCst) => {
+                        // Exotic mapper not yet in Built-in Bare-Metal NES: try falling back to Mesen/FCEUmm if installed.
+                        let fallback = discover_cores("").into_iter().find(|c| {
+                            ["mesen", "fceumm", "nestopia", "quicknes"]
+                                .iter()
+                                .any(|k| c.name.eq_ignore_ascii_case(k))
+                        });
+                        if let Some(fb) = fallback {
+                            let (_tx2, rx2) = channel();
+                            {
+                                let mut g = sh_bg.lock().unwrap();
+                                g.core_name = fb.name.clone();
+                                g.status = format!("Exotic mapper — fell back to {}", fb.name);
+                            }
+                            run_core_loop(
+                                &fb.path,
+                                &rom_path,
+                                ring,
+                                gamepad_device,
+                                core_options,
+                                &sh_bg,
+                                km_bg,
+                                gp_paused_bg,
+                                &stop_bg,
+                                rx2,
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                run_core_loop(
+                    &core_path,
+                    &rom_path,
+                    ring,
+                    gamepad_device,
+                    core_options,
+                    &sh_bg,
+                    km_bg,
+                    gp_paused_bg,
+                    &stop_bg,
+                    rx,
+                )
+            };
+            if let Err(err) = res {
                 let mut g = sh_bg.lock().unwrap();
                 g.status = err.clone();
                 g.running = false;
+                g.raw_composite = None;
                 g.frame_no += 1;
                 g.frame = Some(render_standby_frame(3, &err));
             }
@@ -3056,14 +3116,14 @@ impl RetroPlayer {
     }
 }
 
-fn srm_path_for(rom_path: &Path) -> PathBuf {
+pub(crate) fn srm_path_for(rom_path: &Path) -> PathBuf {
     let dir = retro_saves_dir();
     let _ = std::fs::create_dir_all(&dir);
     let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game");
     dir.join(format!("{stem}.srm"))
 }
 
-fn state_path_for(rom_path: &Path) -> PathBuf {
+pub(crate) fn state_path_for(rom_path: &Path) -> PathBuf {
     let dir = retro_saves_dir();
     let _ = std::fs::create_dir_all(&dir);
     let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game");

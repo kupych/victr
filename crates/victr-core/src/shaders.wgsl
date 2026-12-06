@@ -531,6 +531,24 @@ fn composite_at(n: f32, l: f32) -> f32 {
     return y + c;
 }
 
+fn raw_comp_at(n_in: f32, l_in: f32) -> f32 {
+    var n = n_in;
+    var l = l_in;
+    if n < 0.0 { n += SW; l -= 1.0; }
+    if n >= SW { n -= SW; l += 1.0; }
+    l = gl_mod(l, NL);
+    let s = textureLoad(t0, vec2<i32>(wrap_i(i32(n), SW_I), wrap_i(i32(l), NL_I)), 0).r;
+    if abs(U.dec0.x) > 0.0001 {
+        let ft = U.dec0.x;
+        let prev = textureLoad(t0, vec2<i32>(wrap_i(i32(n - 3.0), SW_I), wrap_i(i32(l), NL_I)), 0).r;
+        var out_s = s;
+        if ft > 0.0 { out_s += ft * 0.65 * (s - prev); }
+        if ft < 0.0 { out_s += -0.12 * sin(TAU * (n + l * SW) * (0.92 / 14.318) + U.p0.x * 9.0); }
+        return out_s;
+    }
+    return s;
+}
+
 @fragment
 fn fs_channel(in: VsOut) -> @location(0) vec4<f32> {
     let n = floor(in.pos.x);
@@ -540,11 +558,15 @@ fn fs_channel(in: VsOut) -> @location(0) vec4<f32> {
     let fr = U.u0.x;
     let noise = U.ch0.y * gauss3(un, ul, fr * 3u + 1u);
     let inp = U.i1.x;
+    let is_raw = U.emission.w > 0.5;
     var outv: vec4<f32>;
-    if inp <= 1 {
-        var s = composite_at(n, l);
+    if is_raw || inp <= 1 {
+        var s = select(composite_at(n, l), raw_comp_at(n, l), is_raw);
         if inp == 0 {
-            if abs(U.ch0.z) > 0.0005 { s += U.ch0.z * composite_at(n - U.ch0.w, l); }
+            if abs(U.ch0.z) > 0.0005 {
+                let ghost = select(composite_at(n - U.ch0.w, l), raw_comp_at(n - U.ch0.w, l), is_raw);
+                s += U.ch0.z * ghost;
+            }
             s += U.ch1.x * sin(TAU * (U.ch1.y * (n + l * SW + 0.37 * SW * NL * f32(fr & 1023u))));
             let hb = sin(TAU * (l / NL + U.p0.x * 0.06));
             s = s * (1.0 + U.ch1.z * 0.22 * hb) + U.ch1.z * 0.05 * hb;
@@ -582,13 +604,26 @@ fn chanC(n: f32, l: f32) -> f32 {
     return textureLoad(t0, vec2<i32>(ni, li), 0).r;
 }
 
+// 1H (63.555 us = 227.5 subcarrier cycles) glass delay line tap from previous scanline.
+// On standard 227.5-cycle NTSC, this lands at (n, l-1). On a 227.333-cycle NES 2C02 line
+// (raw composite mode), 227.5 cycles lands at (n - 2/3, l-1); this 3-tap FIR has exact
+// DC gain = 1.0 and f_sc gain = -1.0 (180 deg) so 2D comb preserves true 2C02 hues!
+fn chanC_1h(n: f32, l: f32) -> f32 {
+    if U.emission.w > 0.5 {
+        return -0.1830127 * chanC(n - 2.0, l - 1.0)
+             +  0.8660254 * chanC(n - 1.0, l - 1.0)
+             +  0.3169873 * chanC(n,       l - 1.0);
+    }
+    return chanC(n, l - 1.0);
+}
+
 fn lumaAt(n: f32, l: f32) -> f32 {
-    if U.i1.y == 1 { return 0.5 * (chanC(n, l) + chanC(n, l - 1.0)); }
+    if U.i1.y == 1 { return 0.5 * (chanC(n, l) + chanC_1h(n, l)); }
     return (chanC(n - 4.0, l) + 4.0 * chanC(n - 2.0, l) + 6.0 * chanC(n, l) + 4.0 * chanC(n + 2.0, l) + chanC(n + 4.0, l)) / 16.0;
 }
 
 fn chromaAt(n: f32, l: f32) -> f32 {
-    if U.i1.y == 1 { return 0.5 * (chanC(n, l) - chanC(n, l - 1.0)); }
+    if U.i1.y == 1 { return 0.5 * (chanC(n, l) - chanC_1h(n, l)); }
     return chanC(n, l) - lumaAt(n, l);
 }
 
@@ -601,7 +636,7 @@ fn fs_decode(in: VsOut) -> @location(0) vec4<f32> {
     var y = 0.0;
     var ci = 0.0;
     var cq = 0.0;
-    let inp = U.i1.x;
+    let inp = select(U.i1.x, 1, U.emission.w > 0.5);
     if inp == 3 {
         let v = textureLoad(t0, vec2<i32>(wrap_i(i32(n), SW_I), li), 0);
         y = v.x; ci = v.y; cq = v.z;

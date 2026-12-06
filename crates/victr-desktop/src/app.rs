@@ -405,6 +405,7 @@ pub struct CrtApp {
     retro_player: Option<RetroPlayer>,
     capture_player: Option<CapturePlayer>,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
+    video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
     video_frame_no: u64,
     video_name: String,
     video_url: String,
@@ -852,6 +853,7 @@ impl CrtApp {
             retro_player: None,
             capture_player: None,
             video_image: None,
+            video_raw_composite: None,
             video_frame_no: 0,
             video_name: String::new(),
             video_url: String::new(),
@@ -6150,6 +6152,7 @@ impl CrtApp {
         self.retro_player = None;
         self.capture_player = None;
         self.video_image = None;
+        self.video_raw_composite = None;
         self.video_frame_no = 0;
         self.video_url = src.clone();
         self.tune_started_at = std::time::Instant::now();
@@ -11149,6 +11152,12 @@ impl CrtApp {
                         self.seamless_fade_in_at = Some(std::time::Instant::now());
                     }
                 }
+                if let Some(raw) = &sh.raw_composite {
+                    self.image_counter += 1;
+                    self.video_raw_composite = Some((self.image_counter, raw.clone()));
+                } else {
+                    self.video_raw_composite = None;
+                }
             }
         } else if let Some(cp) = &self.capture_player {
             let sh = cp.shared.lock().unwrap();
@@ -12041,8 +12050,16 @@ impl CrtApp {
                             None
                         };
                     } else {
-                        fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
-                        fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                        if self.s.pattern == Pattern::Video && self.video_raw_composite.is_some() {
+                            // Direct bare-metal 910×263 NTSC composite wire (240p progressive)!
+                            fi.raw_composite = self.video_raw_composite.clone();
+                            fi.u.interlaced = 0;
+                            fi.image = None;
+                            fi.badge = None;
+                        } else {
+                            fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
+                            fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                        }
                     }
                     if let Some(t0) = self.seamless_fade_in_at {
                         let fade_in = (t0.elapsed().as_secs_f32() / 0.40).clamp(0.0, 1.0);

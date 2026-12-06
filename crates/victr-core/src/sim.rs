@@ -896,6 +896,7 @@ impl Sim {
             lines: self.lines.clone(),
             u,
             image: None,
+            raw_composite: None,
             osd: None,
             badge: None,
             quality: crate::settings::QualityMode::Auto,

@@ -11,6 +11,20 @@ pub const NL: i32 = 263;
 const BURN_W: u32 = 512;
 const BURN_H: u32 = 384;
 
+/// Direct hardware-level NTSC composite voltage field (`SW × NL = 910 × 263` samples at
+/// `4× f_sc = 14.31818 MHz`), bypassing `fs_source` and `fs_baseband` so bare-metal console
+/// chips (e.g., Ricoh RP2C02 NES PPU) can plug straight into ViCTR's RF/composite channel
+/// and CRT decoder physics.
+#[derive(Clone, Debug)]
+pub struct RawCompositeField {
+    /// `910 × 263` composite voltage samples normalized to ViCTR's IRE scale
+    /// (sync `-0.4`, blank `0.0`, black `0.075`, white `1.0`, burst `±0.2`).
+    pub samples: Vec<f32>,
+    /// Per-scanline colorburst PLL demodulation phase (radians, `ph_ref = TAU * n * 0.25 + line_phase_rad[l]`)
+    /// so ViCTR's receiver locks onto non-broadcast console scanline cadences (e.g. NES 227.333 cycles/line).
+    pub line_phase_rad: [f32; NL as usize],
+}
+
 /// Everything one frame of rendering needs, computed on the CPU.
 #[derive(Clone, Default)]
 pub struct FrameInput {
@@ -18,6 +32,8 @@ pub struct FrameInput {
     pub lines: Vec<f32>, // NL * 2 * 4
     pub u: Uniforms,
     pub image: Option<(u64, std::sync::Arc<(usize, usize, Vec<u8>)>)>,
+    /// Optional direct `910×263` raw NTSC composite voltage waveform (skips `fs_source` & `fs_baseband`).
+    pub raw_composite: Option<(u64, std::sync::Arc<RawCompositeField>)>,
     /// Optional 640x480 RGBA8 post-decoder CRT TV OSD (green/white channel & volume overlay).
     pub osd: Option<(u64, std::sync::Arc<Vec<u8>>)>,
     /// Optional 640x480 premultiplied RGBA8 pre-broadcast TV network bug ("DOG"), composited before NTSC/RF encoding.
@@ -354,6 +370,10 @@ pub struct Gpu {
     img_id: u64,
     img_aspect: f32,
     has_img: bool,
+    raw_comp_tex: wgpu::Texture,
+    raw_comp_view: wgpu::TextureView,
+    raw_comp_id: u64,
+    raw_comp_f16: Vec<u16>,
 
     src: Option<Target>,
     base: Target,
@@ -826,6 +846,18 @@ impl Gpu {
         );
         let img_view = img_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let raw_comp_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raw_comp_tex"),
+            size: wgpu::Extent3d { width: SW as u32, height: NL as u32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let raw_comp_view = raw_comp_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let base = make_target(device, "base", SW as u32, NL as u32, hdr_fmt);
         let chan = make_target(device, "chan", SW as u32, NL as u32, hdr_fmt);
         let drive = make_target(device, "drive", SW as u32, NL as u32, hdr_fmt);
@@ -872,6 +904,10 @@ impl Gpu {
             img_id: 0,
             img_aspect: 4.0 / 3.0,
             has_img: false,
+            raw_comp_tex,
+            raw_comp_view,
+            raw_comp_id: 0,
+            raw_comp_f16: vec![0u16; (SW * NL) as usize],
             src: None,
             base,
             chan,
@@ -1191,7 +1227,12 @@ impl Gpu {
             tube2: [u.purity_seed[0], u.purity_seed[1], u.burn_amt, u.sat],
             degauss_abl: [u.degauss[0], u.degauss[1], u.degauss[2], u.abl],
             focus: [u.focus[0], u.focus[1], u.focus[2], if fast_beam { 1.0 } else { 0.0 }],
-            emission: [u.emission[0], u.emission[1], u.emission[2], 0.0],
+            emission: [
+                u.emission[0],
+                u.emission[1],
+                u.emission[2],
+                if fi.raw_composite.is_some() { 1.0 } else { 0.0 },
+            ],
             cutoff: [u.cutoff[0], u.cutoff[1], u.cutoff[2], transparent_shader_mode],
             imax: [u.imax[0], u.imax[1], u.imax[2], 0.0],
             collapse: u.collapse,
@@ -1269,6 +1310,26 @@ impl Gpu {
                         height: crate::badge::BADGE_H as u32,
                         depth_or_array_layers: 1,
                     },
+                );
+            }
+        }
+
+        // Upload direct hardware raw NTSC composite waveform if active & changed.
+        if let Some((id, raw)) = &fi.raw_composite {
+            if *id != self.raw_comp_id && raw.samples.len() == (SW * NL) as usize {
+                self.raw_comp_id = *id;
+                for (dst, &v) in self.raw_comp_f16.iter_mut().zip(raw.samples.iter()) {
+                    *dst = f32_to_f16(v);
+                }
+                queue.write_texture(
+                    self.raw_comp_tex.as_image_copy(),
+                    bytemuck::cast_slice(&self.raw_comp_f16),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some((SW * 2) as u32),
+                        rows_per_image: Some(NL as u32),
+                    },
+                    wgpu::Extent3d { width: SW as u32, height: NL as u32, depth_or_array_layers: 1 },
                 );
             }
         }
@@ -1363,10 +1424,25 @@ impl Gpu {
         let u = &fi.u;
         if fi.new_field {
             // Upload CPU line-timing / sync table (NL x 2 Rgba32Float).
+            // When direct raw composite is active, inject each scanline's exact colorburst PLL
+            // phase delta into `L1.x` so ViCTR's TV demodulator tracks real console timing
+            // (e.g., NES 2C02's 227.333 color cycles/line).
             if fi.lines.len() == (NL * 2 * 4) as usize {
+                let lines_upload: std::borrow::Cow<'_, [f32]> = if let Some((_, raw)) = &fi.raw_composite {
+                    let mut patched = fi.lines.clone();
+                    let tau = std::f32::consts::TAU;
+                    for l in 0..(NL as usize) {
+                        let std_lp = (0.5 * (l as f32) + fi.u.field_phase).fract();
+                        let delta = raw.line_phase_rad[l] - tau * std_lp;
+                        patched[(NL as usize + l) * 4] += delta;
+                    }
+                    std::borrow::Cow::Owned(patched)
+                } else {
+                    std::borrow::Cow::Borrowed(&fi.lines)
+                };
                 queue.write_texture(
                     self.lines_tex.as_image_copy(),
-                    bytemuck::cast_slice(&fi.lines),
+                    bytemuck::cast_slice(&lines_upload),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some((NL * 4 * 4) as u32),
@@ -1376,19 +1452,25 @@ impl Gpu {
                 );
             }
 
-            // 1. source
-            let src_view = &self.src.as_ref().unwrap().view;
-            let badge_v = if fi.badge.is_some() { &self.badge_view } else { &self.dummy_view };
-            let bg = self.make_tex_bg(device, &self.img_view, badge_v, &self.dummy_view, &self.dummy_view);
-            self.run_pass(encoder, src_view, &self.p_source, &bg, 0);
+            if fi.raw_composite.is_some() {
+                // Direct hardware composite wire: skip `fs_source` & `fs_baseband` and plug straight into `fs_channel`.
+                let bg = self.make_tex_bg(device, &self.raw_comp_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, &self.chan.view, &self.p_chan, &bg, 0);
+            } else {
+                // 1. source
+                let src_view = &self.src.as_ref().unwrap().view;
+                let badge_v = if fi.badge.is_some() { &self.badge_view } else { &self.dummy_view };
+                let bg = self.make_tex_bg(device, &self.img_view, badge_v, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, src_view, &self.p_source, &bg, 0);
 
-            // 2. baseband
-            let bg = self.make_tex_bg(device, src_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
-            self.run_pass(encoder, &self.base.view, &self.p_base, &bg, 0);
+                // 2. baseband
+                let bg = self.make_tex_bg(device, src_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, &self.base.view, &self.p_base, &bg, 0);
 
-            // 3. channel
-            let bg = self.make_tex_bg(device, &self.base.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
-            self.run_pass(encoder, &self.chan.view, &self.p_chan, &bg, 0);
+                // 3. channel
+                let bg = self.make_tex_bg(device, &self.base.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, &self.chan.view, &self.p_chan, &bg, 0);
+            }
 
             // 4. decode
             let bg = self.make_tex_bg(device, &self.chan.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
@@ -1629,5 +1711,41 @@ impl Gpu {
         drop(mapped);
         readback.unmap();
         Ok((w, h, out))
+    }
+}
+
+/// Fast IEEE-754 binary32 -> binary16 conversion for uploading raw composite `R16Float` textures.
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7C00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - exp16);
+        return sign | ((m + 1) >> 1) as u16;
+    }
+    sign | ((exp16 as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f32_to_f16_encodes_ntsc_voltage_levels_accurately() {
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f32_to_f16(-0.5), 0xB800);
+        assert_eq!(f32_to_f16(-0.4), 0xB666);
     }
 }
