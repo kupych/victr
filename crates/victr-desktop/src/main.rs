@@ -77,7 +77,12 @@ fn parse_args() -> CliArgs {
         } else if args[i] == "--preset" && i + 1 < args.len() {
             preset = args[i + 1].parse().ok();
             i += 1;
-        } else if args[i] == "--fullscreen" || args[i] == "--floating" || args[i] == "--sidebar" || args[i] == "--pixel-perfect" || args[i] == "--guide" {
+        } else if args[i] == "--fullscreen"
+            || args[i] == "--floating"
+            || args[i] == "--sidebar"
+            || args[i] == "--pixel-perfect"
+            || args[i] == "--guide"
+        {
             // handled above
         } else if args[i] == "--degauss" && i + 1 < args.len() {
             i += 1;
@@ -183,9 +188,9 @@ impl Runtime {
                 .map_err(|e| format!("failed to create window: {e}"))?,
         );
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            event_loop.owned_display_handle(),
-        )));
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(event_loop.owned_display_handle()),
+        ));
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("failed to create wgpu surface: {e}"))?;
@@ -219,7 +224,14 @@ impl Runtime {
 
         let egui_ctx = egui::Context::default();
         let shot = cli.screenshot.is_some();
-        let mut app = CrtApp::new(&egui_ctx, cli.screenshot, cli.preset, cli.zoom, cli.pattern, cli.mpv_src);
+        let mut app = CrtApp::new(
+            &egui_ctx,
+            cli.screenshot,
+            cli.preset,
+            cli.zoom,
+            cli.pattern,
+            cli.mpv_src,
+        );
         if cli.sidebar_open {
             app.set_sidebar_locked(true);
         }
@@ -292,8 +304,15 @@ impl Runtime {
         if width == 0 || height == 0 {
             return;
         }
-        self.gpu
-            .reconfigure(&self.device, &self.adapter, &self.surface, width, height, want_hdr, prefer_pq);
+        self.gpu.reconfigure(
+            &self.device,
+            &self.adapter,
+            &self.surface,
+            width,
+            height,
+            want_hdr,
+            prefer_pq,
+        );
         self.app.set_hdr_status(self.gpu.hdr_status());
         self.needs_reconfigure = false;
     }
@@ -338,7 +357,8 @@ impl Runtime {
             }
         };
 
-        self.app.sync_window_fullscreen(self.window.fullscreen().is_some());
+        self.app
+            .sync_window_fullscreen(self.window.fullscreen().is_some());
 
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut frame_out = None;
@@ -355,8 +375,11 @@ impl Runtime {
             .handle_platform_output(&self.window, full_output.platform_output);
 
         if let Some(fs) = out.fullscreen_cmd {
-            self.window
-                .set_fullscreen(if fs { Some(Fullscreen::Borderless(None)) } else { None });
+            self.window.set_fullscreen(if fs {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
         }
         if let Some(fl) = out.floating_cmd {
             let wait_for_map = std::mem::take(&mut self.startup_floating_pending);
@@ -387,7 +410,12 @@ impl Runtime {
                         .window
                         .request_inner_size(LogicalSize::new(target.0 as f64, target.1 as f64));
                 }
-                hyprland::set_floating(true, out.always_on_top_cmd.unwrap_or(false), target, wait_for_map);
+                hyprland::set_floating(
+                    true,
+                    out.always_on_top_cmd.unwrap_or(false),
+                    target,
+                    wait_for_map,
+                );
             } else {
                 hyprland::set_floating(false, false, (0, 0), false);
                 if !hyprland::is_hyprland() {
@@ -435,7 +463,8 @@ impl Runtime {
         let paint_jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
         for (id, deltas) in full_output.textures_delta.set.drain() {
             for delta in &deltas {
-                self.egui_renderer.update_texture(&self.device, &self.queue, id, delta);
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, id, delta);
             }
         }
 
@@ -452,14 +481,23 @@ impl Runtime {
             (out.crt_rect.height() * ppp).round().max(4.0),
         ];
 
-        let surface_view = surface_tex.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("victr_frame_encoder"),
-        });
+        let surface_view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("victr_frame_encoder"),
+            });
 
         // 1. Run full linear HDR CRT physics pipeline
-        self.gpu
-            .render_crt(&self.device, &self.queue, &mut encoder, &out.fi, crt_rect_px);
+        self.gpu.render_crt(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &out.fi,
+            crt_rect_px,
+        );
         let (aq, ipx, wpx) = self.gpu.telemetry();
         self.app.sync_gpu_telemetry(aq, ipx, wpx);
 
@@ -490,14 +528,18 @@ impl Runtime {
                     multiview_mask: None,
                 })
                 .forget_lifetime();
-            self.egui_renderer.render(&mut rp, &paint_jobs, &screen_desc);
+            self.egui_renderer
+                .render(&mut rp, &paint_jobs, &screen_desc);
         }
 
         // 3. Present linear HDR CRT + UI overlay onto the native HDR/SDR swapchain
         self.gpu.present(&self.device, &mut encoder, &surface_view);
 
-        self.queue
-            .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        self.queue.submit(
+            extra_cmds
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
         // Notify winit right before present so Wayland attaches a vblank wl_surface::frame callback
         self.window.pre_present_notify();
         self.queue.present(surface_tex);
@@ -514,7 +556,11 @@ impl Runtime {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     match image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8) {
-                        Ok(()) => eprintln!("saved screenshot to {} ({:.0} fps)", path.display(), self.app.fps()),
+                        Ok(()) => eprintln!(
+                            "saved screenshot to {} ({:.0} fps)",
+                            path.display(),
+                            self.app.fps()
+                        ),
                         Err(e) => eprintln!("could not save screenshot: {e}"),
                     }
                 }
@@ -547,7 +593,12 @@ impl ApplicationHandler for Host {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
         let Some(rt) = &mut self.rt else { return };
         if rt.window.id() != window_id {
             return;
@@ -565,7 +616,12 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(new_size) => {
                 if new_size.width > 0 && new_size.height > 0 {
-                    rt.reconfigure(new_size.width, new_size.height, rt.app.want_hdr(), rt.app.prefer_pq());
+                    rt.reconfigure(
+                        new_size.width,
+                        new_size.height,
+                        rt.app.want_hdr(),
+                        rt.app.prefer_pq(),
+                    );
                     rt.window.request_redraw();
                 }
             }
@@ -630,7 +686,10 @@ fn main() {
 
     let event_loop = EventLoop::new().expect("failed to create event loop");
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut host = Host { cli: Some(cli), rt: None };
+    let mut host = Host {
+        cli: Some(cli),
+        rt: None,
+    };
     if let Err(e) = event_loop.run_app(&mut host) {
         eprintln!("event loop error: {e}");
     }
