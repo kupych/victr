@@ -2907,6 +2907,15 @@ unsafe extern "C" fn cb_input_state(port: c_uint, device: c_uint, index: c_uint,
 
 // ------------------------------------------------------------------ RetroPlayer Handle
 
+/// Physical state of the game cartridge in the console slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CartState {
+    #[default]
+    Seated,
+    Tilted,
+    Pulled,
+}
+
 pub struct RetroShared {
     pub frame: Option<Arc<(usize, usize, Vec<u8>)>>,
     /// Direct hardware raw `910×263` NTSC composite voltage field (used by Built-in Bare-Metal NES).
@@ -2918,13 +2927,36 @@ pub struct RetroShared {
     pub active_gamepad: String,
     pub paused: bool,
     pub running: bool,
+    pub powered_on: bool,
+    pub cart_state: CartState,
+    pub state_slot: u8,
+    pub fast_forward: bool,
+    pub osd_msg: String,
+    pub osd_seq: u64,
+    pub sync_jolt_seq: u64,
+}
+
+impl RetroShared {
+    pub(crate) fn notify_osd(&mut self, msg: impl Into<String>, sync_jolt: bool) {
+        self.osd_msg = msg.into();
+        self.osd_seq = self.osd_seq.wrapping_add(1);
+        if sync_jolt {
+            self.sync_jolt_seq = self.sync_jolt_seq.wrapping_add(1);
+        }
+    }
 }
 
 pub(crate) enum RetroCmd {
     TogglePause,
+    FrameStep,
     Reset,
+    PowerToggle,
+    PullCartToggle,
+    TiltCart,
     SaveState,
     LoadState,
+    ChangeSlot(i8),
+    ToggleFastForward,
     SetGamepad(String),
     Stop,
 }
@@ -2965,6 +2997,13 @@ impl RetroPlayer {
             active_gamepad: String::new(),
             paused: false,
             running: false,
+            powered_on: false,
+            cart_state: CartState::Pulled,
+            state_slot: 0,
+            fast_forward: false,
+            osd_msg: String::new(),
+            osd_seq: 0,
+            sync_jolt_seq: 0,
         }));
         Self {
             shared,
@@ -3004,6 +3043,13 @@ impl RetroPlayer {
             active_gamepad: "Detecting…".into(),
             paused: false,
             running: true,
+            powered_on: true,
+            cart_state: CartState::Seated,
+            state_slot: 0,
+            fast_forward: false,
+            osd_msg: String::new(),
+            osd_seq: 0,
+            sync_jolt_seq: 0,
         }));
         let key_mask = Arc::new(AtomicU32::new(0));
         let gamepad_paused = Arc::new(AtomicBool::new(false));
@@ -3026,7 +3072,7 @@ impl RetroPlayer {
                     km_bg.clone(),
                     gp_paused_bg.clone(),
                     &stop_bg,
-                    rx,
+                    &rx,
                 ) {
                     Ok(()) => Ok(()),
                     Err(e) if e.contains("Mapper ") && !stop_bg.load(Ordering::SeqCst) => {
@@ -3037,7 +3083,6 @@ impl RetroPlayer {
                                 .any(|k| c.name.eq_ignore_ascii_case(k))
                         });
                         if let Some(fb) = fallback {
-                            let (_tx2, rx2) = channel();
                             {
                                 let mut g = sh_bg.lock().unwrap();
                                 g.core_name = fb.name.clone();
@@ -3053,7 +3098,7 @@ impl RetroPlayer {
                                 km_bg,
                                 gp_paused_bg,
                                 &stop_bg,
-                                rx2,
+                                &rx,
                             )
                         } else {
                             Err(e)
@@ -3072,7 +3117,7 @@ impl RetroPlayer {
                     km_bg,
                     gp_paused_bg,
                     &stop_bg,
-                    rx,
+                    &rx,
                 )
             };
             if let Err(err) = res {
@@ -3099,8 +3144,24 @@ impl RetroPlayer {
         let _ = self.tx.send(RetroCmd::TogglePause);
     }
 
+    pub fn frame_step(&self) {
+        let _ = self.tx.send(RetroCmd::FrameStep);
+    }
+
     pub fn reset(&self) {
         let _ = self.tx.send(RetroCmd::Reset);
+    }
+
+    pub fn power_toggle(&self) {
+        let _ = self.tx.send(RetroCmd::PowerToggle);
+    }
+
+    pub fn pull_cart_toggle(&self) {
+        let _ = self.tx.send(RetroCmd::PullCartToggle);
+    }
+
+    pub fn tilt_cart(&self) {
+        let _ = self.tx.send(RetroCmd::TiltCart);
     }
 
     pub fn save_state(&self) {
@@ -3109,6 +3170,14 @@ impl RetroPlayer {
 
     pub fn load_state(&self) {
         let _ = self.tx.send(RetroCmd::LoadState);
+    }
+
+    pub fn change_slot(&self, delta: i8) {
+        let _ = self.tx.send(RetroCmd::ChangeSlot(delta));
+    }
+
+    pub fn toggle_fast_forward(&self) {
+        let _ = self.tx.send(RetroCmd::ToggleFastForward);
     }
 
     pub fn set_gamepad(&self, device: String) {
@@ -3123,25 +3192,286 @@ pub(crate) fn srm_path_for(rom_path: &Path) -> PathBuf {
     dir.join(format!("{stem}.srm"))
 }
 
-pub(crate) fn state_path_for(rom_path: &Path) -> PathBuf {
+pub(crate) fn state_path_for_slot(rom_path: &Path, slot: u8) -> PathBuf {
     let dir = retro_saves_dir();
     let _ = std::fs::create_dir_all(&dir);
     let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("game");
-    dir.join(format!("{stem}.state"))
+    if slot == 0 {
+        dir.join(format!("{stem}.state"))
+    } else {
+        dir.join(format!("{stem}.state{slot}"))
+    }
+}
+
+/// Applies deterministic crooked-pin / open-bus corruption to an RGBA framebuffer
+/// when simulating a pulled or tilted cartridge on a libretro core.
+fn corrupt_rgba_bus_glitch(w: usize, h: usize, src: &[u8], seed: u32, pulled: bool) -> Vec<u8> {
+    let mut out = src.to_vec();
+    if w == 0 || h == 0 || out.len() < w * h * 4 {
+        return out;
+    }
+    let stripe_h = if pulled { 8 } else { 16 };
+    for y in 0..h {
+        let band = (y / stripe_h) as u32;
+        let hash = band.wrapping_mul(2654435761).wrapping_add(seed.wrapping_mul(40503));
+        if pulled {
+            // Frozen open-bus tile bars & repeating scanline latches
+            let src_y = ((y / 4) * 4 + ((hash as usize) & 7)).min(h - 1);
+            let x_shift = ((hash >> 8) as usize) % w;
+            let bit_xor = ((hash >> 16) as u8) & 0xC3;
+            for x in 0..w {
+                let sx = (x + x_shift) % w;
+                let si = (src_y * w + sx) * 4;
+                let di = (y * w + x) * 4;
+                if (x / 8) % 3 == ((hash as usize) % 3) {
+                    out[di] = src[si] ^ bit_xor;
+                    out[di + 1] = src[si + 1] ^ (bit_xor.rotate_left(2));
+                    out[di + 2] = src[si + 2] ^ (bit_xor.rotate_left(4));
+                    out[di + 3] = 255;
+                } else {
+                    out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        } else if (hash & 3) == 0 {
+            // Crooked-pin CHR line glitch: shifts & bit-flips select 8px bands while game stays live
+            let x_shift = (((hash >> 5) & 0x1F) as usize) % w;
+            let mask = ((hash >> 12) as u8) & 0x60;
+            for x in 0..w {
+                let sx = (x + x_shift) % w;
+                let si = (y * w + sx) * 4;
+                let di = (y * w + x) * 4;
+                out[di] = src[si] ^ mask;
+                out[di + 1] = src[si + 1];
+                out[di + 2] = src[si + 2] ^ (mask >> 1);
+                out[di + 3] = 255;
+            }
+        }
+    }
+    out
 }
 
 fn run_core_loop(
     core_path: &Path,
     rom_path: &Path,
     ring: Option<Arc<AudioRing>>,
-    gamepad_device: String,
+    mut gamepad_device: String,
     core_options: HashMap<String, String>,
     shared: &Arc<Mutex<RetroShared>>,
     key_mask: Arc<AtomicU32>,
     gamepad_paused: Arc<AtomicBool>,
     stop: &Arc<AtomicBool>,
-    rx: Receiver<RetroCmd>,
+    rx: &Receiver<RetroCmd>,
 ) -> Result<(), String> {
+    let mut state_slot: u8 = 0;
+    let mut cart_state = CartState::Seated;
+    let mut tilt_seed: u32 = 1;
+
+    while !stop.load(Ordering::SeqCst) {
+        // If powered ON while cartridge is pulled out, simulate empty-slot blinking / blank signal!
+        if cart_state == CartState::Pulled {
+            let mut blink_frame = 0u32;
+            let mut powered_on = true;
+            {
+                let mut g = shared.lock().unwrap();
+                g.powered_on = true;
+                g.cart_state = CartState::Pulled;
+                g.status = "No cartridge inserted — press F8 to insert, F9 to power off.".into();
+                g.notify_osd("NO CARTRIDGE", true);
+            }
+            while !stop.load(Ordering::SeqCst) && cart_state == CartState::Pulled {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        RetroCmd::Stop => stop.store(true, Ordering::SeqCst),
+                        RetroCmd::PowerToggle => {
+                            powered_on = !powered_on;
+                            let mut g = shared.lock().unwrap();
+                            g.powered_on = powered_on;
+                            if powered_on {
+                                g.status = "No cartridge inserted — press F8 to insert.".into();
+                                g.notify_osd("POWER ON (NO CART)", true);
+                            } else {
+                                g.status = "Console powered OFF (F9 to boot).".into();
+                                g.notify_osd("CONSOLE POWER OFF", true);
+                            }
+                        }
+                        RetroCmd::PullCartToggle => {
+                            cart_state = CartState::Seated;
+                            let mut g = shared.lock().unwrap();
+                            g.cart_state = CartState::Seated;
+                            g.notify_osd("CARTRIDGE SEATED", true);
+                        }
+                        RetroCmd::TiltCart => {
+                            cart_state = CartState::Tilted;
+                            tilt_seed = tilt_seed.wrapping_add(1);
+                            let mut g = shared.lock().unwrap();
+                            g.cart_state = CartState::Tilted;
+                            g.notify_osd("CARTRIDGE TILTED", true);
+                        }
+                        RetroCmd::ChangeSlot(d) => {
+                            state_slot = ((state_slot as i8 + d).rem_euclid(10)) as u8;
+                            let mut g = shared.lock().unwrap();
+                            g.state_slot = state_slot;
+                            g.notify_osd(format!("STATE SLOT {state_slot}"), false);
+                        }
+                        RetroCmd::SetGamepad(dev) => {
+                            gamepad_device = dev;
+                        }
+                        _ => {}
+                    }
+                }
+                if stop.load(Ordering::SeqCst) || cart_state != CartState::Pulled {
+                    break;
+                }
+                let mut sh = shared.lock().unwrap();
+                sh.frame_no += 1;
+                if powered_on {
+                    let lit = (blink_frame / 55) % 2 == 0;
+                    let v = if lit { 0x62u8 } else { 0x08u8 };
+                    let mut rgba = vec![v; 256 * 240 * 4];
+                    for px in rgba.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    sh.raw_composite = None;
+                    sh.frame = Some(Arc::new((256, 240, rgba)));
+                    blink_frame = blink_frame.wrapping_add(1);
+                } else {
+                    sh.raw_composite = Some(Arc::new(crate::nes::ntsc::NesNtscEncoder::encode_power_off_field()));
+                    sh.frame = Some(Arc::new((256, 240, vec![0u8; 256 * 240 * 4])));
+                }
+                drop(sh);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if !powered_on {
+                // Stay powered off until user flips F9 Power ON
+                let mut wait_power = true;
+                while !stop.load(Ordering::SeqCst) && wait_power {
+                    while let Ok(cmd) = rx.try_recv() {
+                        match cmd {
+                            RetroCmd::Stop => stop.store(true, Ordering::SeqCst),
+                            RetroCmd::PowerToggle => {
+                                wait_power = false;
+                            }
+                            RetroCmd::PullCartToggle => {
+                                cart_state = if cart_state == CartState::Pulled {
+                                    CartState::Seated
+                                } else {
+                                    CartState::Pulled
+                                };
+                                let mut g = shared.lock().unwrap();
+                                g.cart_state = cart_state;
+                                g.notify_osd(
+                                    if cart_state == CartState::Pulled { "CARTRIDGE PULLED" } else { "CARTRIDGE SEATED" },
+                                    false,
+                                );
+                            }
+                            RetroCmd::SetGamepad(dev) => gamepad_device = dev,
+                            _ => {}
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                continue;
+            }
+        }
+
+        // Run one live powered-on libretro session; returns `true` if user powered OFF (cold reboot wait).
+        let powered_off = run_core_session(
+            core_path,
+            rom_path,
+            ring.clone(),
+            &mut gamepad_device,
+            &core_options,
+            shared,
+            key_mask.clone(),
+            gamepad_paused.clone(),
+            stop,
+            rx,
+            &mut state_slot,
+            &mut cart_state,
+            &mut tilt_seed,
+        )?;
+        if !powered_off || stop.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // Console POWER OFF state: dead 0.0V no-sync composite wire until user flips F9 Power ON!
+        {
+            let mut g = shared.lock().unwrap();
+            g.powered_on = false;
+            g.paused = false;
+            g.fast_forward = false;
+            g.status = "Console powered OFF — press F9 to cold-boot.".into();
+            g.raw_composite = Some(Arc::new(crate::nes::ntsc::NesNtscEncoder::encode_power_off_field()));
+            g.frame = Some(Arc::new((256, 240, vec![0u8; 256 * 240 * 4])));
+            g.frame_no += 1;
+            g.notify_osd("CONSOLE POWER OFF", true);
+        }
+        let mut waiting_power_on = true;
+        while !stop.load(Ordering::SeqCst) && waiting_power_on {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    RetroCmd::Stop => stop.store(true, Ordering::SeqCst),
+                    RetroCmd::PowerToggle => {
+                        waiting_power_on = false;
+                        let mut g = shared.lock().unwrap();
+                        g.powered_on = true;
+                        g.raw_composite = None;
+                        g.notify_osd("COLD BOOT", true);
+                    }
+                    RetroCmd::PullCartToggle => {
+                        cart_state = if cart_state == CartState::Pulled {
+                            CartState::Seated
+                        } else {
+                            CartState::Pulled
+                        };
+                        let mut g = shared.lock().unwrap();
+                        g.cart_state = cart_state;
+                        g.notify_osd(
+                            if cart_state == CartState::Pulled { "CARTRIDGE PULLED" } else { "CARTRIDGE SEATED" },
+                            false,
+                        );
+                    }
+                    RetroCmd::TiltCart => {
+                        cart_state = CartState::Tilted;
+                        tilt_seed = tilt_seed.wrapping_add(1);
+                        let mut g = shared.lock().unwrap();
+                        g.cart_state = CartState::Tilted;
+                        g.notify_osd("CARTRIDGE TILTED", false);
+                    }
+                    RetroCmd::ChangeSlot(d) => {
+                        state_slot = ((state_slot as i8 + d).rem_euclid(10)) as u8;
+                        let mut g = shared.lock().unwrap();
+                        g.state_slot = state_slot;
+                        g.notify_osd(format!("STATE SLOT {state_slot}"), false);
+                    }
+                    RetroCmd::SetGamepad(dev) => gamepad_device = dev,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+    }
+    Ok(())
+}
+
+fn run_core_session(
+    core_path: &Path,
+    rom_path: &Path,
+    ring: Option<Arc<AudioRing>>,
+    gamepad_device: &mut String,
+    core_options: &HashMap<String, String>,
+    shared: &Arc<Mutex<RetroShared>>,
+    key_mask: Arc<AtomicU32>,
+    gamepad_paused: Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    rx: &Receiver<RetroCmd>,
+    state_slot: &mut u8,
+    cart_state: &mut CartState,
+    tilt_seed: &mut u32,
+) -> Result<bool, String> {
     let lib = dynlib::DynLib::open(core_path).map_err(|e| format!("Failed to load core: {e}"))?;
     let f_init: FnInit = unsafe { lib.sym("retro_init")? };
     let f_deinit: FnDeinit = unsafe { lib.sym("retro_deinit")? };
@@ -3194,8 +3524,8 @@ fn run_core_loop(
         core_uses_analog: false,
         key_mask,
         gamepad_paused,
-        gamepad: LinuxGamepad::new(gamepad_device),
-        options: CoreOptionStore::new(core_options),
+        gamepad: LinuxGamepad::new(gamepad_device.clone()),
+        options: CoreOptionStore::new(core_options.clone()),
         hw_available: hw_gl::is_available(),
         hw_req: None,
         hw_ctx: None,
@@ -3347,16 +3677,25 @@ fn run_core_loop(
     let frame_dur = Duration::from_secs_f64(1.0 / fps);
     let mut next_tick = Instant::now();
     let mut paused = false;
+    let mut fast_forward = false;
+    let mut powered_off = false;
+    let mut step_once = false;
+    let mut pulled_frozen = false;
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !powered_off {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 RetroCmd::Stop => {
                     stop.store(true, Ordering::SeqCst);
                 }
+                RetroCmd::PowerToggle => {
+                    powered_off = true;
+                }
                 RetroCmd::TogglePause => {
                     paused = !paused;
-                    shared.lock().unwrap().paused = paused;
+                    let mut g = shared.lock().unwrap();
+                    g.paused = paused;
+                    g.notify_osd(if paused { "PAUSED" } else { "RESUMED" }, false);
                     if paused {
                         if let Some(r) = &ring {
                             r.clear_session(audio_session);
@@ -3365,45 +3704,149 @@ fn run_core_loop(
                         next_tick = Instant::now();
                     }
                 }
-                RetroCmd::Reset => {
-                    unsafe { f_reset() };
+                RetroCmd::FrameStep => {
+                    paused = true;
+                    step_once = true;
+                    let mut g = shared.lock().unwrap();
+                    g.paused = true;
+                    g.notify_osd("FRAME STEP", false);
+                }
+                RetroCmd::ToggleFastForward => {
+                    fast_forward = !fast_forward;
+                    let mut g = shared.lock().unwrap();
+                    g.fast_forward = fast_forward;
+                    g.notify_osd(if fast_forward { "FAST FORWARD 3X" } else { "NORMAL SPEED" }, false);
                     next_tick = Instant::now();
                 }
+                RetroCmd::Reset => {
+                    if *cart_state != CartState::Pulled {
+                        pulled_frozen = false;
+                        unsafe { f_reset() };
+                        let mut g = shared.lock().unwrap();
+                        g.status = format!("Reset {} (slot {}).", g.core_name, *state_slot);
+                        g.notify_osd("CONSOLE RESET", true);
+                    } else {
+                        let mut g = shared.lock().unwrap();
+                        g.notify_osd("RESET (NO CART)", true);
+                    }
+                    next_tick = Instant::now();
+                }
+                RetroCmd::PullCartToggle => {
+                    if *cart_state == CartState::Pulled {
+                        *cart_state = CartState::Seated;
+                        let mut g = shared.lock().unwrap();
+                        g.cart_state = CartState::Seated;
+                        g.status = "Cartridge re-seated (press F1 Reset or F9 Power to reboot).".into();
+                        g.notify_osd("CARTRIDGE SEATED", true);
+                    } else {
+                        *cart_state = CartState::Pulled;
+                        pulled_frozen = true;
+                        *tilt_seed = tilt_seed.wrapping_add(1);
+                        if let Some(r) = &ring {
+                            r.clear_session(audio_session);
+                        }
+                        let mut g = shared.lock().unwrap();
+                        g.cart_state = CartState::Pulled;
+                        if let Some(ref f) = g.frame {
+                            let glitched = corrupt_rgba_bus_glitch(f.0, f.1, &f.2, *tilt_seed, true);
+                            g.frame = Some(Arc::new((f.0, f.1, glitched)));
+                            g.frame_no += 1;
+                        }
+                        g.status = "Cartridge pulled live! (F8 re-seat · F1 reset · F9 power)".into();
+                        g.notify_osd("CARTRIDGE PULLED", true);
+                    }
+                }
+                RetroCmd::TiltCart => {
+                    *tilt_seed = tilt_seed.wrapping_add(1);
+                    *cart_state = CartState::Tilted;
+                    pulled_frozen = false;
+                    let mut g = shared.lock().unwrap();
+                    g.cart_state = CartState::Tilted;
+                    g.status = "Cartridge tilted (dirty connector pins — F8 to re-seat).".into();
+                    g.notify_osd("CARTRIDGE TILTED", true);
+                }
+                RetroCmd::ChangeSlot(d) => {
+                    *state_slot = ((*state_slot as i8 + d).rem_euclid(10)) as u8;
+                    let mut g = shared.lock().unwrap();
+                    g.state_slot = *state_slot;
+                    g.notify_osd(format!("STATE SLOT {}", *state_slot), false);
+                }
                 RetroCmd::SaveState => {
+                    let slot = *state_slot;
+                    let mut ok = false;
                     if let (Some(ssz), Some(ser)) = (f_ser_size, f_ser) {
                         let sz = unsafe { ssz() };
                         if sz > 0 {
                             let mut buf = vec![0u8; sz];
                             if unsafe { ser(buf.as_mut_ptr() as *mut c_void, sz) } {
-                                let _ = std::fs::write(state_path_for(rom_path), &buf);
-                                shared.lock().unwrap().status = "Saved state (F2).".into();
+                                if std::fs::write(state_path_for_slot(rom_path, slot), &buf).is_ok() {
+                                    ok = true;
+                                }
                             }
                         }
+                    }
+                    let mut g = shared.lock().unwrap();
+                    if ok {
+                        g.status = format!("Saved state slot {slot} (F2).");
+                        g.notify_osd(format!("STATE {slot} SAVED"), false);
+                    } else {
+                        g.status = format!("Core doesn't support save states (slot {slot}).");
+                        g.notify_osd("SAVE STATE FAILED", false);
                     }
                 }
                 RetroCmd::LoadState => {
+                    let slot = *state_slot;
+                    let mut res_msg: Option<&'static str> = None;
                     if let Some(unser) = f_unser {
-                        if let Ok(buf) = std::fs::read(state_path_for(rom_path)) {
-                            if unsafe { unser(buf.as_ptr() as *const c_void, buf.len()) } {
-                                shared.lock().unwrap().status = "Loaded state (F4).".into();
-                                next_tick = Instant::now();
+                        match std::fs::read(state_path_for_slot(rom_path, slot)) {
+                            Ok(buf) => {
+                                if unsafe { unser(buf.as_ptr() as *const c_void, buf.len()) } {
+                                    *cart_state = CartState::Seated;
+                                    pulled_frozen = false;
+                                    next_tick = Instant::now();
+                                } else {
+                                    res_msg = Some("STATE LOAD FAILED");
+                                }
+                            }
+                            Err(_) => {
+                                res_msg = Some("NO STATE IN SLOT");
                             }
                         }
+                    } else {
+                        res_msg = Some("NO STATE SUPPORT");
+                    }
+                    let mut g = shared.lock().unwrap();
+                    if let Some(err) = res_msg {
+                        g.status = format!("{err} (slot {slot}).");
+                        g.notify_osd(format!("NO STATE SLOT {slot}"), false);
+                    } else {
+                        g.cart_state = CartState::Seated;
+                        g.status = format!("Loaded state slot {slot} (F4).");
+                        g.notify_osd(format!("STATE {slot} LOADED"), false);
                     }
                 }
                 RetroCmd::SetGamepad(dev) => {
+                    *gamepad_device = dev.clone();
                     ctx.gamepad.set_selected(dev);
                     shared.lock().unwrap().active_gamepad = ctx.gamepad.active_summary();
                 }
             }
         }
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || powered_off {
             break;
         }
-        if paused {
+        if pulled_frozen || (paused && !step_once) {
             std::thread::sleep(Duration::from_millis(16));
             continue;
         }
+        let run_count = if step_once {
+            step_once = false;
+            1
+        } else if fast_forward {
+            3
+        } else {
+            1
+        };
 
         if let Some(hw) = ctx.hw_ctx.as_mut() {
             let (want_w, want_h) = ctx.hw_want_size;
@@ -3412,7 +3855,16 @@ fn run_core_loop(
             }
             hw.bind_fbo();
         }
-        unsafe { f_run() };
+        for _ in 0..run_count {
+            unsafe { f_run() };
+        }
+        if *cart_state == CartState::Tilted {
+            let mut g = shared.lock().unwrap();
+            if let Some(ref f) = g.frame {
+                let glitched = corrupt_rgba_bus_glitch(f.0, f.1, &f.2, *tilt_seed, false);
+                g.frame = Some(Arc::new((f.0, f.1, glitched)));
+            }
+        }
         if let Some(summary) = ctx.gamepad.take_changed_summary() {
             shared.lock().unwrap().active_gamepad = summary;
         }
@@ -3450,7 +3902,7 @@ fn run_core_loop(
         f_deinit();
     }
     ctx.hw_ctx = None;
-    Ok(())
+    Ok(powered_off)
 }
 
 // ------------------------------------------------------------------ Manager

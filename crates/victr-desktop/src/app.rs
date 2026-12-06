@@ -403,6 +403,8 @@ pub struct CrtApp {
     player: Option<Player>,
     web_player: Option<WebPlayer>,
     retro_player: Option<RetroPlayer>,
+    retro_last_osd_seq: u64,
+    retro_last_sync_jolt_seq: u64,
     capture_player: Option<CapturePlayer>,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
@@ -851,6 +853,8 @@ impl CrtApp {
             player: None,
             web_player: None,
             retro_player: None,
+            retro_last_osd_seq: 0,
+            retro_last_sync_jolt_seq: 0,
             capture_player: None,
             video_image: None,
             video_raw_composite: None,
@@ -3373,9 +3377,121 @@ impl CrtApp {
         }
     }
 
+    fn render_retro_action_bar(
+        ui: &mut egui::Ui,
+        rp: &RetroPlayer,
+        paused: bool,
+        powered_on: bool,
+        cart_state: retro::CartState,
+        state_slot: u8,
+        fast_forward: bool,
+    ) -> bool {
+        let mut eject = false;
+        // Row 1: Physical Console Front Panel (Power, Reset, Cartridge Pull / Tilt)
+        ui.horizontal_wrapped(|ui| {
+            let pwr_txt = if powered_on {
+                RichText::new("● Power (F9)").color(Color32::from_rgb(255, 110, 100)).strong()
+            } else {
+                RichText::new("○ Power (F9)").weak()
+            };
+            if ui
+                .small_button(pwr_txt)
+                .on_hover_text("Flip the console POWER switch (cold off / cold boot)")
+                .clicked()
+            {
+                rp.power_toggle();
+            }
+            if ui
+                .add_enabled(powered_on, egui::Button::new("Reset (F1)").small())
+                .on_hover_text("Press the console RESET button (warm reset)")
+                .clicked()
+            {
+                rp.reset();
+            }
+            let cart_lbl = match cart_state {
+                retro::CartState::Pulled => RichText::new("Re-seat (F8)").color(Color32::from_rgb(250, 200, 96)).strong(),
+                retro::CartState::Tilted => RichText::new("Pull Cart (F8)").color(Color32::from_rgb(248, 150, 110)),
+                retro::CartState::Seated => RichText::new("Pull Cart (F8)"),
+            };
+            if ui
+                .small_button(cart_lbl)
+                .on_hover_text("Physically pull or re-seat the cartridge while powered on/off")
+                .clicked()
+            {
+                rp.pull_cart_toggle();
+            }
+            let tilt_lbl = if cart_state == retro::CartState::Tilted {
+                RichText::new("Nudge (⇧F8)").color(Color32::from_rgb(248, 178, 96))
+            } else {
+                RichText::new("Tilt (⇧F8)")
+            };
+            if ui
+                .small_button(tilt_lbl)
+                .on_hover_text("Tilt the cartridge (crooked/dirty 72-pin connector glitches)")
+                .clicked()
+            {
+                rp.tilt_cart();
+            }
+        });
+        // Row 2: Save States (Slots 0–9) & RetroArch Controls
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(powered_on, egui::Button::new("Save (F2)").small())
+                .on_hover_text("Save state to active slot (F2)")
+                .clicked()
+            {
+                rp.save_state();
+            }
+            if ui
+                .small_button("Load (F4)")
+                .on_hover_text("Load state from active slot (F4)")
+                .clicked()
+            {
+                rp.load_state();
+            }
+            if ui.small_button("◀").on_hover_text("Previous save slot (F6)").clicked() {
+                rp.change_slot(-1);
+            }
+            ui.label(RichText::new(format!("S{state_slot}")).monospace().small().strong())
+                .on_hover_text("Active save-state slot (F6 / F7 to switch 0–9)");
+            if ui.small_button("▶").on_hover_text("Next save slot (F7)").clicked() {
+                rp.change_slot(1);
+            }
+            if ui
+                .add_enabled(powered_on, egui::Button::new(if paused { "Resume (F3)" } else { "Pause (F3)" }).small())
+                .clicked()
+            {
+                rp.toggle_pause();
+            }
+            if ui
+                .add_enabled(powered_on, egui::Button::new("Step (⇧F3)").small())
+                .on_hover_text("Frame advance 1 exact frame (Shift+F3)")
+                .clicked()
+            {
+                rp.frame_step();
+            }
+            let ff_lbl = if fast_forward {
+                RichText::new("FF 3× (F10)").color(Color32::from_rgb(124, 242, 166)).strong()
+            } else {
+                RichText::new("FF (F10)")
+            };
+            if ui
+                .add_enabled(powered_on, egui::Button::new(ff_lbl).small())
+                .on_hover_text("Toggle 3× fast-forward (F10)")
+                .clicked()
+            {
+                rp.toggle_fast_forward();
+            }
+            if ui.small_button("Eject").on_hover_text("Unload cartridge & return to standby").clicked() {
+                eject = true;
+            }
+        });
+        eject
+    }
+
     fn retro_running_controls(&mut self, ui: &mut egui::Ui) {
         let Some(rp) = &self.retro_player else { return };
-        let (gname, cname, status, active_gp, paused, running) = {
+        let (gname, cname, status, active_gp, paused, running, powered_on, cart_state, state_slot, fast_forward) = {
             let sh = rp.shared.lock().unwrap();
             (
                 sh.game_name.clone(),
@@ -3384,6 +3500,10 @@ impl CrtApp {
                 sh.active_gamepad.clone(),
                 sh.paused,
                 sh.running,
+                sh.powered_on,
+                sh.cart_state,
+                sh.state_slot,
+                sh.fast_forward,
             )
         };
         let hdr = if running {
@@ -3411,30 +3531,19 @@ impl CrtApp {
                 let mut eject = false;
                 if let Some(rp) = &self.retro_player {
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        if running {
-                            if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
-                                rp.toggle_pause();
-                            }
-                            if ui.small_button("Reset (F1)").clicked() {
-                                rp.reset();
-                                self.osd.show_action("CONSOLE RESET");
-                            }
-                            if ui.small_button("Save (F2)").clicked() {
-                                rp.save_state();
-                                self.osd.show_action("STATE SAVED");
-                            }
-                            if ui.small_button("Load (F4)").clicked() {
-                                rp.load_state();
-                                self.osd.show_action("STATE LOADED");
-                            }
-                            if ui.small_button("Eject").clicked() {
-                                eject = true;
-                            }
-                        } else if ui.small_button("Load ROM…").clicked() {
-                            self.message = "pickrom".into();
-                        }
-                    });
+                    if running {
+                        eject = Self::render_retro_action_bar(
+                            ui,
+                            rp,
+                            paused,
+                            powered_on,
+                            cart_state,
+                            state_slot,
+                            fast_forward,
+                        );
+                    } else if ui.small_button("Load ROM…").clicked() {
+                        self.message = "pickrom".into();
+                    }
                 }
                 if eject {
                     self.retro_player = None;
@@ -5947,7 +6056,7 @@ impl CrtApp {
                 }
                 self.retro_gamepad_selector(ui, "retro_gp_tab");
                 if let Some(rp) = &self.retro_player {
-                    let (gname, cname, status, active_gp, paused, running) = {
+                    let (gname, cname, status, active_gp, paused, running, powered_on, cart_state, state_slot, fast_forward) = {
                         let sh = rp.shared.lock().unwrap();
                         (
                             sh.game_name.clone(),
@@ -5956,6 +6065,10 @@ impl CrtApp {
                             sh.active_gamepad.clone(),
                             sh.paused,
                             sh.running,
+                            sh.powered_on,
+                            sh.cart_state,
+                            sh.state_slot,
+                            sh.fast_forward,
                         )
                     };
                     ui.separator();
@@ -5971,26 +6084,15 @@ impl CrtApp {
                     }
                     let mut eject = false;
                     if running {
-                        ui.horizontal(|ui| {
-                            if ui.small_button(if paused { "Resume" } else { "Pause" }).clicked() {
-                                rp.toggle_pause();
-                            }
-                            if ui.small_button("Reset (F1)").clicked() {
-                                rp.reset();
-                                self.osd.show_action("CONSOLE RESET");
-                            }
-                            if ui.small_button("Save (F2)").clicked() {
-                                rp.save_state();
-                                self.osd.show_action("STATE SAVED");
-                            }
-                            if ui.small_button("Load (F4)").clicked() {
-                                rp.load_state();
-                                self.osd.show_action("STATE LOADED");
-                            }
-                            if ui.small_button("Eject").clicked() {
-                                eject = true;
-                            }
-                        });
+                        eject = Self::render_retro_action_bar(
+                            ui,
+                            rp,
+                            paused,
+                            powered_on,
+                            cart_state,
+                            state_slot,
+                            fast_forward,
+                        );
                     }
                     if eject {
                         self.retro_player = None;
@@ -6023,7 +6125,7 @@ impl CrtApp {
                     ui.label(RichText::new(&self.retro.status).small().color(Color32::from_rgb(112, 236, 184)));
                 }
                 ui.label(
-                    RichText::new("Keyboard: Arrows=D-Pad · Z/X=B/A · A/S=Y/X · Q/W=L/R · Enter=Start · Backspace=Select · F1=Reset · F2/F4=Save/Load.")
+                    RichText::new("Pad: Arrows=D-Pad · Z/X=B/A · A/S=Y/X · Q/W=L/R · Enter=Start · Backspace=Select\nConsole: F1=Reset · F2/F4=Save/Load · F6/F7=Slot 0–9 · F3=Pause (⇧F3 Step) · F8=Pull Cart (⇧F8 Tilt) · F9=Power · F10=FF 3×")
                         .weak()
                         .small(),
                 );
@@ -6204,6 +6306,8 @@ impl CrtApp {
                     let ring = self.audio.as_ref().map(|a| a.ring.clone());
                     let gamepad_dev = self.retro.cfg.gamepad_device.clone();
                     let core_opts = self.retro.cfg.core_options.clone();
+                    self.retro_last_osd_seq = 0;
+                    self.retro_last_sync_jolt_seq = 0;
                     self.retro_player = Some(RetroPlayer::start(
                         core.path,
                         std::path::PathBuf::from(&rom_path),
@@ -10332,15 +10436,34 @@ impl CrtApp {
                 rp.key_mask.store(mask, std::sync::atomic::Ordering::Relaxed);
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
                     rp.reset();
-                    self.osd.show_action("CONSOLE RESET");
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
                     rp.save_state();
-                    self.osd.show_action("STATE SAVED");
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
+                    rp.frame_step();
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+                    rp.toggle_pause();
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F4)) {
                     rp.load_state();
-                    self.osd.show_action("STATE LOADED");
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6)) {
+                    rp.change_slot(-1);
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F7)) {
+                    rp.change_slot(1);
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F8)) {
+                    rp.tilt_cart();
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8)) {
+                    rp.pull_cart_toggle();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F9)) {
+                    rp.power_toggle();
+                }
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F10)) {
+                    rp.toggle_fast_forward();
                 }
             } else {
                 rp.key_mask.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -11140,24 +11263,45 @@ impl CrtApp {
                 }
             }
         } else if let Some(rp) = &self.retro_player {
-            let sh = rp.shared.lock().unwrap();
-            if sh.frame_no != self.video_frame_no {
-                self.video_frame_no = sh.frame_no;
-                if let Some(f) = &sh.frame {
-                    self.image_counter += 1;
-                    self.video_image = Some((self.image_counter, f.clone()));
-                    if self.seamless_transition {
-                        self.seamless_transition = false;
-                        self.seamless_outgoing_frame = None;
-                        self.seamless_fade_in_at = Some(std::time::Instant::now());
+            let (osd_evt, jolt) = {
+                let sh = rp.shared.lock().unwrap();
+                if sh.frame_no != self.video_frame_no {
+                    self.video_frame_no = sh.frame_no;
+                    if let Some(f) = &sh.frame {
+                        self.image_counter += 1;
+                        self.video_image = Some((self.image_counter, f.clone()));
+                        if self.seamless_transition {
+                            self.seamless_transition = false;
+                            self.seamless_outgoing_frame = None;
+                            self.seamless_fade_in_at = Some(std::time::Instant::now());
+                        }
+                    }
+                    if let Some(raw) = &sh.raw_composite {
+                        self.image_counter += 1;
+                        self.video_raw_composite = Some((self.image_counter, raw.clone()));
+                    } else {
+                        self.video_raw_composite = None;
                     }
                 }
-                if let Some(raw) = &sh.raw_composite {
-                    self.image_counter += 1;
-                    self.video_raw_composite = Some((self.image_counter, raw.clone()));
+                let osd = if sh.osd_seq != self.retro_last_osd_seq && !sh.osd_msg.is_empty() {
+                    self.retro_last_osd_seq = sh.osd_seq;
+                    Some(sh.osd_msg.clone())
                 } else {
-                    self.video_raw_composite = None;
-                }
+                    None
+                };
+                let j = if sh.sync_jolt_seq != self.retro_last_sync_jolt_seq {
+                    self.retro_last_sync_jolt_seq = sh.sync_jolt_seq;
+                    true
+                } else {
+                    false
+                };
+                (osd, j)
+            };
+            if jolt {
+                self.sim.switch_channel();
+            }
+            if let Some(msg) = osd_evt {
+                self.osd.show_action(&msg);
             }
         } else if let Some(cp) = &self.capture_player {
             let sh = cp.shared.lock().unwrap();

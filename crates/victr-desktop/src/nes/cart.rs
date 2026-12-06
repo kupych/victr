@@ -22,6 +22,22 @@ pub enum Mirroring {
     FourScreen,
 }
 
+/// Physical state of the 72-pin cartridge edge connector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CartBusState {
+    #[default]
+    Seated,
+    /// Crooked / dirty edge connector: corrupts CHR pattern address & data pins (and optional PRG bit)
+    /// while keeping the console live — classic NES "tilted cartridge" hardware glitching!
+    Tilted {
+        chr_mask: u16,
+        data_xor: u8,
+        prg_bit_mask: u8,
+    },
+    /// Physically pulled out of the slot while powered on: PRG & CHR buses float open!
+    Pulled,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Cartridge {
     #[serde(skip)]
@@ -34,6 +50,8 @@ pub struct Cartridge {
     pub has_battery: bool,
     pub mapper: u16,
     pub mirroring: Mirroring,
+    #[serde(default)]
+    pub bus_state: CartBusState,
 
     // Mapper 1 (MMC1)
     mmc1_shift: u8,
@@ -154,6 +172,7 @@ impl Cartridge {
             } else {
                 mirroring
             },
+            bus_state: CartBusState::Seated,
             mmc1_shift: 0x10,
             mmc1_ctrl: 0x0C,
             mmc1_chr0: 0,
@@ -225,6 +244,23 @@ impl Cartridge {
     }
 
     pub fn cpu_read(&self, addr: u16) -> u8 {
+        match self.bus_state {
+            CartBusState::Pulled => {
+                // Real NES open-bus capacitance returns the high byte of the address bus.
+                return (addr >> 8) as u8;
+            }
+            CartBusState::Tilted { prg_bit_mask, .. } => {
+                if prg_bit_mask != 0 && (addr & 0x0007) == 0x0005 {
+                    let base = self.cpu_read_seated(addr);
+                    return base ^ prg_bit_mask;
+                }
+            }
+            CartBusState::Seated => {}
+        }
+        self.cpu_read_seated(addr)
+    }
+
+    fn cpu_read_seated(&self, addr: u16) -> u8 {
         if (0x6000..=0x7FFF).contains(&addr) {
             return self.prg_ram[(addr - 0x6000) as usize];
         }
@@ -323,6 +359,9 @@ impl Cartridge {
     }
 
     pub fn cpu_write(&mut self, addr: u16, val: u8, cpu_cycle: u64) {
+        if self.bus_state == CartBusState::Pulled {
+            return;
+        }
         if (0x6000..=0x7FFF).contains(&addr) {
             self.prg_ram[(addr - 0x6000) as usize] = val;
             return;
@@ -503,6 +542,19 @@ impl Cartridge {
     }
 
     pub fn ppu_read(&mut self, addr: u16) -> u8 {
+        match self.bus_state {
+            CartBusState::Pulled => {
+                // Multiplexed PPU AD0..AD7 pins float open and read back the low address byte,
+                // producing the iconic crisp vertical/diagonal striped garbage tiles of a pulled NES cart!
+                return (addr & 0xFF) as u8;
+            }
+            CartBusState::Tilted { chr_mask, data_xor, .. } => {
+                let a = (addr ^ chr_mask) & 0x1FFF;
+                let val = self.read_chr_byte(self.map_chr_offset(a));
+                return val ^ data_xor;
+            }
+            CartBusState::Seated => {}
+        }
         let a = addr & 0x1FFF;
         let val = self.read_chr_byte(self.map_chr_offset(a));
         // MMC2 / MMC4 post-fetch latch switching
@@ -527,13 +579,16 @@ impl Cartridge {
     }
 
     pub fn ppu_write(&mut self, addr: u16, val: u8) {
+        if self.bus_state == CartBusState::Pulled {
+            return;
+        }
         let off = self.map_chr_offset(addr & 0x1FFF);
         self.write_chr_byte(off, val);
     }
 
     /// Called by the PPU on dot 260 of every visible & pre-render scanline when rendering is enabled.
     pub fn clock_scanline_irq(&mut self) {
-        if self.mapper != 4 {
+        if self.bus_state == CartBusState::Pulled || self.mapper != 4 {
             return;
         }
         if self.mmc3_irq_counter == 0 || self.mmc3_irq_reload {
@@ -548,6 +603,6 @@ impl Cartridge {
     }
 
     pub fn irq_pending(&self) -> bool {
-        self.mapper == 4 && self.mmc3_irq_pending
+        self.bus_state != CartBusState::Pulled && self.mapper == 4 && self.mmc3_irq_pending
     }
 }

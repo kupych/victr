@@ -198,6 +198,23 @@ impl NesNtscEncoder {
             line_phase_rad,
         }
     }
+
+    /// Synthesizes a dead 0.0 V (no-sync, no-carrier) composite wire field when the console's
+    /// physical POWER switch is turned OFF while the CRT TV remains ON.
+    pub fn encode_power_off_field() -> RawCompositeField {
+        RawCompositeField {
+            samples: vec![0.0f32; (SW * NL) as usize],
+            line_phase_rad: [0.0f32; NL as usize],
+        }
+    }
+
+    /// Synthesizes a solid-color 2C02 composite field (used for the NES front-loader 10NES CIC
+    /// 1 Hz blinking grey/dark screen when powered ON with no cartridge inserted).
+    pub fn encode_solid_field(&mut self, color6: u16) -> RawCompositeField {
+        let pix = [color6 & 0x3F; NES_W * NES_H];
+        let bg = [color6 & 0x3F; NES_H];
+        self.encode_field(&pix, &bg, false)
+    }
 }
 
 /// Fast 2C02-derived RGBA8 fallback renderer (used ONLY for Guide preview & PiP inset when

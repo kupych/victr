@@ -6,7 +6,7 @@
 //! standard `$4016/$4017` NES controllers, NMI/IRQ/RESET vectors, and JSON save states.
 
 use super::apu::Apu;
-use super::cart::Cartridge;
+use super::cart::{CartBusState, Cartridge};
 use super::ntsc::{NES_H, NES_W, NesNtscEncoder};
 use super::ppu::Ppu;
 use serde::{Deserialize, Serialize};
@@ -69,8 +69,10 @@ pub struct Nes {
     pad1_shift: u8,
     pad2_shift: u8,
     pad_strobe: bool,
+    #[serde(default)]
+    pub cpu_jammed: bool,
     #[serde(skip)]
-    ntsc: NesNtscEncoder,
+    pub ntsc: NesNtscEncoder,
 }
 
 impl Nes {
@@ -87,6 +89,7 @@ impl Nes {
             pad1_shift: 0,
             pad2_shift: 0,
             pad_strobe: false,
+            cpu_jammed: false,
             ntsc: NesNtscEncoder::new(),
         };
         nes.reset();
@@ -94,6 +97,7 @@ impl Nes {
     }
 
     pub fn reset(&mut self) {
+        self.cpu_jammed = false;
         self.ppu.reset();
         self.ntsc.reset();
         let lo = self.read_raw(0xFFFC) as u16;
@@ -124,6 +128,8 @@ impl Nes {
         let prg = std::mem::take(&mut self.cart.prg_rom);
         let chr = std::mem::take(&mut self.cart.chr_rom);
         loaded.cart.restore_roms(prg, chr);
+        loaded.cart.bus_state = CartBusState::Seated;
+        loaded.cpu_jammed = false;
         loaded.ppu.dac_pixels = Box::new([0x0F; NES_W * NES_H]);
         loaded.ppu.line_backdrop = [0x0F; NES_H];
         loaded.ntsc = NesNtscEncoder::new();
@@ -393,6 +399,11 @@ impl Nes {
     }
 
     pub fn step_instruction(&mut self) {
+        if self.cpu_jammed {
+            // Halted 6502 (KIL/JAM opcode from pulled/crashed cart): PPU keeps scanning frozen VRAM.
+            self.tick_peripherals(2);
+            return;
+        }
         // Check NMI first, then IRQ (if I flag is clear)
         if self.ppu.nmi_pending {
             self.ppu.nmi_pending = false;
@@ -818,6 +829,11 @@ impl Nes {
                 self.bus_write(a, r);
                 self.adc(r);
                 c
+            }
+            // Official 6502 hardware JAM/KIL opcodes (commonly hit when pulling a cartridge live!)
+            0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 => {
+                self.cpu_jammed = true;
+                2
             }
             _ => 2,
         };
