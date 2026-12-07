@@ -83,9 +83,21 @@ pub struct MusicVideoChannelSpec {
     /// Corner network bug text (e.g. `"VTV"`, `"MUSIC"`, `"ALT90"`). Empty disables bug.
     #[serde(default = "default_badge_text")]
     pub badge_text: String,
+    /// Optional corner network bug image (local path or HTTP(S) URL cached on subscribe).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge_image: String,
     /// Optional local stinger/bumper video file (or folder of clips) played when tuning into this channel.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stinger_path: String,
+    /// Optional public stinger/bumper clip URLs included when sharing/subscribing a Channel Pack JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stinger_urls: Vec<String>,
+    /// Optional remote Channel Pack JSON URL (for community/public channel subscriptions).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subscribe_url: String,
+    /// Banned/removed track keys (`yt:<id>` or `url:...`) excluded from Rebuild, Auto-Drip, & Sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_ids: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -110,7 +122,11 @@ impl Default for MusicVideoChannelSpec {
             auto_drip: true,
             show_chyron: true,
             badge_text: "VTV".into(),
+            badge_image: String::new(),
             stinger_path: String::new(),
+            stinger_urls: Vec::new(),
+            subscribe_url: String::new(),
+            blocked_ids: Vec::new(),
             enabled: true,
         }
     }
@@ -259,17 +275,114 @@ pub struct MusicVideoConfig {
     pub channels: Vec<MusicVideoChannelSpec>,
 }
 
-/// Single resolved music video track stored in `#EXTM3U`.
-#[derive(Clone, Debug, PartialEq)]
+/// Single resolved music video track stored in `#EXTM3U` and Shareable Channel Pack JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MusicVideoTrack {
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub album: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bpm: Option<u16>,
+    #[serde(default = "default_track_duration")]
     pub duration_secs: f64,
     pub youtube_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub thumbnail_url: String,
+}
+
+fn default_track_duration() -> f64 {
+    230.0
+}
+
+/// Public, shareable Music Video Channel Pack JSON (hostable on GitHub / Gist / any URL).
+/// Bundles channel identity (name, callsign, corner bug, custom stinger clip URLs), discovery
+/// seeds, optional YouTube playlist URL, curated track list, and banned track IDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShareableChannelPack {
+    #[serde(default = "default_pack_schema")]
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub callsign: String,
+    #[serde(default = "default_badge_text")]
+    pub badge_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge_image: String,
+    #[serde(default)]
+    pub genre: String,
+    #[serde(default)]
+    pub seed_artists: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_min: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_max: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpm_min: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpm_max: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub playlist_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stingers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_ids: Vec<String>,
+    #[serde(default)]
+    pub tracks: Vec<MusicVideoTrack>,
+}
+
+fn default_pack_schema() -> String {
+    "victr-music-channel-v1".into()
+}
+
+/// Builds zero-auth YouTube batch queue URLs (`https://www.youtube.com/watch_videos?video_ids=...`,
+/// up to 50 videos per batch) so a user can open a curated `.m3u` in YouTube and save it as a real
+/// public YouTube playlist in 1 click without needing Google API keys or OAuth!
+pub fn youtube_batch_urls(tracks: &[MusicVideoTrack]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for t in tracks {
+        if let Some(id) = extract_youtube_id(&t.youtube_url) {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+            }
+        }
+    }
+    ids.chunks(50)
+        .map(|chunk| format!("https://www.youtube.com/watch_videos?video_ids={}", chunk.join(",")))
+        .collect()
+}
+
+/// Opens a URL in the user's default system browser.
+pub fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
+    if dest.is_file() && std::fs::metadata(dest).map(|m| m.len() > 256).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let agent = make_agent();
+    let resp = agent.get(url).call().map_err(|e| format!("GET {url} failed: {e}"))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if bytes.is_empty() {
+        return Err("empty download".into());
+    }
+    std::fs::write(dest, &bytes).map_err(|e| format!("write {} failed: {e}", dest.display()))
 }
 
 impl MusicVideoTrack {
@@ -1421,7 +1534,11 @@ pub fn build_playlist_from_spec(
         .ok_or_else(|| "Couldn't resolve destination .m3u file path.".to_string())?;
     let want = spec.track_count.clamp(5, 100);
     let mut resolved: Vec<MusicVideoTrack> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = spec
+        .blocked_ids
+        .iter()
+        .map(|b| b.strip_prefix("yt:").unwrap_or(b).to_string())
+        .collect();
 
     // Direct YouTube Playlist URL path
     if !spec.playlist_url.trim().is_empty() {
@@ -1570,6 +1687,9 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
         .iter()
         .filter_map(|t| extract_youtube_id(&t.youtube_url))
         .collect();
+    for b in &spec.blocked_ids {
+        existing_ids.insert(b.strip_prefix("yt:").unwrap_or(b).to_string());
+    }
     let mut existing_norm: HashSet<String> = existing_tracks
         .iter()
         .map(|t| norm_key(&t.artist, &t.title))
@@ -1762,6 +1882,11 @@ pub enum MusicVideoEvent {
         spec_id: String,
         new_tracks: Vec<MusicVideoTrack>,
     },
+    PackImported {
+        spec: MusicVideoChannelSpec,
+        track_count: usize,
+        stinger_count: usize,
+    },
 }
 
 pub struct MusicVideoState {
@@ -1896,9 +2021,10 @@ impl MusicVideoState {
         } else {
             spec.callsign.trim().chars().take(5).collect::<String>().to_ascii_uppercase()
         };
-        let badge = (!spec.badge_text.trim().is_empty()).then(|| NetworkBadge {
+        let has_badge = !spec.badge_text.trim().is_empty() || !spec.badge_image.trim().is_empty();
+        let badge = has_badge.then(|| NetworkBadge {
             text: spec.badge_text.trim().to_string(),
-            image: String::new(),
+            image: spec.badge_image.trim().to_string(),
             style: BadgeStyle::Outline,
             corner: BadgeCorner::BottomRight,
             opacity: 0.72,
@@ -2054,9 +2180,14 @@ impl MusicVideoState {
                         if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() {
                             if let Some(path) = spec.resolved_m3u_path() {
                                 let existing = load_m3u_file(&path).unwrap_or_default();
+                                let blocked: HashSet<String> = spec.blocked_ids.iter().cloned().collect();
+                                let clean_new: Vec<MusicVideoTrack> = new_tracks
+                                    .into_iter()
+                                    .filter(|t| !blocked.contains(&track_history_key(&t.youtube_url)))
+                                    .collect();
                                 let (merged, added) = merge_dripped_tracks(
                                     &existing,
-                                    &new_tracks,
+                                    &clean_new,
                                     &self.history.last_played,
                                     150,
                                 );
@@ -2075,6 +2206,30 @@ impl MusicVideoState {
                             }
                         }
                     }
+                }
+                MusicVideoEvent::PackImported {
+                    spec,
+                    track_count,
+                    stinger_count,
+                } => {
+                    self.busy = false;
+                    self.building_id = None;
+                    let sid = spec.id.clone();
+                    let name = spec.name.clone();
+                    if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+                        *existing = spec;
+                    } else {
+                        self.cfg.channels.push(spec);
+                    }
+                    let _ = save_config(&self.cfg);
+                    self.reload_from_disk();
+                    let st_note = if stinger_count > 0 {
+                        format!(", {stinger_count} stinger(s) cached")
+                    } else {
+                        String::new()
+                    };
+                    self.status = format!("Imported {name} ({track_count} videos{st_note}).");
+                    changed = true;
                 }
             }
         }
@@ -2184,7 +2339,8 @@ impl MusicVideoState {
         }
         let Some(spec_id) = source_key.strip_prefix("music_video:") else { return };
         let Some(spec) = self.cfg.channels.iter().find(|c| c.id == spec_id).cloned() else { return };
-        if !spec.auto_drip || !spec.playlist_url.trim().is_empty() {
+        let has_seeds = !spec.genre.trim().is_empty() || !spec.seed_artists.trim().is_empty();
+        if !spec.auto_drip || !has_seeds {
             return;
         }
         let current_len = self.track_count_for(&spec);
@@ -2205,13 +2361,309 @@ impl MusicVideoState {
     /// Manually triggers a lightweight background drip of 2 fresh music videos for `id`.
     pub fn drip_now_by_id(&mut self, id: &str) {
         if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() {
-            if !spec.playlist_url.trim().is_empty() {
-                self.status = "Auto-drip only applies to spec-built music video channels (not fixed YouTube playlists).".into();
+            if spec.genre.trim().is_empty() && spec.seed_artists.trim().is_empty() {
+                self.status = "Add a Genre or Seed Artists to enable Auto-Drip on this channel.".into();
                 return;
             }
             self.status = format!("Dripping fresh videos for {}…", spec.name);
             self.spawn_drip_worker(spec);
         }
+    }
+
+    /// Removes a track from a channel's `.m3u` and adds its canonical ID (`yt:<id>`) to the
+    /// channel's persistent `blocked_ids` list so Rebuild, Auto-Drip, & Sync never re-add it.
+    pub fn remove_and_ban_track(&mut self, source_key: &str, item_id: &str) -> Result<String, String> {
+        let spec_id = source_key
+            .strip_prefix("music_video:")
+            .ok_or_else(|| "Not a music video channel.".to_string())?
+            .to_string();
+        let meta = self
+            .track_meta
+            .get(item_id)
+            .cloned()
+            .ok_or_else(|| "Track not found in channel.".to_string())?;
+        self.remove_and_ban_by_url(&spec_id, &meta.youtube_url, Some(&meta.display_label()))
+    }
+
+    pub fn remove_and_ban_by_url(
+        &mut self,
+        spec_id: &str,
+        youtube_url: &str,
+        label_hint: Option<&str>,
+    ) -> Result<String, String> {
+        let ban_key = track_history_key(youtube_url);
+        let spec_idx = self
+            .cfg
+            .channels
+            .iter()
+            .position(|c| c.id == spec_id)
+            .ok_or_else(|| "Channel spec not found.".to_string())?;
+
+        if !self.cfg.channels[spec_idx].blocked_ids.iter().any(|b| b == &ban_key) {
+            self.cfg.channels[spec_idx].blocked_ids.push(ban_key.clone());
+        }
+        let spec = self.cfg.channels[spec_idx].clone();
+        let _ = save_config(&self.cfg);
+
+        let path = spec
+            .resolved_m3u_path()
+            .ok_or_else(|| "No .m3u path for channel.".to_string())?;
+        let existing = load_m3u_file(&path).unwrap_or_default();
+        let removed_label = existing
+            .iter()
+            .find(|t| track_history_key(&t.youtube_url) == ban_key)
+            .map(|t| t.display_label())
+            .or_else(|| label_hint.map(|s| s.to_string()))
+            .unwrap_or_else(|| ban_key.clone());
+        let kept: Vec<MusicVideoTrack> = existing
+            .into_iter()
+            .filter(|t| track_history_key(&t.youtube_url) != ban_key)
+            .collect();
+        save_m3u_file(&path, &spec, &kept)?;
+
+        let source_key = format!("music_video:{spec_id}");
+        self.queued_next.remove(&source_key);
+        self.reload_from_disk();
+        self.status = format!("Removed & banned \"{removed_label}\" ({} videos left).", kept.len());
+        Ok(removed_label)
+    }
+
+    pub fn clear_blocked_ids(&mut self, spec_id: &str) {
+        let cleared_name = if let Some(spec) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
+            spec.blocked_ids.clear();
+            Some(spec.name.clone())
+        } else {
+            None
+        };
+        if let Some(name) = cleared_name {
+            let _ = save_config(&self.cfg);
+            self.status = format!("Cleared banned songs list for {name}.");
+        }
+    }
+
+    pub fn tracks_for_spec(&self, spec: &MusicVideoChannelSpec) -> Vec<MusicVideoTrack> {
+        spec.resolved_m3u_path()
+            .and_then(|p| load_m3u_file(&p).ok())
+            .unwrap_or_default()
+    }
+
+    /// Exports a curated channel (identity, corner bug, stinger URLs, playlist URL, tracks, and
+    /// blocklist) as a pretty-printed public Shareable Channel Pack JSON string.
+    pub fn export_channel_pack_json(&self, spec_id: &str) -> Result<String, String> {
+        let spec = self
+            .cfg
+            .channels
+            .iter()
+            .find(|c| c.id == spec_id)
+            .ok_or_else(|| "Channel not found.".to_string())?;
+        let tracks = self.tracks_for_spec(spec);
+        let mut stingers = spec.stinger_urls.clone();
+        if stingers.is_empty()
+            && (spec.stinger_path.starts_with("http://") || spec.stinger_path.starts_with("https://"))
+        {
+            stingers.push(spec.stinger_path.clone());
+        }
+        let pack = ShareableChannelPack {
+            schema: default_pack_schema(),
+            name: spec.name.clone(),
+            callsign: spec.callsign.clone(),
+            badge_text: spec.badge_text.clone(),
+            badge_image: spec.badge_image.clone(),
+            genre: spec.genre.clone(),
+            seed_artists: spec.seed_artists.clone(),
+            year_min: spec.year_min,
+            year_max: spec.year_max,
+            bpm_min: spec.bpm_min,
+            bpm_max: spec.bpm_max,
+            playlist_url: spec.playlist_url.clone(),
+            stingers,
+            blocked_ids: spec.blocked_ids.clone(),
+            tracks,
+        };
+        serde_json::to_string_pretty(&pack).map_err(|e| format!("Serialize pack failed: {e}"))
+    }
+
+    /// Imports or re-syncs a public Shareable Channel Pack JSON from an HTTP(S) URL or local file.
+    /// Automatically caches any listed stinger `.mp4` bumpers and badge images locally!
+    pub fn subscribe_channel_pack_async(&mut self, url_or_path: &str) {
+        if self.busy {
+            return;
+        }
+        let raw = url_or_path.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let existing_channels = self.cfg.channels.clone();
+        self.busy = true;
+        self.status = format!("Fetching channel pack ({raw})…");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let is_http = raw.starts_with("http://") || raw.starts_with("https://");
+            let json_text = if is_http {
+                let agent = make_agent();
+                match agent.get(&raw).call() {
+                    Ok(r) => match r.into_string() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't read pack: {e}")));
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't fetch pack: {e}")));
+                        return;
+                    }
+                }
+            } else {
+                match std::fs::read_to_string(&raw) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't read pack file: {e}")));
+                        return;
+                    }
+                }
+            };
+
+            let pack: ShareableChannelPack = match serde_json::from_str(&json_text) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(MusicVideoEvent::Failed(format!("Invalid channel pack JSON: {e}")));
+                    return;
+                }
+            };
+            let slug = slugify(&pack.name);
+            let prev = existing_channels.iter().find(|c| c.id == slug);
+
+            // Merge pack blocklist with any local bans the user already made
+            let mut blocked: Vec<String> = prev.map(|p| p.blocked_ids.clone()).unwrap_or_default();
+            for b in &pack.blocked_ids {
+                if !blocked.iter().any(|x| x == b) {
+                    blocked.push(b.clone());
+                }
+            }
+
+            // Download & cache any remote stinger/bumper clips into ~/.config/victr/bumpers/<slug>/
+            let mut stinger_path = prev.map(|p| p.stinger_path.clone()).unwrap_or_default();
+            let mut cached_stingers = 0usize;
+            if !pack.stingers.is_empty() {
+                if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
+                    let _ = std::fs::create_dir_all(&bdir);
+                    for (idx, st_url) in pack.stingers.iter().enumerate() {
+                        let u = st_url.trim();
+                        if !(u.starts_with("http://") || u.starts_with("https://")) {
+                            continue;
+                        }
+                        let _ = tx.send(MusicVideoEvent::Progress(format!(
+                            "Caching stinger {}/{} for {}…",
+                            idx + 1,
+                            pack.stingers.len(),
+                            pack.name
+                        )));
+                        let ext = u
+                            .split('?')
+                            .next()
+                            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mkv" | "mov"))
+                            .unwrap_or("mp4");
+                        let dest = bdir.join(format!("stinger_{:02}.{ext}", idx + 1));
+                        if download_url_to_file(u, &dest).is_ok() {
+                            cached_stingers += 1;
+                        }
+                    }
+                    if cached_stingers > 0 {
+                        stinger_path = bdir.to_string_lossy().to_string();
+                    }
+                }
+            }
+
+            // Cache remote badge image locally if provided as HTTP(S) URL
+            let mut badge_image = pack.badge_image.clone();
+            if badge_image.starts_with("http://") || badge_image.starts_with("https://") {
+                if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
+                    let ext = badge_image
+                        .split('?')
+                        .next()
+                        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                        .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                        .unwrap_or("png");
+                    let dest = bdir.join(format!("badge.{ext}"));
+                    if download_url_to_file(&badge_image, &dest).is_ok() {
+                        badge_image = dest.to_string_lossy().to_string();
+                    }
+                }
+            }
+
+            let mut spec = MusicVideoChannelSpec {
+                id: slug.clone(),
+                name: pack.name.clone(),
+                callsign: if pack.callsign.trim().is_empty() {
+                    make_callsign(&pack.name)
+                } else {
+                    pack.callsign.clone()
+                },
+                genre: pack.genre.clone(),
+                seed_artists: pack.seed_artists.clone(),
+                year_min: pack.year_min,
+                year_max: pack.year_max,
+                bpm_min: pack.bpm_min,
+                bpm_max: pack.bpm_max,
+                track_count: pack.tracks.len().clamp(10, 100),
+                playlist_url: pack.playlist_url.clone(),
+                m3u_path: prev.map(|p| p.m3u_path.clone()).unwrap_or_default(),
+                live_clock: false,
+                drop_in_mid_song: prev.map(|p| p.drop_in_mid_song).unwrap_or(false),
+                auto_drip: prev.map(|p| p.auto_drip).unwrap_or(true),
+                show_chyron: prev.map(|p| p.show_chyron).unwrap_or(true),
+                badge_text: pack.badge_text.clone(),
+                badge_image,
+                stinger_path,
+                stinger_urls: pack.stingers.clone(),
+                subscribe_url: if is_http { raw.clone() } else { String::new() },
+                blocked_ids: blocked.clone(),
+                enabled: true,
+            };
+            spec.ensure_id_and_path();
+
+            let blocked_set: HashSet<String> = blocked.iter().cloned().collect();
+            let clean_tracks: Vec<MusicVideoTrack> = pack
+                .tracks
+                .into_iter()
+                .filter(|t| !t.youtube_url.trim().is_empty() && !blocked_set.contains(&track_history_key(&t.youtube_url)))
+                .collect();
+
+            if !clean_tracks.is_empty() {
+                if let Some(m3u_p) = spec.resolved_m3u_path() {
+                    if let Err(e) = save_m3u_file(&m3u_p, &spec, &clean_tracks) {
+                        let _ = tx.send(MusicVideoEvent::Failed(e));
+                        return;
+                    }
+                    spec.m3u_path = m3u_p.to_string_lossy().to_string();
+                }
+                let _ = tx.send(MusicVideoEvent::PackImported {
+                    spec,
+                    track_count: clean_tracks.len(),
+                    stinger_count: cached_stingers,
+                });
+            } else {
+                // Pack references a YouTube playlist URL or discovery specs without inline tracks -> build now!
+                let tx_prog = tx.clone();
+                match build_playlist_from_spec(&spec, &move |m| {
+                    let _ = tx_prog.send(MusicVideoEvent::Progress(m));
+                }) {
+                    Ok((m3u_p, built_tracks)) => {
+                        spec.m3u_path = m3u_p.to_string_lossy().to_string();
+                        let _ = tx.send(MusicVideoEvent::PackImported {
+                            spec,
+                            track_count: built_tracks.len(),
+                            stinger_count: cached_stingers,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(MusicVideoEvent::Failed(e));
+                    }
+                }
+            }
+        });
     }
 
     fn spawn_drip_worker(&mut self, spec: MusicVideoChannelSpec) {
@@ -2641,5 +3093,77 @@ mod tests {
         assert!(merged.iter().any(|t| t.artist == "Radiohead"));
         // Oldest played track "c" (100) should have been evicted to stay within cap 5.
         assert!(!merged.iter().any(|t| t.youtube_url.contains("ccccccccccc")));
+    }
+
+    #[test]
+    fn youtube_batch_urls_and_shareable_channel_pack_and_ban_work() {
+        let mut tracks = Vec::new();
+        for i in 0..55usize {
+            tracks.push(MusicVideoTrack {
+                artist: format!("Artist {i}"),
+                title: format!("Song {i}"),
+                album: String::new(),
+                year: Some(1994),
+                bpm: Some(120),
+                duration_secs: 210.0,
+                youtube_url: format!("https://www.youtube.com/watch?v=vid{:08}", i),
+                thumbnail_url: String::new(),
+            });
+        }
+        // Duplicate of first track should be deduplicated
+        tracks.push(tracks[0].clone());
+        let batches = youtube_batch_urls(&tracks);
+        assert_eq!(batches.len(), 2, "expected 50 + 5 batches");
+        assert!(batches[0].starts_with("https://www.youtube.com/watch_videos?video_ids=vid00000000,"));
+        assert_eq!(batches[0].split(',').count(), 50);
+        assert_eq!(batches[1].split(',').count(), 5);
+
+        // ShareableChannelPack roundtrip with badge, stingers, blocked_ids & tracks
+        let pack = ShareableChannelPack {
+            schema: default_pack_schema(),
+            name: "Curated 90s".into(),
+            callsign: "CUR90".into(),
+            badge_text: "VTV".into(),
+            badge_image: "https://example.com/vtv.png".into(),
+            genre: "90s alt".into(),
+            seed_artists: "Nirvana, Weezer".into(),
+            year_min: Some(1990),
+            year_max: Some(1999),
+            bpm_min: None,
+            bpm_max: None,
+            playlist_url: "https://www.youtube.com/playlist?list=PLTEST".into(),
+            stingers: vec!["https://example.com/bump1.mp4".into()],
+            blocked_ids: vec!["yt:badvideo123".into()],
+            tracks: tracks[..2].to_vec(),
+        };
+        let json = serde_json::to_string_pretty(&pack).unwrap();
+        let parsed: ShareableChannelPack = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.name, "Curated 90s");
+        assert_eq!(parsed.stingers.len(), 1);
+        assert_eq!(parsed.blocked_ids, vec!["yt:badvideo123"]);
+        assert_eq!(parsed.tracks.len(), 2);
+
+        // Remove & ban track updates .m3u and records yt:<id> in blocked_ids
+        let dir = std::env::temp_dir().join(format!("victr_ban_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m3u_p = dir.join("curated.m3u");
+        let mut spec = MusicVideoChannelSpec::default();
+        spec.id = "curated".into();
+        spec.name = "Curated".into();
+        spec.m3u_path = m3u_p.to_string_lossy().to_string();
+        save_m3u_file(&m3u_p, &spec, &tracks[..3]).unwrap();
+
+        let mut st = MusicVideoState::new_offline();
+        st.cfg.channels.push(spec);
+        st.reload_from_disk();
+        assert_eq!(st.channels[0].items().len(), 3);
+        let removed = st
+            .remove_and_ban_by_url("curated", &tracks[1].youtube_url, None)
+            .unwrap();
+        assert!(removed.contains("Artist 1"));
+        assert_eq!(st.channels[0].items().len(), 2);
+        assert!(st.cfg.channels[0].blocked_ids.contains(&"yt:vid00000001".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -469,6 +469,8 @@ pub struct CrtApp {
     music_video_bpm_min: String,
     music_video_bpm_max: String,
     music_video_consecutive_skips: u8,
+    mv_subscribe_url: String,
+    mv_curate_id: Option<String>,
     seamless_transition: bool,
     seamless_started_at: std::time::Instant,
     seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
@@ -971,6 +973,8 @@ impl CrtApp {
             music_video_bpm_min: "90".into(),
             music_video_bpm_max: "145".into(),
             music_video_consecutive_skips: 0,
+            mv_subscribe_url: String::new(),
+            mv_curate_id: None,
             seamless_transition: false,
             seamless_started_at: std::time::Instant::now(),
             seamless_outgoing_frame: None,
@@ -3195,6 +3199,47 @@ impl CrtApp {
         }
     }
 
+    fn ban_current_music_video(&mut self) {
+        let swapped = self.pip_is_big();
+        let info = self.big_watch().and_then(|w| {
+            (w.provider_id == "music_video").then(|| (w.channel_number, w.source_key.clone(), w.item_id.clone()))
+        });
+        let Some((ch_num, source_key, item_id)) = info else {
+            return;
+        };
+        match self.music_video.remove_and_ban_track(&source_key, &item_id) {
+            Ok(label) => {
+                self.rebuild_lineup();
+                self.osd.show_action("SONG REMOVED");
+                self.status_toast = Some((
+                    format!("Removed & banned \"{label}\" from channel"),
+                    std::time::Instant::now(),
+                ));
+                if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                    let other_url = if swapped {
+                        self.active_watch
+                            .as_ref()
+                            .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()))
+                    } else {
+                        self.pip_watch
+                            .as_ref()
+                            .and_then(|pw| self.music_video.track_meta.get(&pw.item_id).map(|t| t.youtube_url.clone()))
+                    };
+                    if let Some(next) = self.music_video.take_next_target(&ch, None, other_url.as_deref()) {
+                        if swapped {
+                            self.apply_pip_target(next, false);
+                        } else {
+                            self.apply_tune_target_mode(next, true);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.status_toast = Some((e, std::time::Instant::now()));
+            }
+        }
+    }
+
     fn toggle_current_watched(&mut self) {
         let Some(w) = self.big_watch() else { return };
         let ch_num = w.channel_number;
@@ -5066,11 +5111,12 @@ impl CrtApp {
                         let _ = crate::jellyfin::save_config(&self.jellyfin.cfg);
                     }
 
-                    // Active playback quick actions (Mark Watched, Next/Prev Episode, Restart, Episode Picker)
-                    if let Some(w) = &self.active_watch {
+                    // Active playback quick actions (Mark Watched, Next/Prev Episode, Restart, Episode Picker, Ban Song)
+                    if let Some(w) = self.big_watch().cloned() {
                         let ch_num = w.channel_number;
                         let title = w.title.clone();
                         let played = w.marked_played;
+                        let is_mv = w.provider_id == "music_video";
                         let badge = provider::source_badge(&w.provider_id);
                         let ch_type = w.channel_type.clone();
                         ui.separator();
@@ -5080,24 +5126,38 @@ impl CrtApp {
                                 .small()
                                 .color(Color32::from_rgb(138, 240, 178)),
                         );
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Prev Ep").on_hover_text("Previous episode (P)").clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(if is_mv { "Prev Vid" } else { "Prev Ep" }).on_hover_text("Previous (P)").clicked() {
                                 self.step_episode(-1);
                             }
-                            if ui.small_button("Next Ep").on_hover_text("Next episode (N)").clicked() {
+                            if ui.small_button(if is_mv { "Next Vid" } else { "Next Ep" }).on_hover_text("Next (N)").clicked() {
                                 self.step_episode(1);
                             }
-                            let w_lbl = if played { "Mark Unwatched" } else { "Mark Watched" };
-                            if ui.small_button(w_lbl).on_hover_text("Toggle watched status (W)").clicked() {
-                                self.toggle_current_watched();
+                            if is_mv {
+                                if ui
+                                    .small_button(RichText::new("× Ban Song (⇧Del)").color(Color32::from_rgb(248, 122, 108)))
+                                    .on_hover_text("Remove this song from the .m3u & ban it from Auto-Drip / Rebuild, then skip")
+                                    .clicked()
+                                {
+                                    self.ban_current_music_video();
+                                }
+                            } else {
+                                let w_lbl = if played { "Mark Unwatched" } else { "Mark Watched" };
+                                if ui.small_button(w_lbl).on_hover_text("Toggle watched status (W)").clicked() {
+                                    self.toggle_current_watched();
+                                }
                             }
                         });
                         ui.horizontal(|ui| {
-                            if ui.small_button("Pick Episode (E)").on_hover_text("Browse all episodes on the CRT guide (E)").clicked() {
+                            if ui
+                                .small_button(if is_mv { "Pick Video (E)" } else { "Pick Episode (E)" })
+                                .on_hover_text("Browse all tracks/episodes on the CRT guide (E · Del to ban in music channels)")
+                                .clicked()
+                            {
                                 self.open_episode_picker(ch_num);
                             }
                             if ui.small_button("Restart 0:00").on_hover_text("Restart from the beginning (R)").clicked() {
-                                if let Some(p) = &self.player {
+                                if let Some(p) = self.big_mpv_player() {
                                     p.seek_abs(0.0);
                                     self.osd.show_action("RESTART 0:00");
                                 }
@@ -6036,10 +6096,42 @@ impl CrtApp {
                     .default_open(mv_count > 0 || self.music_video.busy)
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("Build a music video channel from Tunebat-style specs (genre, era, BPM, seed artists) or a YouTube playlist URL. ViCTR discovers matching tracks, sources official YouTube videos via yt-dlp, and saves a reusable .m3u playlist.")
+                            RichText::new("Build a music video channel from Tunebat-style specs (genre, era, BPM, seed artists), a YouTube playlist URL, or subscribe to a public Channel Pack JSON (with name, badge, stingers, & tracks).")
                                 .small()
                                 .weak(),
                         );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Subscribe Pack").small().strong());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.mv_subscribe_url)
+                                    .hint_text("https://.../channel.json (GitHub / Gist / URL)")
+                                    .desired_width(215.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.music_video.busy && !self.mv_subscribe_url.trim().is_empty(),
+                                    egui::Button::new("Subscribe").small(),
+                                )
+                                .on_hover_text("Import a public Shareable Channel Pack JSON (pulls name, badge, stingers, & tracks)")
+                                .clicked()
+                            {
+                                let u = std::mem::take(&mut self.mv_subscribe_url);
+                                self.music_video.subscribe_channel_pack_async(&u);
+                            }
+                            if ui
+                                .add_enabled(!self.music_video.busy, egui::Button::new("File…").small())
+                                .on_hover_text("Import a local Channel Pack .json file")
+                                .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Channel Pack JSON", &["json"])
+                                    .pick_file()
+                                {
+                                    self.music_video.subscribe_channel_pack_async(&p.to_string_lossy());
+                                }
+                            }
+                        });
+                        ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Presets:").small().weak());
                             for (lbl, preset) in MusicVideoChannelSpec::presets() {
@@ -6117,6 +6209,14 @@ impl CrtApp {
                                 egui::TextEdit::singleline(&mut self.music_video_draft.playlist_url)
                                     .hint_text("Optional https://youtube.com/playlist?list=…")
                                     .desired_width(245.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Badge Image").small());
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.music_video_draft.badge_image)
+                                    .hint_text("Optional local PNG or public URL for corner bug")
+                                    .desired_width(235.0),
                             );
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -6206,19 +6306,81 @@ impl CrtApp {
                             ui.separator();
                             let specs_snap = self.music_video.cfg.channels.clone();
                             let mut rebuild_id: Option<String> = None;
+                            let mut sync_url: Option<String> = None;
                             let mut drip_id: Option<String> = None;
                             let mut remove_id: Option<String> = None;
                             let mut toggle_id: Option<(String, bool)> = None;
+                            let mut ban_req: Option<(String, String, String)> = None;
+                            let mut clear_bans_id: Option<String> = None;
                             for spec in &specs_snap {
                                 let n_vids = self.music_video.track_count_for(spec);
+                                let can_drip = !spec.genre.trim().is_empty() || !spec.seed_artists.trim().is_empty();
+                                let is_curating = self.mv_curate_id.as_deref() == Some(spec.id.as_str());
                                 ui.horizontal_wrapped(|ui| {
                                     let mut en = spec.enabled;
                                     if ui.checkbox(&mut en, "").changed() {
                                         toggle_id = Some((spec.id.clone(), en));
                                     }
                                     ui.label(RichText::new(&spec.name).small().strong());
-                                    ui.label(RichText::new(format!("({n_vids} videos)")).small().weak());
-                                    if spec.playlist_url.trim().is_empty()
+                                    ui.label(RichText::new(format!("({n_vids})")).small().weak());
+                                    let songs_lbl = if is_curating { "Hide Songs" } else { "Songs" };
+                                    if ui
+                                        .small_button(songs_lbl)
+                                        .on_hover_text("Curate & ban/remove individual songs from this channel")
+                                        .clicked()
+                                    {
+                                        self.mv_curate_id = if is_curating { None } else { Some(spec.id.clone()) };
+                                    }
+                                    if ui
+                                        .small_button("YT Queue")
+                                        .on_hover_text("Open all songs in YouTube (batches of 50) so you can click 'Save to playlist' in 1 click (zero auth!)")
+                                        .clicked()
+                                    {
+                                        let tracks = self.music_video.tracks_for_spec(spec);
+                                        let urls = crate::music_video::youtube_batch_urls(&tracks);
+                                        if urls.is_empty() {
+                                            self.music_video.status = "No YouTube video IDs in this channel yet.".into();
+                                        } else {
+                                            for u in &urls {
+                                                crate::music_video::open_url_in_browser(u);
+                                            }
+                                            self.music_video.status = format!(
+                                                "Opened {} YouTube queue tab(s) — click 'Save to playlist' in YouTube to save!",
+                                                urls.len()
+                                            );
+                                        }
+                                    }
+                                    if ui
+                                        .small_button("Export JSON…")
+                                        .on_hover_text("Export a public Shareable Channel Pack JSON (name, badge, stingers, playlist URL, tracks & blocklist) to host on GitHub / Gist")
+                                        .clicked()
+                                    {
+                                        if let Ok(json) = self.music_video.export_channel_pack_json(&spec.id) {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .set_file_name(format!("{}.channel.json", spec.id))
+                                                .add_filter("Channel Pack JSON", &["json"])
+                                                .save_file()
+                                            {
+                                                match std::fs::write(&p, json) {
+                                                    Ok(()) => {
+                                                        self.music_video.status = format!("Exported channel pack -> {}", p.display());
+                                                    }
+                                                    Err(e) => {
+                                                        self.music_video.status = format!("Export failed: {e}");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !spec.subscribe_url.trim().is_empty()
+                                        && ui
+                                            .add_enabled(!self.music_video.busy, egui::Button::new("Sync").small())
+                                            .on_hover_text("Pull latest tracks, badge & stingers from subscribed JSON URL")
+                                            .clicked()
+                                    {
+                                        sync_url = Some(spec.subscribe_url.clone());
+                                    }
+                                    if can_drip
                                         && ui
                                             .small_button("+ Drip")
                                             .on_hover_text("Discover & append 2 fresh matching music videos into this channel right now")
@@ -6248,6 +6410,55 @@ impl CrtApp {
                                         remove_id = Some(spec.id.clone());
                                     }
                                 });
+                                if is_curating {
+                                    let tracks = self.music_video.tracks_for_spec(spec);
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(18, 21, 24))
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} songs · {} banned",
+                                                        tracks.len(),
+                                                        spec.blocked_ids.len()
+                                                    ))
+                                                    .small()
+                                                    .weak(),
+                                                );
+                                                if !spec.blocked_ids.is_empty()
+                                                    && ui
+                                                        .small_button("Clear Bans")
+                                                        .on_hover_text("Allow previously banned videos to be re-discovered")
+                                                        .clicked()
+                                                {
+                                                    clear_bans_id = Some(spec.id.clone());
+                                                }
+                                            });
+                                            egui::ScrollArea::vertical()
+                                                .id_salt(format!("mv_curate_{}", spec.id))
+                                                .max_height(180.0)
+                                                .show(ui, |ui| {
+                                                    for (ti, t) in tracks.iter().enumerate() {
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .small_button(RichText::new("×").color(Color32::from_rgb(248, 122, 108)))
+                                                                .on_hover_text("Remove & ban this song from channel")
+                                                                .clicked()
+                                                            {
+                                                                ban_req = Some((spec.id.clone(), t.youtube_url.clone(), t.display_label()));
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!("{:>2}. {}", ti + 1, t.display_label()))
+                                                                    .small(),
+                                                            )
+                                                            .on_hover_text(&t.youtube_url);
+                                                        });
+                                                    }
+                                                });
+                                        });
+                                }
                                 if !spec.m3u_path.is_empty() {
                                     ui.label(RichText::new(&spec.m3u_path).monospace().small().weak());
                                 }
@@ -6260,13 +6471,27 @@ impl CrtApp {
                                 self.music_video.reload_from_disk();
                                 self.rebuild_lineup();
                             }
+                            if let Some(url) = sync_url {
+                                self.music_video.subscribe_channel_pack_async(&url);
+                            }
                             if let Some(id) = rebuild_id {
                                 self.music_video.rebuild_by_id(&id);
                             }
                             if let Some(id) = drip_id {
                                 self.music_video.drip_now_by_id(&id);
                             }
+                            if let Some((sid, url, lbl)) = ban_req {
+                                if self.music_video.remove_and_ban_by_url(&sid, &url, Some(&lbl)).is_ok() {
+                                    self.rebuild_lineup();
+                                }
+                            }
+                            if let Some(id) = clear_bans_id {
+                                self.music_video.clear_blocked_ids(&id);
+                            }
                             if let Some(id) = remove_id {
+                                if self.mv_curate_id.as_deref() == Some(id.as_str()) {
+                                    self.mv_curate_id = None;
+                                }
                                 self.music_video.remove_by_id(&id);
                                 self.rebuild_lineup();
                             }
@@ -11316,6 +11541,35 @@ impl CrtApp {
                 }
                 if !self.guide.active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P)) {
                     self.step_episode(-1);
+                    remote_consumed = true;
+                }
+                // Ban & remove current song (Shift+Delete) or highlighted song in Guide Video Picker (Delete)
+                if self.guide.active {
+                    if let Some((ch_num, idx)) = self.guide.picker_selected() {
+                        if ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete)
+                        }) {
+                            let mv_target = self.channel_by_number(ch_num).and_then(|ch| {
+                                (ch.provider_id == "music_video").then(|| ch.source_key.clone())
+                            });
+                            if let (Some(sk), Some(item)) =
+                                (mv_target, self.guide_picker_items(ch_num).get(idx).cloned())
+                            {
+                                if self.music_video.remove_and_ban_track(&sk, &item.id).is_ok() {
+                                    self.rebuild_lineup();
+                                    let new_len = self.guide_picker_items(ch_num).len();
+                                    self.guide.open_picker(ch_num, idx.min(new_len.saturating_sub(1)), new_len);
+                                    self.osd.show_action("SONG REMOVED");
+                                    remote_consumed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if !game_keys_active
+                    && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Delete))
+                {
+                    self.ban_current_music_video();
                     remote_consumed = true;
                 }
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5)) {
