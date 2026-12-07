@@ -4881,11 +4881,16 @@ impl CrtApp {
                                                     .hint_text("Optional bumper clip or folder…")
                                                     .desired_width(215.0),
                                             );
-                                            if ui.small_button("Browse…").clicked() {
+                                            if ui.small_button("Browse…").on_hover_text("Pick a single stinger video file").clicked() {
                                                 if let Some(p) = rfd::FileDialog::new()
                                                     .add_filter("Video", &["mp4", "webm", "mkv", "mov", "avi", "ts", "m4v"])
                                                     .pick_file()
                                                 {
+                                                    self.ch_mgr.edit_stinger = p.to_string_lossy().to_string();
+                                                }
+                                            }
+                                            if ui.small_button("Folder…").on_hover_text("Pick a folder of stinger clips to rotate randomly on tune-in").clicked() {
+                                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                                     self.ch_mgr.edit_stinger = p.to_string_lossy().to_string();
                                                 }
                                             }
@@ -5023,6 +5028,8 @@ impl CrtApp {
                             let _ = self.channels_file.upsert_inline_channel(Some(idx), def);
                         }
                     } else {
+                        let stinger_val = (!self.ch_mgr.edit_stinger.trim().is_empty())
+                            .then(|| self.ch_mgr.edit_stinger.trim().to_string());
                         let rule = channels_file::ChannelOverride {
                             match_text: self.ch_mgr.edit_match_text.clone(),
                             provider: self.ch_mgr.edit_provider.clone(),
@@ -5038,10 +5045,16 @@ impl CrtApp {
                             hidden: self.ch_mgr.edit_hidden,
                             display_name: String::new(),
                             badge: self.ch_mgr.edit_badge.to_opt(),
-                            stinger: (!self.ch_mgr.edit_stinger.trim().is_empty())
-                                .then(|| self.ch_mgr.edit_stinger.trim().to_string()),
+                            stinger: stinger_val.clone(),
                         };
                         let _ = self.channels_file.upsert_override(rule);
+                        // Keep music_videos.json stinger_path in sync when edited from Channel Manager
+                        if self.ch_mgr.edit_provider == "music_video" {
+                            if let Some(spec_id) = self.ch_mgr.edit_match_text.strip_prefix("music_video:") {
+                                self.music_video
+                                    .set_stinger_path_by_id(spec_id, stinger_val.as_deref().unwrap_or(""));
+                            }
+                        }
                     }
                     self.ch_mgr.edit_key = None;
                     self.rebuild_lineup();
@@ -6227,11 +6240,16 @@ impl CrtApp {
                                     .hint_text("Optional bumper clip, folder, or YT URL…")
                                     .desired_width(185.0),
                             );
-                            if ui.small_button("Browse…").clicked() {
+                            if ui.small_button("Browse…").on_hover_text("Pick a single stinger video file").clicked() {
                                 if let Some(p) = rfd::FileDialog::new()
                                     .add_filter("Video", &["mp4", "webm", "mkv", "mov", "avi", "ts", "m4v"])
                                     .pick_file()
                                 {
+                                    self.music_video_draft.stinger_path = p.to_string_lossy().to_string();
+                                }
+                            }
+                            if ui.small_button("Folder…").on_hover_text("Pick a folder of stinger clips to rotate randomly on tune-in").clicked() {
+                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                     self.music_video_draft.stinger_path = p.to_string_lossy().to_string();
                                 }
                             }
@@ -6308,23 +6326,56 @@ impl CrtApp {
                                 .on_hover_text("Start partway into the first song on tune-in like channel-surfing live cable; off (default) starts cleanly at 0:00");
                             ui.checkbox(&mut self.music_video_draft.show_chyron, "Music video lower-third credits")
                                 .on_hover_text("Burn classic 80s/90s Artist & Song credits at the start and end of each video");
-                            let draft_slug = crate::music_video::slugify(&self.music_video_draft.name);
-                            let exists_already = !draft_slug.is_empty()
-                                && self.music_video.cfg.channels.iter().any(|c| c.id == draft_slug);
-                            if exists_already
-                                && ui
-                                    .small_button("Save Settings")
-                                    .on_hover_text("Save Feed Mode, Auto-sync, Badge & Stinger changes without rebuilding the .m3u")
-                                    .clicked()
+                            // Preserve original `draft.id` when editing an existing channel so renaming
+                            // it (e.g. "MTV 120 Minutes" -> "MüZ") updates in-place instead of duplicating!
+                            let draft_id_trim = self.music_video_draft.id.trim().to_string();
+                            let existing_id: Option<String> = if !draft_id_trim.is_empty()
+                                && self.music_video.cfg.channels.iter().any(|c| c.id == draft_id_trim)
                             {
-                                let mut spec = self.music_video_draft.clone();
-                                spec.id = draft_slug.clone();
-                                spec.year_min = self.music_video_year_min.trim().parse().ok();
-                                spec.year_max = self.music_video_year_max.trim().parse().ok();
-                                spec.bpm_min = self.music_video_bpm_min.trim().parse().ok();
-                                spec.bpm_max = self.music_video_bpm_max.trim().parse().ok();
-                                if self.music_video.save_spec_settings(spec) {
-                                    self.rebuild_lineup();
+                                Some(draft_id_trim)
+                            } else {
+                                let slug = crate::music_video::slugify(&self.music_video_draft.name);
+                                (!slug.is_empty()
+                                    && self.music_video.cfg.channels.iter().any(|c| c.id == slug))
+                                .then_some(slug)
+                            };
+                            if let Some(ref edit_id) = existing_id {
+                                if ui
+                                    .small_button("Save Settings")
+                                    .on_hover_text("Save Name, Feed Mode, Auto-sync, Badge & Stinger changes in-place without duplicating or rebuilding the .m3u")
+                                    .clicked()
+                                {
+                                    let mut spec = self.music_video_draft.clone();
+                                    spec.id = edit_id.clone();
+                                    spec.year_min = self.music_video_year_min.trim().parse().ok();
+                                    spec.year_max = self.music_video_year_max.trim().parse().ok();
+                                    spec.bpm_min = self.music_video_bpm_min.trim().parse().ok();
+                                    spec.bpm_max = self.music_video_bpm_max.trim().parse().ok();
+                                    let new_stinger = spec.stinger_path.trim().to_string();
+                                    let new_name = spec.name.trim().to_string();
+                                    if self.music_video.save_spec_settings(spec) {
+                                        // Keep any existing channels.json override in sync so it doesn't shadow stinger/name
+                                        let sk = format!("music_video:{edit_id}");
+                                        if let Some(mut ov) = self.channels_file.find_override(&sk, "music_video").cloned() {
+                                            ov.stinger = (!new_stinger.is_empty()).then_some(new_stinger);
+                                            if !new_name.is_empty() {
+                                                ov.name = Some(new_name);
+                                            }
+                                            let _ = self.channels_file.upsert_override(ov);
+                                        }
+                                        self.rebuild_lineup();
+                                    }
+                                }
+                                if ui
+                                    .small_button("New")
+                                    .on_hover_text("Clear the editor to create a brand-new channel instead of editing this one")
+                                    .clicked()
+                                {
+                                    self.music_video_draft = MusicVideoChannelSpec::default();
+                                    self.music_video_year_min = "1990".into();
+                                    self.music_video_year_max = "1999".into();
+                                    self.music_video_bpm_min = "90".into();
+                                    self.music_video_bpm_max = "145".into();
                                 }
                             }
                             let can_build = !self.music_video.busy
@@ -6340,8 +6391,10 @@ impl CrtApp {
                                 .clicked()
                             {
                                 let mut spec = self.music_video_draft.clone();
-                                spec.id = crate::music_video::slugify(&spec.name);
-                                spec.m3u_path.clear();
+                                spec.id = existing_id.unwrap_or_else(|| crate::music_video::slugify(&spec.name));
+                                if self.music_video.cfg.channels.iter().all(|c| c.id != spec.id) {
+                                    spec.m3u_path.clear();
+                                }
                                 spec.year_min = self.music_video_year_min.trim().parse().ok();
                                 spec.year_max = self.music_video_year_max.trim().parse().ok();
                                 spec.bpm_min = self.music_video_bpm_min.trim().parse().ok();

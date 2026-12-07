@@ -1075,7 +1075,11 @@ impl ChannelsFileManager {
         self.last_mtime = meta.modified().ok();
         match load_config_from(&path) {
             Ok(mut cfg) => {
-                if migrate_retired_starter_urls(&mut cfg) {
+                let mut migrated = migrate_retired_starter_urls(&mut cfg);
+                if migrate_legacy_mtv_overrides(&mut cfg) {
+                    migrated = true;
+                }
+                if migrated {
                     let _ = save_config_to(&path, &cfg);
                     self.last_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
                 }
@@ -1387,6 +1391,39 @@ impl ChannelsFileManager {
                 && r.provider.trim().to_ascii_lowercase() == key_p
         })
     }
+}
+
+/// Migrates legacy `"provider": "mtv"` / `"match": "mtv:..."` overrides in `channels.json`
+/// to `"music_video"` (dropping stale `"mtv"` duplicates when a `"music_video"` override for the
+/// same channel already exists).
+fn migrate_legacy_mtv_overrides(cfg: &mut ChannelsFileConfig) -> bool {
+    let mut changed = false;
+    let existing_mv: std::collections::HashSet<String> = cfg
+        .overrides
+        .iter()
+        .filter(|r| r.provider.trim().eq_ignore_ascii_case("music_video"))
+        .map(|r| r.match_text.trim().to_ascii_lowercase())
+        .collect();
+    let mut new_overrides = Vec::with_capacity(cfg.overrides.len());
+    for mut rule in cfg.overrides.drain(..) {
+        if rule.provider.trim().eq_ignore_ascii_case("mtv") {
+            changed = true;
+            let new_match = if let Some(rest) = rule.match_text.trim().strip_prefix("mtv:") {
+                format!("music_video:{rest}")
+            } else {
+                rule.match_text.trim().to_string()
+            };
+            if existing_mv.contains(&new_match.to_ascii_lowercase()) {
+                // Drop stale duplicate legacy override
+                continue;
+            }
+            rule.provider = "music_video".into();
+            rule.match_text = new_match;
+        }
+        new_overrides.push(rule);
+    }
+    cfg.overrides = new_overrides;
+    changed
 }
 
 impl ChannelsFileManager {
@@ -1790,5 +1827,40 @@ mod tests {
             "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8"
         );
         assert!(!migrate_retired_starter_urls(&mut legacy));
+    }
+
+    #[test]
+    fn migrates_and_deduplicates_legacy_mtv_overrides() {
+        let mut cfg = ChannelsFileConfig {
+            overrides: vec![
+                ChannelOverride {
+                    match_text: "mtv:the-grind".into(),
+                    provider: "mtv".into(),
+                    stinger: Some("/old/bumper.mp4".into()),
+                    ..Default::default()
+                },
+                ChannelOverride {
+                    match_text: "mtv:only-legacy".into(),
+                    provider: "mtv".into(),
+                    stinger: Some("/kept/bumper/".into()),
+                    ..Default::default()
+                },
+                ChannelOverride {
+                    match_text: "music_video:the-grind".into(),
+                    provider: "music_video".into(),
+                    stinger: Some("/new/the-grind/".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(migrate_legacy_mtv_overrides(&mut cfg));
+        assert_eq!(cfg.overrides.len(), 2);
+        assert!(cfg.overrides.iter().all(|o| o.provider == "music_video"));
+        let grind = cfg.overrides.iter().find(|o| o.match_text == "music_video:the-grind").unwrap();
+        assert_eq!(grind.stinger.as_deref(), Some("/new/the-grind/"));
+        let only = cfg.overrides.iter().find(|o| o.match_text == "music_video:only-legacy").unwrap();
+        assert_eq!(only.stinger.as_deref(), Some("/kept/bumper/"));
+        assert!(!migrate_legacy_mtv_overrides(&mut cfg));
     }
 }

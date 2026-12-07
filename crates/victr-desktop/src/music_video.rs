@@ -2520,6 +2520,9 @@ pub struct MusicVideoState {
     last_sub_check: HashMap<String, Instant>,
     /// Active background RSS feed sync workers keyed by `spec.id` (never touches `self.busy`).
     sub_inflight: HashSet<String>,
+    /// Last hot-reload mtime check for `music_videos.json` so hand-edits apply immediately.
+    last_cfg_check: Instant,
+    last_cfg_mtime: Option<SystemTime>,
     /// `true` in unit tests / screenshot offline mode so background network polling never fires.
     offline: bool,
     /// Pre-resolved direct CDN stream URLs (`youtube_url` -> `(direct_url, resolved_at)`) so
@@ -2552,6 +2555,8 @@ impl MusicVideoState {
             started_at: Instant::now(),
             last_sub_check: HashMap::new(),
             sub_inflight: HashSet::new(),
+            last_cfg_check: Instant::now(),
+            last_cfg_mtime: None,
             offline: true,
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
@@ -2567,6 +2572,9 @@ impl MusicVideoState {
     pub fn new() -> Self {
         let cfg = load_config();
         let history = load_history();
+        let last_cfg_mtime = config_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
         let (tx, rx) = channel();
         let mut st = Self {
             cfg,
@@ -2582,6 +2590,8 @@ impl MusicVideoState {
             started_at: Instant::now(),
             last_sub_check: HashMap::new(),
             sub_inflight: HashSet::new(),
+            last_cfg_check: Instant::now(),
+            last_cfg_mtime,
             offline: false,
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
@@ -2703,7 +2713,7 @@ impl MusicVideoState {
         } else {
             self.cfg.channels.push(spec.clone());
         }
-        let _ = save_config(&self.cfg);
+        self.save_cfg_and_stamp();
         self.start_build(spec);
     }
 
@@ -2725,7 +2735,7 @@ impl MusicVideoState {
                 spec.last_etag = existing.last_etag.clone();
             }
             *existing = spec.clone();
-            let _ = save_config(&self.cfg);
+            self.save_cfg_and_stamp();
             let source_key = format!("music_video:{sid}");
             self.queued_next.remove(&source_key);
             self.reload_from_disk();
@@ -2736,6 +2746,48 @@ impl MusicVideoState {
         }
     }
 
+    /// Updates just `stinger_path` on an existing channel spec (e.g. synced from Channel Manager).
+    pub fn set_stinger_path_by_id(&mut self, id: &str, stinger: &str) {
+        if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == id) {
+            let trimmed = stinger.trim().to_string();
+            if existing.stinger_path != trimmed {
+                existing.stinger_path = trimmed;
+                self.save_cfg_and_stamp();
+            }
+        }
+    }
+
+    fn save_cfg_and_stamp(&mut self) {
+        let _ = save_config(&self.cfg);
+        if !self.offline {
+            self.last_cfg_mtime = config_path()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok());
+        }
+    }
+
+    fn poll_config_hot_reload(&mut self) -> bool {
+        if self.offline || self.busy || self.last_cfg_check.elapsed() < std::time::Duration::from_millis(1500) {
+            return false;
+        }
+        self.last_cfg_check = Instant::now();
+        let Some(path) = config_path() else { return false };
+        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        if mtime.is_some() && mtime != self.last_cfg_mtime {
+            self.last_cfg_mtime = mtime;
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(new_cfg) = serde_json::from_str::<MusicVideoConfig>(&text) {
+                    self.cfg = new_cfg;
+                    self.queued_next.clear();
+                    self.reload_from_disk();
+                    self.status = "Reloaded music_videos.json from disk.".into();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn rebuild_by_id(&mut self, id: &str) {
         if let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() {
             self.start_build(spec);
@@ -2744,7 +2796,7 @@ impl MusicVideoState {
 
     pub fn remove_by_id(&mut self, id: &str) {
         self.cfg.channels.retain(|c| c.id != id);
-        let _ = save_config(&self.cfg);
+        self.save_cfg_and_stamp();
         self.reload_from_disk();
     }
 
@@ -2779,8 +2831,8 @@ impl MusicVideoState {
 
     /// Returns `true` when the music video channel lineup changed and the host should rebuild the lineup.
     pub fn poll(&mut self) -> bool {
+        let mut changed = self.poll_config_hot_reload();
         self.tick_subscriptions();
-        let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 MusicVideoEvent::Progress(msg) => {
@@ -2796,7 +2848,7 @@ impl MusicVideoState {
                     let count = tracks.len();
                     if let Some(s) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
                         s.m3u_path = m3u_path.to_string_lossy().to_string();
-                        let _ = save_config(&self.cfg);
+                        self.save_cfg_and_stamp();
                     }
                     self.status = format!("Saved {} ({count} music videos).", m3u_path.display());
                     self.reload_from_disk();
@@ -2824,7 +2876,7 @@ impl MusicVideoState {
                     if let Some(sid) = spec_id {
                         if let Some(s) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
                             s.stinger_path = p_str.clone();
-                            let _ = save_config(&self.cfg);
+                            self.save_cfg_and_stamp();
                         }
                     }
                     self.status = format!("Saved stinger bumper -> {}", path.display());
@@ -2880,7 +2932,7 @@ impl MusicVideoState {
                     } else {
                         self.cfg.channels.push(spec);
                     }
-                    let _ = save_config(&self.cfg);
+                    self.save_cfg_and_stamp();
                     self.reload_from_disk();
                     let st_note = if stinger_count > 0 {
                         format!(", {stinger_count} stinger(s) cached")
@@ -2907,7 +2959,7 @@ impl MusicVideoState {
                     } else {
                         self.cfg.channels.push(spec);
                     }
-                    let _ = save_config(&self.cfg);
+                    self.save_cfg_and_stamp();
                     self.reload_from_disk();
                     let st_note = if stinger_count > 0 {
                         format!(", {stinger_count} stinger(s)")
@@ -2930,7 +2982,7 @@ impl MusicVideoState {
                         if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
                             if existing.last_etag != new_etag {
                                 existing.last_etag = new_etag;
-                                let _ = save_config(&self.cfg);
+                                self.save_cfg_and_stamp();
                             }
                         }
                     }
@@ -3158,7 +3210,7 @@ impl MusicVideoState {
             self.cfg.channels[spec_idx].blocked_ids.push(ban_key.clone());
         }
         let spec = self.cfg.channels[spec_idx].clone();
-        let _ = save_config(&self.cfg);
+        self.save_cfg_and_stamp();
 
         let path = spec
             .resolved_m3u_path()
@@ -3191,7 +3243,7 @@ impl MusicVideoState {
             None
         };
         if let Some(name) = cleared_name {
-            let _ = save_config(&self.cfg);
+            self.save_cfg_and_stamp();
             self.status = format!("Cleared banned songs list for {name}.");
         }
     }
