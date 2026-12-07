@@ -1319,6 +1319,8 @@ struct CandidateTrack {
     duration_secs: f64,
     deezer_id: Option<u64>,
     artwork_url: String,
+    from_seed_graph: bool,
+    seed_votes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1420,15 +1422,227 @@ pub fn has_music_video_signal(cand: &YtCandidate) -> bool {
     ch_low.contains("vevo") && !t_low.contains("audio") && !t_low.contains("lyric")
 }
 
+fn strip_bracketed(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth_p = 0u32;
+    let mut depth_b = 0u32;
+    for ch in s.chars() {
+        match ch {
+            '(' => depth_p += 1,
+            ')' => depth_p = depth_p.saturating_sub(1),
+            '[' => depth_b += 1,
+            ']' => depth_b = depth_b.saturating_sub(1),
+            _ if depth_p == 0 && depth_b == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn all_alnum_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn significant_tokens(s: &str) -> Vec<String> {
+    let stripped = strip_bracketed(s);
+    let raw = all_alnum_tokens(&stripped);
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| {
+            !matches!(
+                t.as_str(),
+                "the"
+                    | "and"
+                    | "feat"
+                    | "ft"
+                    | "with"
+                    | "official"
+                    | "music"
+                    | "video"
+                    | "remaster"
+                    | "remastered"
+                    | "version"
+                    | "edit"
+                    | "mix"
+                    | "vevo"
+                    | "hd"
+                    | "4k"
+            )
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        raw
+    } else {
+        filtered
+    }
+}
+
+/// Verifies that a YouTube candidate's title/channel actually matches the requested `artist` AND `title`.
+/// Prevents YouTube search fallbacks (e.g. random VEVO Coldplay or trap videos) from slipping through
+/// when an obscure song has no official video on YouTube.
+pub fn youtube_matches_artist_and_title(cand: &YtCandidate, artist: &str, title: &str) -> bool {
+    // 1. Artist match (against title + channel)
+    let artist_trimmed = artist.trim();
+    if !artist_trimmed.is_empty() {
+        let hay = format!("{} {}", cand.title, cand.channel);
+        let hay_compact = compact_alnum(&hay);
+        let hay_tokens: HashSet<String> = all_alnum_tokens(&hay).into_iter().collect();
+
+        let a_compact = compact_alnum(artist_trimmed);
+        let a_no_the = a_compact.strip_prefix("the").unwrap_or(&a_compact);
+        let a_tokens = significant_tokens(artist_trimmed);
+        let needed = ((a_tokens.len() * 2 + 2) / 3).max(1);
+        let matched = a_tokens.iter().filter(|t| hay_tokens.contains(*t)).count();
+
+        let artist_ok = (!a_compact.is_empty() && hay_compact.contains(&a_compact))
+            || (a_no_the.len() >= 3 && hay_compact.contains(a_no_the))
+            || (!a_tokens.is_empty() && matched >= needed);
+        if !artist_ok {
+            return false;
+        }
+    }
+
+    // 2. Title match (against video title)
+    let title_trimmed = title.trim();
+    if !title_trimmed.is_empty() {
+        let t_clean = strip_bracketed(title_trimmed);
+        let t_base = t_clean.split(" - ").next().unwrap_or(&t_clean);
+        let t_compact = compact_alnum(t_base);
+        let title_hay_compact = compact_alnum(&cand.title);
+        let title_hay_tokens: HashSet<String> = all_alnum_tokens(&cand.title).into_iter().collect();
+        let t_tokens = significant_tokens(t_base);
+        let needed = ((t_tokens.len() + 1) / 2).max(1);
+        let matched = t_tokens.iter().filter(|t| title_hay_tokens.contains(*t)).count();
+
+        let title_ok = (!t_compact.is_empty() && title_hay_compact.contains(&t_compact))
+            || (!t_tokens.is_empty() && matched >= needed);
+        if !title_ok {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Checks whether a Deezer artist search result actually matches the requested seed artist name
+/// (prevents ambiguous names or typos from resolving to an unrelated trap/EDM artist).
+pub fn deezer_artist_name_matches(seed: &str, candidate: &str) -> bool {
+    let s_compact = compact_alnum(seed);
+    let c_compact = compact_alnum(candidate);
+    if s_compact.is_empty() || c_compact.is_empty() {
+        return false;
+    }
+    let s_no_the = s_compact.strip_prefix("the").unwrap_or(&s_compact);
+    let c_no_the = c_compact.strip_prefix("the").unwrap_or(&c_compact);
+    if s_compact == c_compact || (!s_no_the.is_empty() && s_no_the == c_no_the) {
+        return true;
+    }
+    let s_toks: HashSet<String> = significant_tokens(seed).into_iter().collect();
+    let c_toks: HashSet<String> = significant_tokens(candidate).into_iter().collect();
+    !s_toks.is_empty() && s_toks == c_toks
+}
+
+fn is_reissue_or_compilation(album: &str, title: &str) -> bool {
+    let combined = format!("{} {}", album, title).to_ascii_lowercase();
+    for kw in [
+        "remaster",
+        "best of",
+        "greatest",
+        "anthology",
+        "collection",
+        "deluxe",
+        "anniversary",
+        "expanded",
+        "golden best",
+        "expressions",
+        "essential",
+        "complete",
+        "edition",
+        "singles",
+        "archive",
+        "reissue",
+        "live",
+    ] {
+        if combined.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Hard-enforces channel release year and BPM bounds so out-of-era tracks (e.g. 2024 trap on
+/// 1986–1999 indie, or 2015 pop on 1972–1994 City Pop) are rejected instead of slipping through.
+/// Allows verified seed-graph compilation/remaster reissues (e.g. a 2008 Best Of for an 80s artist).
+pub fn candidate_passes_strict_bounds(
+    year: Option<u16>,
+    bpm: Option<u16>,
+    album: &str,
+    title: &str,
+    spec: &MusicVideoChannelSpec,
+    from_seed_graph: bool,
+) -> bool {
+    if let Some(y) = year {
+        if let Some(lo) = spec.year_min {
+            if y < lo.saturating_sub(2) {
+                return false;
+            }
+        }
+        if let Some(hi) = spec.year_max {
+            let grace = if from_seed_graph { 3 } else { 2 };
+            if y > hi.saturating_add(grace) {
+                let reissue_ok = from_seed_graph && is_reissue_or_compilation(album, title);
+                if !reissue_ok {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(b) = bpm {
+        if spec.bpm_min.is_some() || spec.bpm_max.is_some() {
+            let lo = spec.bpm_min.unwrap_or(0).saturating_sub(8);
+            let hi = spec.bpm_max.unwrap_or(u16::MAX).saturating_add(8);
+            let in_range = |v: u16| v >= lo && v <= hi;
+            // Allow half-time / double-time BPM detection common on Deezer
+            if !(in_range(b) || in_range(b.saturating_mul(2)) || in_range(b / 2)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Scores a YouTube search result so genuine official music videos win over still-image
 /// YouTube Music Art Tracks, lyric videos, covers, reactions, shorts, and 1-hour loops.
+/// Hard-rejects (`-1000`) any video whose title/channel does not match the requested artist & song.
 pub fn score_youtube_candidate(
     cand: &YtCandidate,
     artist: &str,
     title: &str,
     expected_dur: f64,
 ) -> i32 {
-    if is_static_art_track(cand) {
+    if is_static_art_track(cand) || !youtube_matches_artist_and_title(cand, artist, title) {
         return -1000;
     }
     let t_low = cand.title.to_ascii_lowercase();
@@ -1553,7 +1767,28 @@ fn parse_year_prefix(date_str: &str) -> Option<u16> {
     (1950..=2035).contains(&y).then_some(y)
 }
 
-fn deezer_push_tracks(arr: &[serde_json::Value], out: &mut Vec<CandidateTrack>, seen: &mut HashSet<String>) {
+fn resolve_deezer_artist_id(agent: &ureq::Agent, seed: &str) -> Option<u64> {
+    let q = url_encode(seed.trim());
+    let val = get_json_value(agent, &format!("https://api.deezer.com/search/artist?q={q}&limit=8"))?;
+    let arr = val.get("data")?.as_array()?;
+    for item in arr {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if deezer_artist_name_matches(seed, name) {
+            if let Some(id) = item.get("id").and_then(|v| v.as_u64()) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn deezer_push_tracks(
+    arr: &[serde_json::Value],
+    out: &mut Vec<CandidateTrack>,
+    seen: &mut HashSet<String>,
+    from_seed_graph: bool,
+    seed_votes: usize,
+) {
     for item in arr {
         let title = item.get("title_short").or_else(|| item.get("title")).and_then(|v| v.as_str()).unwrap_or("").trim();
         let artist = item.get("artist").and_then(|a| a.get("name")).and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1588,6 +1823,8 @@ fn deezer_push_tracks(arr: &[serde_json::Value], out: &mut Vec<CandidateTrack>, 
             duration_secs: dur,
             deezer_id: id,
             artwork_url: artwork,
+            from_seed_graph,
+            seed_votes,
         });
     }
 }
@@ -1607,33 +1844,24 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
         .filter(|s| !s.is_empty())
         .collect();
 
-    // 1. Seed artists via Deezer (top tracks + related artists for organic music-video discovery!)
-    let mut related_artist_ids: Vec<u64> = Vec::new();
-    let mut seen_artist_ids: HashSet<u64> = HashSet::new();
-    for seed in seeds.iter().take(10) {
+    // 1. Verified seed artists via Deezer (top tracks + multi-seed consensus related neighbors)
+    let mut rel_votes: HashMap<u64, usize> = HashMap::new();
+    let mut seed_artist_ids: HashSet<u64> = HashSet::new();
+    for seed in seeds.iter().take(12) {
         progress(format!("Discovering tracks for {seed}…"));
-        let q = url_encode(seed);
-        if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search/artist?q={q}&limit=1")) {
-            if let Some(aid) = val
-                .get("data")
-                .and_then(|d| d.as_array())
-                .and_then(|a| a.first())
-                .and_then(|x| x.get("id"))
-                .and_then(|v| v.as_u64())
-            {
-                if seen_artist_ids.insert(aid) {
-                    if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=8")) {
-                        if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
-                            deezer_push_tracks(arr, &mut pool, &mut seen);
-                        }
+        if let Some(aid) = resolve_deezer_artist_id(&agent, seed) {
+            if seed_artist_ids.insert(aid) {
+                if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=10")) {
+                    if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                        deezer_push_tracks(arr, &mut pool, &mut seen, true, 100);
                     }
-                    if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=4")) {
-                        if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
-                            for r in arr {
-                                if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
-                                    if seen_artist_ids.insert(rid) {
-                                        related_artist_ids.push(rid);
-                                    }
+                }
+                if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=12")) {
+                    if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
+                        for r in arr {
+                            if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
+                                if !seed_artist_ids.contains(&rid) {
+                                    *rel_votes.entry(rid).or_insert(0) += 1;
                                 }
                             }
                         }
@@ -1643,26 +1871,32 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
         }
     }
 
-    // Expand through related artists so the playlist discovers era/vibe neighbors
-    for rid in related_artist_ids.into_iter().take(10) {
+    // Prioritize related artists shared by 2+ seed artists so taste stays laser-focused
+    let mut ranked_rel: Vec<(u64, usize)> = rel_votes
+        .into_iter()
+        .filter(|(rid, _)| !seed_artist_ids.contains(rid))
+        .collect();
+    ranked_rel.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (rid, votes) in ranked_rel.into_iter().take(12) {
         if pool.len() >= want * 4 {
             break;
         }
-        if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=5")) {
+        if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=6")) {
             if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
-                deezer_push_tracks(arr, &mut pool, &mut seen);
+                deezer_push_tracks(arr, &mut pool, &mut seen, true, votes);
             }
         }
     }
 
-    // 2. Genre / Vibe search via Deezer + iTunes Search API
+    // 2. Genre / Vibe keyword search ONLY when no seed artists are provided or seed discovery fell short
     let genre_q = spec.genre.trim();
-    if !genre_q.is_empty() {
+    if !genre_q.is_empty() && (seeds.is_empty() || pool.len() < want * 2) {
         progress(format!("Searching {genre_q} catalog…"));
         let enc = url_encode(genre_q);
         if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search?q={enc}&limit=50")) {
             if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
-                deezer_push_tracks(arr, &mut pool, &mut seen);
+                deezer_push_tracks(arr, &mut pool, &mut seen, false, 0);
             }
         }
         let itunes_q = match (spec.year_min, spec.year_max) {
@@ -1709,6 +1943,8 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
                         duration_secs: dur,
                         deezer_id: None,
                         artwork_url: art,
+                        from_seed_graph: false,
+                        seed_votes: 0,
                     });
                 }
             }
@@ -1742,11 +1978,18 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
         }
     }
 
-    // 4. Rank by exact BPM + Year match first, then partial matches, capping per-artist repeats
+    // 4. Hard-filter out-of-era / out-of-BPM tracks, then rank exact matches & multi-seed consensus first
+    let strict_pool: Vec<CandidateTrack> = pool
+        .iter()
+        .filter(|c| candidate_passes_strict_bounds(c.year, c.bpm, &c.album, &c.title, spec, c.from_seed_graph))
+        .cloned()
+        .collect();
+    let working_pool = if strict_pool.is_empty() { pool } else { strict_pool };
+
     let mut tier_exact: Vec<CandidateTrack> = Vec::new();
     let mut tier_partial: Vec<CandidateTrack> = Vec::new();
     let mut tier_rest: Vec<CandidateTrack> = Vec::new();
-    for c in pool {
+    for c in working_pool {
         let (y_ok, b_ok) = matches_spec_bounds(&c, spec);
         if y_ok && b_ok {
             tier_exact.push(c);
@@ -1755,6 +1998,9 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
         } else {
             tier_rest.push(c);
         }
+    }
+    for tier in [&mut tier_exact, &mut tier_partial, &mut tier_rest] {
+        tier.sort_by(|a, b| b.seed_votes.cmp(&a.seed_votes));
     }
 
     // Over-fetch ranked candidates (3x requested count) so deep album cuts without an official
@@ -2040,49 +2286,45 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
     let mut pool: Vec<CandidateTrack> = Vec::new();
     let mut seen: HashSet<String> = existing_norm.clone();
 
-    // Gather artist seeds from both the spec AND existing playlist artists so related-artist hops
-    // keep branching organically into fresh territory over time.
+    // Anchor strictly to `spec.seed_artists` so drip never plays "telephone game" drift through
+    // previously added tangent artists. Fall back to existing playlist artists ONLY when no seeds exist.
     let mut artist_seeds: Vec<String> = spec
         .seed_artists
         .split([',', '\n', ';'])
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    for t in existing_tracks {
-        let a = t.artist.trim();
-        if !a.is_empty() && !artist_seeds.iter().any(|x| x.eq_ignore_ascii_case(a)) {
-            artist_seeds.push(a.to_string());
+    let has_explicit_seeds = !artist_seeds.is_empty();
+    if !has_explicit_seeds {
+        for t in existing_tracks {
+            let a = t.artist.trim();
+            if !a.is_empty() && !artist_seeds.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                artist_seeds.push(a.to_string());
+            }
         }
     }
 
-    // 1. Pick 2 random artists -> query Deezer related artists -> pull top tracks from 3 related neighbors
+    // 1. Sample up to 6 verified seed artists -> deep catalog top tracks + multi-seed consensus neighbors
     if !artist_seeds.is_empty() {
-        let mut rel_ids: Vec<u64> = Vec::new();
-        let mut seen_aids: HashSet<u64> = HashSet::new();
-        for hop in 0..2usize {
-            let pick = ((seed.wrapping_add((hop as u64).wrapping_mul(31))) as usize) % artist_seeds.len();
-            let q = url_encode(&artist_seeds[pick]);
-            if let Some(val) = get_json_value(&agent, &format!("https://api.deezer.com/search/artist?q={q}&limit=1")) {
-                if let Some(aid) = val
-                    .get("data")
-                    .and_then(|d| d.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|x| x.get("id"))
-                    .and_then(|v| v.as_u64())
-                {
-                    if seen_aids.insert(aid) {
-                        if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=15")) {
-                            if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
-                                deezer_push_tracks(arr, &mut pool, &mut seen);
-                            }
+        let mut rel_votes: HashMap<u64, usize> = HashMap::new();
+        let mut seed_aids: HashSet<u64> = HashSet::new();
+        let sample_count = artist_seeds.len().min(6);
+        let start_idx = (seed as usize) % artist_seeds.len();
+        for hop in 0..sample_count {
+            let pick = (start_idx + hop) % artist_seeds.len();
+            if let Some(aid) = resolve_deezer_artist_id(&agent, &artist_seeds[pick]) {
+                if seed_aids.insert(aid) {
+                    if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/top?limit=25")) {
+                        if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                            deezer_push_tracks(arr, &mut pool, &mut seen, true, 100);
                         }
-                        if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=15")) {
-                            if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
-                                for r in arr {
-                                    if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
-                                        if seen_aids.insert(rid) {
-                                            rel_ids.push(rid);
-                                        }
+                    }
+                    if let Some(rel) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{aid}/related?limit=15")) {
+                        if let Some(arr) = rel.get("data").and_then(|d| d.as_array()) {
+                            for r in arr {
+                                if let Some(rid) = r.get("id").and_then(|v| v.as_u64()) {
+                                    if !seed_aids.contains(&rid) {
+                                        *rel_votes.entry(rid).or_insert(0) += 1;
                                     }
                                 }
                             }
@@ -2091,22 +2333,29 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
                 }
             }
         }
-        if !rel_ids.is_empty() {
-            let start = (seed as usize) % rel_ids.len();
-            for step in 0..rel_ids.len().min(3) {
-                let rid = rel_ids[(start + step) % rel_ids.len()];
-                if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=10")) {
-                    if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
-                        deezer_push_tracks(arr, &mut pool, &mut seen);
-                    }
+        // Rank related artists by how many of our seed artists agree on them (multi-seed consensus!)
+        let mut ranked_rel: Vec<(u64, usize, u64)> = rel_votes
+            .into_iter()
+            .filter(|(rid, _)| !seed_aids.contains(rid))
+            .map(|(rid, votes)| {
+                let tie = seed.wrapping_add(rid.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                (rid, votes, tie)
+            })
+            .collect();
+        ranked_rel.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        for (rid, votes, _) in ranked_rel.into_iter().take(4) {
+            if let Some(top) = get_json_value(&agent, &format!("https://api.deezer.com/artist/{rid}/top?limit=12")) {
+                if let Some(arr) = top.get("data").and_then(|d| d.as_array()) {
+                    deezer_push_tracks(arr, &mut pool, &mut seen, true, votes);
                 }
             }
         }
     }
 
-    // 2. Genre search at a rotating Deezer offset so deeper catalog tracks surface each drip
+    // 2. Genre keyword search ONLY when no seed artists are configured (prevents Deezer full-text
+    //    search from matching "Post" -> Post Malone or "Pop"/"City" -> unrelated mainstream pop!)
     let genre_q = spec.genre.trim();
-    if !genre_q.is_empty() {
+    if !genre_q.is_empty() && !has_explicit_seeds && pool.is_empty() {
         let offset = ((seed >> 8) % 5) * 25;
         let enc = url_encode(genre_q);
         if let Some(val) = get_json_value(
@@ -2114,7 +2363,7 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
             &format!("https://api.deezer.com/search?q={enc}&index={offset}&limit=30"),
         ) {
             if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
-                deezer_push_tracks(arr, &mut pool, &mut seen);
+                deezer_push_tracks(arr, &mut pool, &mut seen, false, 0);
             }
         }
     }
@@ -2123,23 +2372,24 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
         return Vec::new();
     }
 
-    // Shuffle fresh candidates with entropy before enriching up to 10 tracks for BPM/Year
-    let mut shuffled: Vec<(u64, CandidateTrack)> = pool
+    // Shuffle fresh candidates with entropy while favoring multi-seed consensus neighbors first
+    let mut shuffled: Vec<(bool, u64, CandidateTrack)> = pool
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
             let h = seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            (h, c)
+            let strong = c.seed_votes >= 2;
+            (strong, h, c)
         })
         .collect();
-    shuffled.sort_by_key(|(h, _)| *h);
-    let mut fresh: Vec<CandidateTrack> = shuffled.into_iter().map(|(_, c)| c).take(14).collect();
+    shuffled.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut fresh: Vec<CandidateTrack> = shuffled.into_iter().map(|(_, _, c)| c).take(16).collect();
 
     let need_detail =
         spec.bpm_min.is_some() || spec.bpm_max.is_some() || spec.year_min.is_some() || spec.year_max.is_some();
     if need_detail {
-        for c in fresh.iter_mut().take(10) {
+        for c in fresh.iter_mut().take(14) {
             let Some(did) = c.deezer_id else { continue };
             if let Some(det) = get_json_value(&agent, &format!("https://api.deezer.com/track/{did}")) {
                 if let Some(b) = det.get("bpm").and_then(|v| v.as_f64()).filter(|&b| b >= 45.0 && b <= 240.0) {
@@ -2152,18 +2402,22 @@ fn drip_discover_tracks(spec: &MusicVideoChannelSpec, existing_tracks: &[MusicVi
         }
     }
 
-    // Rank matching bounds first, then verify up to 6 via yt-dlp until we collect `want_new` real videos
+    // Hard-reject candidates that violate the channel's release year or BPM bounds!
+    fresh.retain(|c| candidate_passes_strict_bounds(c.year, c.bpm, &c.album, &c.title, spec, c.from_seed_graph));
+
+    // Rank matching bounds + multi-seed consensus first, then verify up to 8 via yt-dlp
     fresh.sort_by_key(|c| {
         let (y_ok, b_ok) = matches_spec_bounds(c, spec);
-        match (y_ok, b_ok) {
+        let tier = match (y_ok, b_ok) {
             (true, true) => 0u8,
             (true, false) | (false, true) => 1u8,
             (false, false) => 2u8,
-        }
+        };
+        (tier, !(c.seed_votes >= 2))
     });
 
     let mut found: Vec<MusicVideoTrack> = Vec::new();
-    for cand in fresh.into_iter().take(6) {
+    for cand in fresh.into_iter().take(8) {
         if found.len() >= want_new {
             break;
         }
@@ -3811,5 +4065,95 @@ mod tests {
         assert_eq!(next_t.start_secs, 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_youtube_matching_deezer_artist_verification_and_era_bounds_reject_unrelated_tracks() {
+        // 1. Random VEVO Coldplay video MUST be hard-rejected when searching for City Pop
+        let coldplay_vevo = YtCandidate {
+            id: "cp1".into(),
+            title: "Coldplay - Viva La Vida (Official Video)".into(),
+            channel: "ColdplayVEVO".into(),
+            duration_secs: Some(242.0),
+            thumbnail: "https://i.ytimg.com/vi/cp1/hqdefault.jpg".into(),
+        };
+        assert!(!youtube_matches_artist_and_title(&coldplay_vevo, "Mariya Takeuchi", "Plastic Love"));
+        assert_eq!(
+            score_youtube_candidate(&coldplay_vevo, "Mariya Takeuchi", "Plastic Love", 242.0),
+            -1000
+        );
+
+        // Random trap video MUST be rejected when searching for Slowdive
+        let trap_vevo = YtCandidate {
+            id: "tr1".into(),
+            title: "Post Malone - Rockstar ft. 21 Savage (Official Music Video)".into(),
+            channel: "PostMaloneVEVO".into(),
+            duration_secs: Some(238.0),
+            thumbnail: "https://i.ytimg.com/vi/tr1/hqdefault.jpg".into(),
+        };
+        assert_eq!(
+            score_youtube_candidate(&trap_vevo, "Slowdive", "Souvlaki Space Station", 238.0),
+            -1000
+        );
+
+        // Genuine match with remaster parenthetical & "The" prefix passes cleanly
+        let real_city_pop = YtCandidate {
+            id: "mt1".into(),
+            title: "Mariya Takeuchi - Plastic Love (Official Music Video)".into(),
+            channel: "Warner Music Japan".into(),
+            duration_secs: Some(309.0),
+            thumbnail: "https://i.ytimg.com/vi/mt1/hqdefault.jpg".into(),
+        };
+        assert!(youtube_matches_artist_and_title(
+            &real_city_pop,
+            "Mariya Takeuchi",
+            "Plastic Love (2019 Remaster)"
+        ));
+        assert!(score_youtube_candidate(&real_city_pop, "Mariya Takeuchi", "Plastic Love", 309.0) >= 80);
+
+        // 2. Deezer artist name verification blocks ambiguous/mismatched hits
+        assert!(deezer_artist_name_matches("T-SQUARE", "T Square"));
+        assert!(deezer_artist_name_matches("Pixies", "The Pixies"));
+        assert!(!deezer_artist_name_matches("Bread & ButterMasayoshi", "Bread"));
+        assert!(!deezer_artist_name_matches("Knoll", "Lil Knoll"));
+        assert!(!deezer_artist_name_matches("Post-Punk", "Post Malone"));
+
+        // 3. Strict era & BPM bounds reject out-of-era tracks while allowing seed-graph reissues
+        let mut muz_spec = MusicVideoChannelSpec::default();
+        muz_spec.year_min = Some(1986);
+        muz_spec.year_max = Some(1999);
+        muz_spec.bpm_min = Some(95);
+        muz_spec.bpm_max = Some(150);
+
+        // 2024 trap album -> rejected even if from seed graph
+        assert!(!candidate_passes_strict_bounds(
+            Some(2024),
+            Some(130),
+            "Trap House",
+            "Drip Too Hard",
+            &muz_spec,
+            true
+        ));
+        // Seed-graph 2003 remaster of a 1991 classic -> allowed!
+        assert!(candidate_passes_strict_bounds(
+            Some(2003),
+            Some(129),
+            "Loveless (Remastered)",
+            "When You Sleep",
+            &muz_spec,
+            true
+        ));
+        // Non-seed-graph 2008 compilation -> still rejected!
+        assert!(!candidate_passes_strict_bounds(
+            Some(2008),
+            Some(120),
+            "Best Of Pop",
+            "Viva La Vida",
+            &muz_spec,
+            false
+        ));
+        // Half-time BPM (70 * 2 = 140 inside 95..=150) allowed; way-out BPM (40 -> 80) rejected
+        assert!(candidate_passes_strict_bounds(Some(1994), Some(70), "Souvlaki", "Alison", &muz_spec, true));
+        assert!(!candidate_passes_strict_bounds(Some(1994), Some(40), "Slow", "Drone", &muz_spec, true));
     }
 }
