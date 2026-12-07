@@ -39,6 +39,26 @@ fn default_badge_text() -> String {
     "VTV".into()
 }
 
+pub fn default_feed_mode() -> String {
+    "shuffle".into()
+}
+
+pub fn default_refresh_mins() -> u32 {
+    30
+}
+
+fn is_default_feed_mode(s: &str) -> bool {
+    s.is_empty() || s == "shuffle"
+}
+
+fn is_default_refresh_mins(v: &u32) -> bool {
+    *v == 30
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 /// User-defined music video channel spec (saved in `music_videos.json`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MusicVideoChannelSpec {
@@ -95,6 +115,20 @@ pub struct MusicVideoChannelSpec {
     /// Optional remote Channel Pack JSON URL (for community/public channel subscriptions).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subscribe_url: String,
+    /// Feed playback mode: `"shuffle"` (unplayed-first shuffle bag, default),
+    /// `"live_24_7"` (shared wall-clock 24/7 broadcast schedule), or
+    /// `"newest_first"` (plays newly added feed tracks first in order, like an RSS feed).
+    #[serde(default = "default_feed_mode")]
+    pub feed_mode: String,
+    /// Background auto-sync interval in minutes for subscribed remote Channel Pack JSON feeds (5..=1440).
+    #[serde(default = "default_refresh_mins")]
+    pub refresh_mins: u32,
+    /// Broadcast epoch (UNIX timestamp in seconds) used as the shared t=0 anchor for `"live_24_7"` mode.
+    #[serde(default)]
+    pub epoch_unix: i64,
+    /// Cached HTTP `ETag` from the last remote Channel Pack sync (`If-None-Match` conditional GET).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_etag: String,
     /// Banned/removed track keys (`yt:<id>` or `url:...`) excluded from Rebuild, Auto-Drip, & Sync.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_ids: Vec<String>,
@@ -126,6 +160,10 @@ impl Default for MusicVideoChannelSpec {
             stinger_path: String::new(),
             stinger_urls: Vec::new(),
             subscribe_url: String::new(),
+            feed_mode: default_feed_mode(),
+            refresh_mins: default_refresh_mins(),
+            epoch_unix: 0,
+            last_etag: String::new(),
             blocked_ids: Vec::new(),
             enabled: true,
         }
@@ -327,6 +365,12 @@ pub struct ShareableChannelPack {
     pub bpm_max: Option<u16>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub playlist_url: String,
+    #[serde(default = "default_feed_mode", skip_serializing_if = "is_default_feed_mode")]
+    pub feed_mode: String,
+    #[serde(default = "default_refresh_mins", skip_serializing_if = "is_default_refresh_mins")]
+    pub refresh_mins: u32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub epoch_unix: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stingers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -383,6 +427,220 @@ fn download_url_to_file(url: &str, dest: &Path) -> Result<(), String> {
         return Err("empty download".into());
     }
     std::fs::write(dest, &bytes).map_err(|e| format!("write {} failed: {e}", dest.display()))
+}
+
+pub(crate) struct AppliedChannelPack {
+    pub spec: MusicVideoChannelSpec,
+    pub added_count: usize,
+    pub total_count: usize,
+    pub stinger_count: usize,
+    pub changed: bool,
+}
+
+fn normalize_feed_mode(raw: &str) -> String {
+    match raw.trim() {
+        "live_24_7" => "live_24_7".into(),
+        "newest_first" => "newest_first".into(),
+        _ => "shuffle".into(),
+    }
+}
+
+/// Applies a parsed `ShareableChannelPack` onto disk (caching remote stingers/badge images,
+/// preserving local `blocked_ids` & user toggles, saving `.m3u`, and detecting whether anything
+/// actually changed so silent background RSS syncs skip redundant reloads).
+pub(crate) fn apply_channel_pack_to_disk(
+    pack: ShareableChannelPack,
+    raw_source: &str,
+    is_http: bool,
+    prev: Option<&MusicVideoChannelSpec>,
+    etag: String,
+    on_progress: Option<&dyn Fn(String)>,
+) -> Result<AppliedChannelPack, String> {
+    let slug = prev
+        .map(|p| p.id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| slugify(&pack.name));
+
+    // Merge pack blocklist with any local bans the user already made
+    let mut blocked: Vec<String> = prev.map(|p| p.blocked_ids.clone()).unwrap_or_default();
+    for b in &pack.blocked_ids {
+        if !blocked.iter().any(|x| x == b) {
+            blocked.push(b.clone());
+        }
+    }
+
+    // Download & cache any remote stinger/bumper clips into ~/.config/victr/bumpers/<slug>/
+    let mut stinger_path = prev.map(|p| p.stinger_path.clone()).unwrap_or_default();
+    let mut cached_stingers = 0usize;
+    if !pack.stingers.is_empty() {
+        if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
+            let _ = std::fs::create_dir_all(&bdir);
+            for (idx, st_url) in pack.stingers.iter().enumerate() {
+                let u = st_url.trim();
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    continue;
+                }
+                if let Some(cb) = on_progress {
+                    cb(format!(
+                        "Caching stinger {}/{} for {}…",
+                        idx + 1,
+                        pack.stingers.len(),
+                        pack.name
+                    ));
+                }
+                let ext = u
+                    .split('?')
+                    .next()
+                    .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                    .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mkv" | "mov"))
+                    .unwrap_or("mp4");
+                let dest = bdir.join(format!("stinger_{:02}.{ext}", idx + 1));
+                if download_url_to_file(u, &dest).is_ok() {
+                    cached_stingers += 1;
+                }
+            }
+            if cached_stingers > 0 {
+                stinger_path = bdir.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    // Cache remote badge image locally if provided as HTTP(S) URL
+    let mut badge_image = pack.badge_image.clone();
+    if badge_image.starts_with("http://") || badge_image.starts_with("https://") {
+        if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
+            let ext = badge_image
+                .split('?')
+                .next()
+                .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
+                .unwrap_or("png");
+            let dest = bdir.join(format!("badge.{ext}"));
+            if download_url_to_file(&badge_image, &dest).is_ok() {
+                badge_image = dest.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    let feed_mode = normalize_feed_mode(&pack.feed_mode);
+    let refresh_mins = if pack.refresh_mins == 0 {
+        default_refresh_mins()
+    } else {
+        pack.refresh_mins.clamp(5, 1440)
+    };
+
+    let mut spec = MusicVideoChannelSpec {
+        id: slug.clone(),
+        name: pack.name.clone(),
+        callsign: if pack.callsign.trim().is_empty() {
+            make_callsign(&pack.name)
+        } else {
+            pack.callsign.clone()
+        },
+        genre: pack.genre.clone(),
+        seed_artists: pack.seed_artists.clone(),
+        year_min: pack.year_min,
+        year_max: pack.year_max,
+        bpm_min: pack.bpm_min,
+        bpm_max: pack.bpm_max,
+        track_count: pack.tracks.len().clamp(10, 100),
+        playlist_url: pack.playlist_url.clone(),
+        m3u_path: prev.map(|p| p.m3u_path.clone()).unwrap_or_default(),
+        live_clock: false,
+        drop_in_mid_song: prev.map(|p| p.drop_in_mid_song).unwrap_or(false),
+        auto_drip: prev.map(|p| p.auto_drip).unwrap_or(true),
+        show_chyron: prev.map(|p| p.show_chyron).unwrap_or(true),
+        badge_text: pack.badge_text.clone(),
+        badge_image,
+        stinger_path,
+        stinger_urls: pack.stingers.clone(),
+        subscribe_url: if is_http {
+            raw_source.to_string()
+        } else {
+            prev.map(|p| p.subscribe_url.clone()).unwrap_or_default()
+        },
+        feed_mode,
+        refresh_mins,
+        epoch_unix: pack.epoch_unix,
+        last_etag: if etag.is_empty() {
+            prev.map(|p| p.last_etag.clone()).unwrap_or_default()
+        } else {
+            etag
+        },
+        blocked_ids: blocked.clone(),
+        enabled: prev.map(|p| p.enabled).unwrap_or(true),
+    };
+    spec.ensure_id_and_path();
+
+    let prev_tracks: Vec<MusicVideoTrack> = prev
+        .and_then(|p| p.resolved_m3u_path())
+        .and_then(|p| load_m3u_file(&p).ok())
+        .unwrap_or_default();
+    let prev_keys: Vec<String> = prev_tracks
+        .iter()
+        .map(|t| track_history_key(&t.youtube_url))
+        .collect();
+    let prev_key_set: HashSet<String> = prev_keys.iter().cloned().collect();
+
+    let blocked_set: HashSet<String> = blocked.iter().cloned().collect();
+    let mut seen_new: HashSet<String> = HashSet::new();
+    let clean_tracks: Vec<MusicVideoTrack> = pack
+        .tracks
+        .into_iter()
+        .filter(|t| {
+            if t.youtube_url.trim().is_empty() {
+                return false;
+            }
+            let k = track_history_key(&t.youtube_url);
+            !blocked_set.contains(&k) && seen_new.insert(k)
+        })
+        .collect();
+
+    let final_tracks = if !clean_tracks.is_empty() {
+        if let Some(m3u_p) = spec.resolved_m3u_path() {
+            save_m3u_file(&m3u_p, &spec, &clean_tracks)?;
+            spec.m3u_path = m3u_p.to_string_lossy().to_string();
+        }
+        clean_tracks
+    } else {
+        // Pack references a YouTube playlist URL or discovery specs without inline tracks -> build now!
+        let noop = |_m: String| {};
+        let prog_cb: &dyn Fn(String) = on_progress.unwrap_or(&noop);
+        let (m3u_p, built_tracks) = build_playlist_from_spec(&spec, prog_cb)?;
+        spec.m3u_path = m3u_p.to_string_lossy().to_string();
+        built_tracks
+    };
+
+    let new_keys: Vec<String> = final_tracks
+        .iter()
+        .map(|t| track_history_key(&t.youtube_url))
+        .collect();
+    let added_count = new_keys
+        .iter()
+        .filter(|k| !prev_key_set.contains(*k))
+        .count();
+
+    let meta_changed = prev.map_or(true, |p| {
+        p.name != spec.name
+            || p.callsign != spec.callsign
+            || p.badge_text != spec.badge_text
+            || p.badge_image != spec.badge_image
+            || p.stinger_urls != spec.stinger_urls
+            || p.feed_mode != spec.feed_mode
+            || p.refresh_mins != spec.refresh_mins
+            || p.epoch_unix != spec.epoch_unix
+            || p.playlist_url != spec.playlist_url
+            || p.blocked_ids != spec.blocked_ids
+    });
+    let changed = meta_changed || new_keys != prev_keys;
+
+    Ok(AppliedChannelPack {
+        spec,
+        added_count,
+        total_count: final_tracks.len(),
+        stinger_count: cached_stingers,
+        changed,
+    })
 }
 
 impl MusicVideoTrack {
@@ -580,6 +838,90 @@ pub fn pick_lively_index(
 
     let pick_i = (rng_seed as usize) % final_pool.len();
     Some(final_pool[pick_i])
+}
+
+/// Deterministic 24/7 shared broadcast clock for `feed_mode == "live_24_7"`.
+/// Maps `(now_unix - epoch_unix) mod total_playlist_duration` to `(track_index, seek_offset_secs)`
+/// so every subscriber tuning into the same channel JSON lands on the exact same video at the exact same second.
+pub fn resolve_live_24_7_position(
+    items: &[MediaItem],
+    epoch_unix: i64,
+    now_unix: i64,
+) -> Option<(usize, f64)> {
+    if items.is_empty() {
+        return None;
+    }
+    let total: f64 = items.iter().map(|i| i.runtime_secs.max(30.0)).sum();
+    if total <= 0.0 {
+        return Some((0, 0.0));
+    }
+    let elapsed = (now_unix.saturating_sub(epoch_unix)) as f64;
+    let mut pos = elapsed.rem_euclid(total);
+    for (idx, item) in items.iter().enumerate() {
+        let dur = item.runtime_secs.max(30.0);
+        if pos < dur || idx + 1 == items.len() {
+            let clamped = pos.max(0.0).min((dur - 1.0).max(0.0));
+            return Some((idx, clamped));
+        }
+        pos -= dur;
+    }
+    Some((0, 0.0))
+}
+
+/// RSS-style `"newest_first"` selector: plays unplayed tracks strictly in feed order first
+/// (so newly synced videos play immediately in order), then falls back to the oldest-played track.
+pub fn pick_newest_first_index(
+    items: &[MediaItem],
+    history: &HashMap<String, i64>,
+    current_item_id: Option<&str>,
+    recent_keys: &[String],
+    exclude_key: Option<&str>,
+) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        return Some(0);
+    }
+    let recent_set: HashSet<&str> = recent_keys.iter().map(|s| s.as_str()).collect();
+
+    // 1. First unplayed item in feed order (excluding current, PiP duplicate, & session recent)
+    for (idx, item) in items.iter().enumerate() {
+        if current_item_id == Some(item.id.as_str()) {
+            continue;
+        }
+        let key = track_history_key(&item.stream_url);
+        if exclude_key == Some(key.as_str()) && items.len() > 2 {
+            continue;
+        }
+        if !recent_set.contains(key.as_str()) && history.get(&key).copied().unwrap_or(0) == 0 {
+            return Some(idx);
+        }
+    }
+
+    // 2. Fallback: oldest-played item (preferring non-recent), breaking ties by feed order
+    let mut best: Option<(usize, bool, i64)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if current_item_id == Some(item.id.as_str()) {
+            continue;
+        }
+        let key = track_history_key(&item.stream_url);
+        if exclude_key == Some(key.as_str()) && items.len() > 2 {
+            continue;
+        }
+        let is_recent = recent_set.contains(key.as_str());
+        let lp = history.get(&key).copied().unwrap_or(0);
+        let better = match best {
+            None => true,
+            Some((best_idx, best_recent, best_lp)) => {
+                (is_recent, lp, idx) < (best_recent, best_lp, best_idx)
+            }
+        };
+        if better {
+            best = Some((idx, is_recent, lp));
+        }
+    }
+    best.map(|(i, _, _)| i).or(Some(0))
 }
 
 /// Merges freshly dripped tracks into an existing playlist, deduplicating by video ID/URL
@@ -1887,6 +2229,16 @@ pub enum MusicVideoEvent {
         track_count: usize,
         stinger_count: usize,
     },
+    FeedSynced {
+        spec: MusicVideoChannelSpec,
+        added_count: usize,
+        total_count: usize,
+        stinger_count: usize,
+    },
+    FeedUnchanged {
+        spec_id: String,
+        etag: Option<String>,
+    },
 }
 
 pub struct MusicVideoState {
@@ -1908,6 +2260,14 @@ pub struct MusicVideoState {
     last_drip_at: HashMap<String, Instant>,
     /// Active background drip-feed workers keyed by `spec_id`.
     drip_inflight: HashSet<String>,
+    /// Startup timestamp (delays initial silent RSS feed sync by a few seconds so boot stays instant).
+    started_at: Instant,
+    /// Per-channel timestamp of the last silent background RSS feed check (`spec.id` -> `Instant`).
+    last_sub_check: HashMap<String, Instant>,
+    /// Active background RSS feed sync workers keyed by `spec.id` (never touches `self.busy`).
+    sub_inflight: HashSet<String>,
+    /// `true` in unit tests / screenshot offline mode so background network polling never fires.
+    offline: bool,
     /// Pre-resolved direct CDN stream URLs (`youtube_url` -> `(direct_url, resolved_at)`) so
     /// switching to the next music video opens in ~200ms without waiting for yt-dlp.
     prefetched: HashMap<String, (String, std::time::Instant)>,
@@ -1935,6 +2295,10 @@ impl MusicVideoState {
             plays_since_drip: HashMap::new(),
             last_drip_at: HashMap::new(),
             drip_inflight: HashSet::new(),
+            started_at: Instant::now(),
+            last_sub_check: HashMap::new(),
+            sub_inflight: HashSet::new(),
+            offline: true,
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
             last_downloaded_stinger: None,
@@ -1961,6 +2325,10 @@ impl MusicVideoState {
             plays_since_drip: HashMap::new(),
             last_drip_at: HashMap::new(),
             drip_inflight: HashSet::new(),
+            started_at: Instant::now(),
+            last_sub_check: HashMap::new(),
+            sub_inflight: HashSet::new(),
+            offline: false,
             prefetched: HashMap::new(),
             prefetch_inflight: HashSet::new(),
             last_downloaded_stinger: None,
@@ -2062,8 +2430,12 @@ impl MusicVideoState {
                 overview,
                 is_favorite: false,
                 items,
-                mode: "shuffle".into(),
-                live_clock: spec.drop_in_mid_song,
+                mode: match spec.feed_mode.as_str() {
+                    "live_24_7" => "sequential".into(),
+                    "newest_first" => "newest".into(),
+                    _ => "shuffle".into(),
+                },
+                live_clock: spec.drop_in_mid_song || spec.feed_mode == "live_24_7",
                 pending_loads: false,
             },
         });
@@ -2079,6 +2451,35 @@ impl MusicVideoState {
         }
         let _ = save_config(&self.cfg);
         self.start_build(spec);
+    }
+
+    /// Updates an existing channel's metadata/feed settings (`feed_mode`, `refresh_mins`, badge,
+    /// stinger, chyron, etc.) without re-running playlist discovery or touching its `.m3u` tracks.
+    pub fn save_spec_settings(&mut self, mut spec: MusicVideoChannelSpec) -> bool {
+        spec.ensure_id_and_path();
+        spec.feed_mode = normalize_feed_mode(&spec.feed_mode);
+        spec.refresh_mins = spec.refresh_mins.clamp(5, 1440);
+        let sid = spec.id.clone();
+        if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+            if spec.m3u_path.trim().is_empty() {
+                spec.m3u_path = existing.m3u_path.clone();
+            }
+            if spec.blocked_ids.is_empty() {
+                spec.blocked_ids = existing.blocked_ids.clone();
+            }
+            if spec.last_etag.is_empty() {
+                spec.last_etag = existing.last_etag.clone();
+            }
+            *existing = spec.clone();
+            let _ = save_config(&self.cfg);
+            let source_key = format!("music_video:{sid}");
+            self.queued_next.remove(&source_key);
+            self.reload_from_disk();
+            self.status = format!("Updated settings for {} ({}).", spec.name, spec.feed_mode);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn rebuild_by_id(&mut self, id: &str) {
@@ -2124,6 +2525,7 @@ impl MusicVideoState {
 
     /// Returns `true` when the music video channel lineup changed and the host should rebuild the lineup.
     pub fn poll(&mut self) -> bool {
+        self.tick_subscriptions();
         let mut changed = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -2216,6 +2618,9 @@ impl MusicVideoState {
                     self.building_id = None;
                     let sid = spec.id.clone();
                     let name = spec.name.clone();
+                    let source_key = format!("music_video:{sid}");
+                    self.queued_next.remove(&source_key);
+                    self.last_sub_check.insert(sid.clone(), Instant::now());
                     if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
                         *existing = spec;
                     } else {
@@ -2231,14 +2636,62 @@ impl MusicVideoState {
                     self.status = format!("Imported {name} ({track_count} videos{st_note}).");
                     changed = true;
                 }
+                MusicVideoEvent::FeedSynced {
+                    spec,
+                    added_count,
+                    total_count,
+                    stinger_count,
+                } => {
+                    let sid = spec.id.clone();
+                    let name = spec.name.clone();
+                    self.sub_inflight.remove(&sid);
+                    let source_key = format!("music_video:{sid}");
+                    // Clear queued next so the very next track picks up new drops without interrupting current playback!
+                    self.queued_next.remove(&source_key);
+                    if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+                        *existing = spec;
+                    } else {
+                        self.cfg.channels.push(spec);
+                    }
+                    let _ = save_config(&self.cfg);
+                    self.reload_from_disk();
+                    let st_note = if stinger_count > 0 {
+                        format!(", {stinger_count} stinger(s)")
+                    } else {
+                        String::new()
+                    };
+                    self.status = if added_count > 0 {
+                        format!(
+                            "{name} feed synced: +{added_count} new video{} ({total_count} total{st_note}).",
+                            if added_count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!("{name} feed updated ({total_count} videos{st_note}).")
+                    };
+                    changed = true;
+                }
+                MusicVideoEvent::FeedUnchanged { spec_id, etag } => {
+                    self.sub_inflight.remove(&spec_id);
+                    if let Some(new_etag) = etag.filter(|s| !s.is_empty()) {
+                        if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
+                            if existing.last_etag != new_etag {
+                                existing.last_etag = new_etag;
+                                let _ = save_config(&self.cfg);
+                            }
+                        }
+                    }
+                }
             }
         }
         changed
     }
 
-    /// Peeks (or randomly chooses and queues) the next lively track for a music video channel without
-    /// consuming it — used by the 5s-ahead CDN URL pre-fetcher so the exact upcoming shuffled
-    /// video is pre-buffered before the cut.
+    /// Peeks (or chooses and queues) the next track for a music video channel without consuming it —
+    /// used by the 5s-ahead CDN URL pre-fetcher so the exact upcoming video is pre-buffered before the cut.
+    /// Honors `spec.feed_mode`:
+    /// - `"live_24_7"`: deterministic shared wall-clock broadcast schedule on tune-in, sequential advance on EOF
+    /// - `"newest_first"`: RSS-style unplayed items in feed order first, then oldest-played
+    /// - `"shuffle"` (default): lively unplayed-first shuffle bag avoiding same-artist back-to-back
     pub fn peek_or_queue_next(
         &mut self,
         ch: &Channel,
@@ -2250,6 +2703,42 @@ impl MusicVideoState {
             return None;
         }
         let ex_key = exclude_url.map(track_history_key);
+        let (feed_mode, epoch_unix) = self
+            .cfg
+            .channels
+            .iter()
+            .find(|s| format!("music_video:{}", s.id) == ch.source_key)
+            .map(|s| (s.feed_mode.clone(), s.epoch_unix))
+            .unwrap_or_else(|| (default_feed_mode(), 0));
+
+        if feed_mode == "live_24_7" {
+            if current_item_id.is_none() {
+                let now_unix = chrono::Utc::now().timestamp();
+                let (idx, offset) = resolve_live_24_7_position(items, epoch_unix, now_unix)?;
+                let mut target = ch.tune_specific_item(&items[idx], false);
+                target.start_secs = offset;
+                target.is_live_clock = true;
+                return Some(target);
+            }
+            if let Some(queued_id) = self.queued_next.get(&ch.source_key) {
+                if current_item_id != Some(queued_id.as_str()) {
+                    if let Some(item) = items.iter().find(|i| i.id == *queued_id) {
+                        return Some(ch.tune_specific_item(item, true));
+                    }
+                }
+            }
+            let cur_idx = items
+                .iter()
+                .position(|i| current_item_id == Some(i.id.as_str()));
+            let mut next_idx = cur_idx.map(|i| (i + 1) % items.len()).unwrap_or(0);
+            if items.len() > 2 && ex_key.as_deref() == Some(track_history_key(&items[next_idx].stream_url).as_str()) {
+                next_idx = (next_idx + 1) % items.len();
+            }
+            let item = &items[next_idx];
+            self.queued_next.insert(ch.source_key.clone(), item.id.clone());
+            return Some(ch.tune_specific_item(item, true));
+        }
+
         if let Some(queued_id) = self.queued_next.get(&ch.source_key) {
             if current_item_id != Some(queued_id.as_str()) {
                 if let Some(item) = items.iter().find(|i| i.id == *queued_id) {
@@ -2265,21 +2754,31 @@ impl MusicVideoState {
             .get(&ch.source_key)
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-        let idx = pick_lively_index(
-            items,
-            &self.track_meta,
-            &self.history.last_played,
-            current_item_id,
-            &recent,
-            ex_key.as_deref(),
-            next_entropy_u64(),
-        )?;
+        let idx = if feed_mode == "newest_first" {
+            pick_newest_first_index(
+                items,
+                &self.history.last_played,
+                current_item_id,
+                &recent,
+                ex_key.as_deref(),
+            )?
+        } else {
+            pick_lively_index(
+                items,
+                &self.track_meta,
+                &self.history.last_played,
+                current_item_id,
+                &recent,
+                ex_key.as_deref(),
+                next_entropy_u64(),
+            )?
+        };
         let item = &items[idx];
         self.queued_next.insert(ch.source_key.clone(), item.id.clone());
         Some(ch.tune_specific_item(item, true))
     }
 
-    /// Consumes the queued next lively track for a music video channel (for tune-in, auto-advance, or
+    /// Consumes the queued next track for a music video channel (for tune-in, auto-advance, or
     /// `NEXT VIDEO`), recording it in the session anti-repeat buffer.
     pub fn take_next_target(
         &mut self,
@@ -2287,18 +2786,20 @@ impl MusicVideoState {
         current_item_id: Option<&str>,
         exclude_url: Option<&str>,
     ) -> Option<TuneTarget> {
+        let spec_opt = self
+            .cfg
+            .channels
+            .iter()
+            .find(|s| format!("music_video:{}", s.id) == ch.source_key);
+        let is_live_24_7 = spec_opt.is_some_and(|s| s.feed_mode == "live_24_7");
         let spec_drop_in = current_item_id.is_none()
-            && self
-                .cfg
-                .channels
-                .iter()
-                .find(|s| format!("music_video:{}", s.id) == ch.source_key)
-                .is_some_and(|s| s.drop_in_mid_song);
+            && !is_live_24_7
+            && spec_opt.is_some_and(|s| s.drop_in_mid_song);
 
         let mut target = self.peek_or_queue_next(ch, current_item_id, exclude_url)?;
         self.queued_next.remove(&ch.source_key);
 
-        // If the user explicitly enabled "Drop in mid-song" on this channel, start tune-in
+        // If the user explicitly enabled "Drop in mid-song" on a non-live-24/7 channel, start tune-in
         // slightly into the track (15%–55%) for that authentic channel-surf vibe.
         if spec_drop_in && target.item.runtime_secs > 45.0 {
             let frac = 0.15 + ((next_entropy_u64() % 40) as f64 / 100.0);
@@ -2476,6 +2977,13 @@ impl MusicVideoState {
             bpm_min: spec.bpm_min,
             bpm_max: spec.bpm_max,
             playlist_url: spec.playlist_url.clone(),
+            feed_mode: if spec.feed_mode.trim().is_empty() {
+                default_feed_mode()
+            } else {
+                spec.feed_mode.clone()
+            },
+            refresh_mins: spec.refresh_mins.clamp(5, 1440),
+            epoch_unix: spec.epoch_unix,
             stingers,
             blocked_ids: spec.blocked_ids.clone(),
             tracks,
@@ -2499,16 +3007,23 @@ impl MusicVideoState {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let is_http = raw.starts_with("http://") || raw.starts_with("https://");
-            let json_text = if is_http {
+            let (json_text, etag) = if is_http {
                 let agent = make_agent();
-                match agent.get(&raw).call() {
-                    Ok(r) => match r.into_string() {
-                        Ok(t) => t,
-                        Err(e) => {
-                            let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't read pack: {e}")));
-                            return;
+                match agent
+                    .get(&raw)
+                    .set("User-Agent", "ViCTR/0.5 (CRT Feed Subscribe)")
+                    .call()
+                {
+                    Ok(r) => {
+                        let et = r.header("etag").unwrap_or("").to_string();
+                        match r.into_string() {
+                            Ok(t) => (t, et),
+                            Err(e) => {
+                                let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't read pack: {e}")));
+                                return;
+                            }
                         }
-                    },
+                    }
                     Err(e) => {
                         let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't fetch pack: {e}")));
                         return;
@@ -2516,7 +3031,7 @@ impl MusicVideoState {
                 }
             } else {
                 match std::fs::read_to_string(&raw) {
-                    Ok(t) => t,
+                    Ok(t) => (t, String::new()),
                     Err(e) => {
                         let _ = tx.send(MusicVideoEvent::Failed(format!("Couldn't read pack file: {e}")));
                         return;
@@ -2532,135 +3047,130 @@ impl MusicVideoState {
                 }
             };
             let slug = slugify(&pack.name);
-            let prev = existing_channels.iter().find(|c| c.id == slug);
-
-            // Merge pack blocklist with any local bans the user already made
-            let mut blocked: Vec<String> = prev.map(|p| p.blocked_ids.clone()).unwrap_or_default();
-            for b in &pack.blocked_ids {
-                if !blocked.iter().any(|x| x == b) {
-                    blocked.push(b.clone());
-                }
-            }
-
-            // Download & cache any remote stinger/bumper clips into ~/.config/victr/bumpers/<slug>/
-            let mut stinger_path = prev.map(|p| p.stinger_path.clone()).unwrap_or_default();
-            let mut cached_stingers = 0usize;
-            if !pack.stingers.is_empty() {
-                if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
-                    let _ = std::fs::create_dir_all(&bdir);
-                    for (idx, st_url) in pack.stingers.iter().enumerate() {
-                        let u = st_url.trim();
-                        if !(u.starts_with("http://") || u.starts_with("https://")) {
-                            continue;
-                        }
-                        let _ = tx.send(MusicVideoEvent::Progress(format!(
-                            "Caching stinger {}/{} for {}…",
-                            idx + 1,
-                            pack.stingers.len(),
-                            pack.name
-                        )));
-                        let ext = u
-                            .split('?')
-                            .next()
-                            .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                            .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "webm" | "mkv" | "mov"))
-                            .unwrap_or("mp4");
-                        let dest = bdir.join(format!("stinger_{:02}.{ext}", idx + 1));
-                        if download_url_to_file(u, &dest).is_ok() {
-                            cached_stingers += 1;
-                        }
-                    }
-                    if cached_stingers > 0 {
-                        stinger_path = bdir.to_string_lossy().to_string();
-                    }
-                }
-            }
-
-            // Cache remote badge image locally if provided as HTTP(S) URL
-            let mut badge_image = pack.badge_image.clone();
-            if badge_image.starts_with("http://") || badge_image.starts_with("https://") {
-                if let Some(bdir) = bumpers_dir().map(|d| d.join(&slug)) {
-                    let ext = badge_image
-                        .split('?')
-                        .next()
-                        .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
-                        .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
-                        .unwrap_or("png");
-                    let dest = bdir.join(format!("badge.{ext}"));
-                    if download_url_to_file(&badge_image, &dest).is_ok() {
-                        badge_image = dest.to_string_lossy().to_string();
-                    }
-                }
-            }
-
-            let mut spec = MusicVideoChannelSpec {
-                id: slug.clone(),
-                name: pack.name.clone(),
-                callsign: if pack.callsign.trim().is_empty() {
-                    make_callsign(&pack.name)
-                } else {
-                    pack.callsign.clone()
-                },
-                genre: pack.genre.clone(),
-                seed_artists: pack.seed_artists.clone(),
-                year_min: pack.year_min,
-                year_max: pack.year_max,
-                bpm_min: pack.bpm_min,
-                bpm_max: pack.bpm_max,
-                track_count: pack.tracks.len().clamp(10, 100),
-                playlist_url: pack.playlist_url.clone(),
-                m3u_path: prev.map(|p| p.m3u_path.clone()).unwrap_or_default(),
-                live_clock: false,
-                drop_in_mid_song: prev.map(|p| p.drop_in_mid_song).unwrap_or(false),
-                auto_drip: prev.map(|p| p.auto_drip).unwrap_or(true),
-                show_chyron: prev.map(|p| p.show_chyron).unwrap_or(true),
-                badge_text: pack.badge_text.clone(),
-                badge_image,
-                stinger_path,
-                stinger_urls: pack.stingers.clone(),
-                subscribe_url: if is_http { raw.clone() } else { String::new() },
-                blocked_ids: blocked.clone(),
-                enabled: true,
-            };
-            spec.ensure_id_and_path();
-
-            let blocked_set: HashSet<String> = blocked.iter().cloned().collect();
-            let clean_tracks: Vec<MusicVideoTrack> = pack
-                .tracks
-                .into_iter()
-                .filter(|t| !t.youtube_url.trim().is_empty() && !blocked_set.contains(&track_history_key(&t.youtube_url)))
-                .collect();
-
-            if !clean_tracks.is_empty() {
-                if let Some(m3u_p) = spec.resolved_m3u_path() {
-                    if let Err(e) = save_m3u_file(&m3u_p, &spec, &clean_tracks) {
-                        let _ = tx.send(MusicVideoEvent::Failed(e));
-                        return;
-                    }
-                    spec.m3u_path = m3u_p.to_string_lossy().to_string();
-                }
-                let _ = tx.send(MusicVideoEvent::PackImported {
-                    spec,
-                    track_count: clean_tracks.len(),
-                    stinger_count: cached_stingers,
-                });
-            } else {
-                // Pack references a YouTube playlist URL or discovery specs without inline tracks -> build now!
-                let tx_prog = tx.clone();
-                match build_playlist_from_spec(&spec, &move |m| {
+            let prev = existing_channels
+                .iter()
+                .find(|c| c.id == slug || (is_http && c.subscribe_url == raw));
+            let tx_prog = tx.clone();
+            match apply_channel_pack_to_disk(
+                pack,
+                &raw,
+                is_http,
+                prev,
+                etag,
+                Some(&move |m| {
                     let _ = tx_prog.send(MusicVideoEvent::Progress(m));
-                }) {
-                    Ok((m3u_p, built_tracks)) => {
-                        spec.m3u_path = m3u_p.to_string_lossy().to_string();
-                        let _ = tx.send(MusicVideoEvent::PackImported {
-                            spec,
-                            track_count: built_tracks.len(),
-                            stinger_count: cached_stingers,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(MusicVideoEvent::Failed(e));
-                    }
+                }),
+            ) {
+                Ok(applied) => {
+                    let _ = tx.send(MusicVideoEvent::PackImported {
+                        spec: applied.spec,
+                        track_count: applied.total_count,
+                        stinger_count: applied.stinger_count,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(MusicVideoEvent::Failed(e));
+                }
+            }
+        });
+    }
+
+    /// Periodically polls subscribed HTTP(S) Channel Pack JSON feeds in the background (RSS-style)
+    /// using `If-None-Match` (`ETag`) conditional GETs without touching `self.busy` or interrupting
+    /// the currently playing music video.
+    fn tick_subscriptions(&mut self) {
+        if self.offline || self.started_at.elapsed() < std::time::Duration::from_secs(4) {
+            return;
+        }
+        let due: Vec<MusicVideoChannelSpec> = self
+            .cfg
+            .channels
+            .iter()
+            .filter(|s| {
+                let u = s.subscribe_url.trim();
+                if !s.enabled || !(u.starts_with("http://") || u.starts_with("https://")) {
+                    return false;
+                }
+                if self.sub_inflight.contains(&s.id) {
+                    return false;
+                }
+                let interval = std::time::Duration::from_secs((s.refresh_mins.clamp(5, 1440) as u64) * 60);
+                self.last_sub_check
+                    .get(&s.id)
+                    .map(|t| t.elapsed() >= interval)
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+
+        for spec in due {
+            self.sub_inflight.insert(spec.id.clone());
+            self.last_sub_check.insert(spec.id.clone(), Instant::now());
+            self.spawn_feed_sync_worker(spec);
+        }
+    }
+
+    /// Spawns a quiet background HTTP feed sync for one subscribed channel.
+    pub fn spawn_feed_sync_worker(&mut self, spec: MusicVideoChannelSpec) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let sid = spec.id.clone();
+            let url = spec.subscribe_url.trim().to_string();
+            let agent = make_agent();
+            let mut req = agent
+                .get(&url)
+                .set("User-Agent", "ViCTR/0.5 (CRT 24/7 Feed Sync)");
+            if !spec.last_etag.trim().is_empty() {
+                req = req.set("If-None-Match", spec.last_etag.trim());
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                        spec_id: sid,
+                        etag: None,
+                    });
+                    return;
+                }
+            };
+            if resp.status() == 304 {
+                let etag = resp.header("etag").map(|s| s.to_string());
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag,
+                });
+                return;
+            }
+            let new_etag = resp.header("etag").unwrap_or("").to_string();
+            let Ok(json_text) = resp.into_string() else {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                });
+                return;
+            };
+            let Ok(pack) = serde_json::from_str::<ShareableChannelPack>(&json_text) else {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                });
+                return;
+            };
+
+            match apply_channel_pack_to_disk(pack, &url, true, Some(&spec), new_etag.clone(), None) {
+                Ok(applied) if applied.changed => {
+                    let _ = tx.send(MusicVideoEvent::FeedSynced {
+                        spec: applied.spec,
+                        added_count: applied.added_count,
+                        total_count: applied.total_count,
+                        stinger_count: applied.stinger_count,
+                    });
+                }
+                _ => {
+                    let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                        spec_id: sid,
+                        etag: (!new_etag.is_empty()).then_some(new_etag),
+                    });
                 }
             }
         });
@@ -3132,6 +3642,9 @@ mod tests {
             bpm_min: None,
             bpm_max: None,
             playlist_url: "https://www.youtube.com/playlist?list=PLTEST".into(),
+            feed_mode: "live_24_7".into(),
+            refresh_mins: 15,
+            epoch_unix: 1_700_000_000,
             stingers: vec!["https://example.com/bump1.mp4".into()],
             blocked_ids: vec!["yt:badvideo123".into()],
             tracks: tracks[..2].to_vec(),
@@ -3139,6 +3652,9 @@ mod tests {
         let json = serde_json::to_string_pretty(&pack).unwrap();
         let parsed: ShareableChannelPack = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.name, "Curated 90s");
+        assert_eq!(parsed.feed_mode, "live_24_7");
+        assert_eq!(parsed.refresh_mins, 15);
+        assert_eq!(parsed.epoch_unix, 1_700_000_000);
         assert_eq!(parsed.stingers.len(), 1);
         assert_eq!(parsed.blocked_ids, vec!["yt:badvideo123"]);
         assert_eq!(parsed.tracks.len(), 2);
@@ -3164,6 +3680,136 @@ mod tests {
         assert!(removed.contains("Artist 1"));
         assert_eq!(st.channels[0].items().len(), 2);
         assert!(st.cfg.channels[0].blocked_ids.contains(&"yt:vid00000001".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_24_7_clock_newest_first_and_feed_sync_hot_swap_work() {
+        let mk_item = |id: &str, dur: f64, url: &str| MediaItem {
+            id: id.into(),
+            title: format!("Track {id}"),
+            season: None,
+            episode: None,
+            overview: String::new(),
+            runtime_secs: dur,
+            played: false,
+            resume_secs: 0.0,
+            artwork_id: String::new(),
+            stream_url: url.into(),
+        };
+        let items = vec![
+            mk_item("t0", 200.0, "https://www.youtube.com/watch?v=vid00000000"),
+            mk_item("t1", 300.0, "https://www.youtube.com/watch?v=vid00000001"),
+            mk_item("t2", 100.0, "https://www.youtube.com/watch?v=vid00000002"),
+        ];
+        // Total = 600s. At epoch + 250s -> item 1 at 50.0s.
+        assert_eq!(resolve_live_24_7_position(&items, 1000, 1250), Some((1, 50.0)));
+        // Full cycle wrap: epoch + 600 + 520 = 2120 -> item 2 at 20.0s.
+        assert_eq!(resolve_live_24_7_position(&items, 1000, 2120), Some((2, 20.0)));
+        // Before epoch wraps cleanly via rem_euclid: -10s mod 600 = 590s -> item 2 at 90.0s.
+        assert_eq!(resolve_live_24_7_position(&items, 1000, 990), Some((2, 90.0)));
+
+        // Newest-first picks unplayed tracks strictly in feed order first, then oldest-played.
+        let mut hist = HashMap::new();
+        hist.insert("yt:vid00000001".into(), 500);
+        hist.insert("yt:vid00000002".into(), 200);
+        // t0 is newly added & unplayed -> must be chosen immediately over t1/t2
+        assert_eq!(pick_newest_first_index(&items, &hist, Some("t1"), &[], None), Some(0));
+        // Once all are played, pick oldest-played (t2=200 over t0=900)
+        hist.insert("yt:vid00000000".into(), 900);
+        assert_eq!(pick_newest_first_index(&items, &hist, Some("t1"), &[], None), Some(2));
+
+        // Feed sync hot-swap via apply_channel_pack_to_disk preserves local bans & detects changes
+        let dir = std::env::temp_dir().join(format!("victr_feed_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m3u_p = dir.join("rss247.m3u");
+
+        let mk_track = |idx: usize, dur: f64| MusicVideoTrack {
+            artist: format!("Band {idx}"),
+            title: format!("Drop {idx}"),
+            album: String::new(),
+            year: Some(1995),
+            bpm: Some(118),
+            duration_secs: dur,
+            youtube_url: format!("https://www.youtube.com/watch?v=rss{:08}", idx),
+            thumbnail_url: String::new(),
+        };
+
+        let mut base_spec = MusicVideoChannelSpec::default();
+        base_spec.id = "rss247".into();
+        base_spec.name = "24/7 Feed".into();
+        base_spec.m3u_path = m3u_p.to_string_lossy().to_string();
+        base_spec.feed_mode = "live_24_7".into();
+        base_spec.refresh_mins = 10;
+        base_spec.epoch_unix = 1_700_000_000;
+        base_spec.blocked_ids = vec!["yt:rss00000002".into()];
+        save_m3u_file(&m3u_p, &base_spec, &[mk_track(0, 200.0), mk_track(1, 240.0)]).unwrap();
+
+        let pack_v1 = ShareableChannelPack {
+            schema: default_pack_schema(),
+            name: "24/7 Feed".into(),
+            callsign: base_spec.callsign.clone(),
+            badge_text: base_spec.badge_text.clone(),
+            badge_image: String::new(),
+            genre: base_spec.genre.clone(),
+            seed_artists: base_spec.seed_artists.clone(),
+            year_min: base_spec.year_min,
+            year_max: base_spec.year_max,
+            bpm_min: base_spec.bpm_min,
+            bpm_max: base_spec.bpm_max,
+            playlist_url: String::new(),
+            feed_mode: "live_24_7".into(),
+            refresh_mins: 10,
+            epoch_unix: 1_700_000_000,
+            stingers: Vec::new(),
+            blocked_ids: Vec::new(),
+            tracks: vec![mk_track(0, 200.0), mk_track(1, 240.0), mk_track(2, 180.0)],
+        };
+        // Track 2 is locally banned -> identical effective tracklist => changed == false!
+        let applied1 = apply_channel_pack_to_disk(
+            pack_v1.clone(),
+            "https://example.com/feed.json",
+            true,
+            Some(&base_spec),
+            "\"etag-1\"".into(),
+            None,
+        )
+        .unwrap();
+        assert!(!applied1.changed);
+        assert_eq!(applied1.total_count, 2);
+        assert_eq!(applied1.added_count, 0);
+        assert!(applied1.spec.blocked_ids.contains(&"yt:rss00000002".to_string()));
+
+        // Now feed adds track 3 -> changed == true, added_count == 1, local ban still enforced!
+        let mut pack_v2 = pack_v1;
+        pack_v2.tracks.push(mk_track(3, 210.0));
+        let applied2 = apply_channel_pack_to_disk(
+            pack_v2,
+            "https://example.com/feed.json",
+            true,
+            Some(&applied1.spec),
+            "\"etag-2\"".into(),
+            None,
+        )
+        .unwrap();
+        assert!(applied2.changed);
+        assert_eq!(applied2.added_count, 1);
+        assert_eq!(applied2.total_count, 3);
+        assert_eq!(applied2.spec.last_etag, "\"etag-2\"");
+
+        // Verify live_24_7 tune-in + sequential next advance on MusicVideoState
+        let mut st = MusicVideoState::new_offline();
+        st.cfg.channels.push(applied2.spec);
+        st.reload_from_disk();
+        let ch = st.channels[0].clone();
+        let tune_in = st.take_next_target(&ch, None, None).unwrap();
+        assert!(tune_in.is_live_clock);
+        let cur_idx = ch.items().iter().position(|i| i.id == tune_in.item.id).unwrap();
+        let next_t = st.take_next_target(&ch, Some(&tune_in.item.id), None).unwrap();
+        assert_eq!(next_t.item.id, ch.items()[(cur_idx + 1) % ch.items().len()].id);
+        assert_eq!(next_t.start_secs, 0.0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

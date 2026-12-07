@@ -6264,12 +6264,69 @@ impl CrtApp {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Feed Mode").small().weak());
+                            let feed_label = match self.music_video_draft.feed_mode.as_str() {
+                                "live_24_7" => "Live 24/7 Clock",
+                                "newest_first" => "Newest First (RSS)",
+                                _ => "Shuffle (Unplayed First)",
+                            };
+                            egui::ComboBox::from_id_salt("mv_feed_mode_combo")
+                                .selected_text(feed_label)
+                                .width(155.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.music_video_draft.feed_mode,
+                                        "shuffle".to_string(),
+                                        "Shuffle (Unplayed First)",
+                                    )
+                                    .on_hover_text("Lively shuffle bag that prioritizes unplayed songs & avoids back-to-back artists");
+                                    ui.selectable_value(
+                                        &mut self.music_video_draft.feed_mode,
+                                        "live_24_7".to_string(),
+                                        "Live 24/7 Clock",
+                                    )
+                                    .on_hover_text("Shared wall-clock 24/7 broadcast schedule — every viewer tunes into the exact same video & second");
+                                    ui.selectable_value(
+                                        &mut self.music_video_draft.feed_mode,
+                                        "newest_first".to_string(),
+                                        "Newest First (RSS)",
+                                    )
+                                    .on_hover_text("Plays newly added feed drops first in exact order like an RSS feed");
+                                });
+                            ui.label(RichText::new("Auto-sync").small().weak());
+                            ui.add(
+                                egui::DragValue::new(&mut self.music_video_draft.refresh_mins)
+                                    .range(5..=1440)
+                                    .suffix(" min"),
+                            )
+                            .on_hover_text("Background HTTP ETag polling interval (minutes) for subscribed JSON feeds — new drops hot-swap into the next track without interrupting playback");
+                        });
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.music_video_draft.auto_drip, "Auto-drip new videos")
                                 .on_hover_text("Silently discover and add 1-2 fresh matching music videos into the .m3u every few songs so the channel stays alive");
                             ui.checkbox(&mut self.music_video_draft.drop_in_mid_song, "Drop in mid-song")
                                 .on_hover_text("Start partway into the first song on tune-in like channel-surfing live cable; off (default) starts cleanly at 0:00");
                             ui.checkbox(&mut self.music_video_draft.show_chyron, "Music video lower-third credits")
                                 .on_hover_text("Burn classic 80s/90s Artist & Song credits at the start and end of each video");
+                            let draft_slug = crate::music_video::slugify(&self.music_video_draft.name);
+                            let exists_already = !draft_slug.is_empty()
+                                && self.music_video.cfg.channels.iter().any(|c| c.id == draft_slug);
+                            if exists_already
+                                && ui
+                                    .small_button("Save Settings")
+                                    .on_hover_text("Save Feed Mode, Auto-sync, Badge & Stinger changes without rebuilding the .m3u")
+                                    .clicked()
+                            {
+                                let mut spec = self.music_video_draft.clone();
+                                spec.id = draft_slug.clone();
+                                spec.year_min = self.music_video_year_min.trim().parse().ok();
+                                spec.year_max = self.music_video_year_max.trim().parse().ok();
+                                spec.bpm_min = self.music_video_bpm_min.trim().parse().ok();
+                                spec.bpm_max = self.music_video_bpm_max.trim().parse().ok();
+                                if self.music_video.save_spec_settings(spec) {
+                                    self.rebuild_lineup();
+                                }
+                            }
                             let can_build = !self.music_video.busy
                                 && !self.music_video_draft.name.trim().is_empty()
                                 && (!self.music_video_draft.genre.trim().is_empty()
@@ -6323,6 +6380,31 @@ impl CrtApp {
                                     }
                                     ui.label(RichText::new(&spec.name).small().strong());
                                     ui.label(RichText::new(format!("({n_vids})")).small().weak());
+                                    if spec.feed_mode == "live_24_7" {
+                                        ui.label(
+                                            RichText::new("LIVE 24/7")
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(245, 185, 88)),
+                                        )
+                                        .on_hover_text("Shared 24/7 wall-clock broadcast schedule");
+                                    } else if spec.feed_mode == "newest_first" {
+                                        ui.label(
+                                            RichText::new("RSS")
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(112, 236, 184)),
+                                        )
+                                        .on_hover_text("Newest-first RSS feed order");
+                                    }
+                                    if !spec.subscribe_url.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("auto-sync {}m", spec.refresh_mins.clamp(5, 1440)))
+                                                .small()
+                                                .weak(),
+                                        )
+                                        .on_hover_text(format!("Subscribed feed: {}", spec.subscribe_url));
+                                    }
                                     let songs_lbl = if is_curating { "Hide Songs" } else { "Songs" };
                                     if ui
                                         .small_button(songs_lbl)
