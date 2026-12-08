@@ -417,6 +417,8 @@ pub struct Gpu {
     rec_async_slots: [Option<AsyncReadbackSlot>; 2],
     #[cfg(not(target_arch = "wasm32"))]
     rec_async_next: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_rec_u: GpuUniforms,
     surface_config: wgpu::SurfaceConfiguration,
     surface_mode: SurfaceMode,
     hdr_supported: bool,
@@ -1023,6 +1025,8 @@ impl Gpu {
             rec_async_slots: [None, None],
             #[cfg(not(target_arch = "wasm32"))]
             rec_async_next: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_rec_u: bytemuck::Zeroable::zeroed(),
             surface_config,
             surface_mode,
             hdr_supported,
@@ -1529,6 +1533,10 @@ impl Gpu {
         rec_u.hdr0[0] = SurfaceMode::SdrUnorm.shader_mode();
         rec_u.cutoff[3] = 0.0;
         rec_u.crt_rect = [0.0, 0.0, rec_w as f32, rec_h as f32];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_rec_u = rec_u;
+        }
         self.write_slot(6, &rec_u);
 
         queue.write_buffer(&self.uniform_buf, 0, &self.uniform_staging);
@@ -1831,6 +1839,21 @@ impl Gpu {
         Ok((w, h, out))
     }
 
+    /// Keeps uniform slot 6's `crt_rect` matched to the actual capture render-target
+    /// dimensions `(w, h)` so `fs_present` maps the full `crt_out` texture 0..1 across
+    /// downscaled (e.g. 1080p-capped) recording targets instead of cropping the top-left.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sync_rec_slot_rect(&mut self, queue: &wgpu::Queue, w: u32, h: u32) {
+        let target_rect = [0.0, 0.0, w as f32, h as f32];
+        if self.last_rec_u.crt_rect != target_rect {
+            self.last_rec_u.crt_rect = target_rect;
+            let rec_u = self.last_rec_u;
+            self.write_slot(6, &rec_u);
+            let off = (6 * self.uniform_stride) as u64;
+            queue.write_buffer(&self.uniform_buf, off, bytemuck::bytes_of(&rec_u));
+        }
+    }
+
     /// Captures a clean, UI-free SDR `Rgba8Unorm` frame of ONLY the CRT television output
     /// (at `crt_internal_px`, even dimensions for H.264 `yuv420p` compatibility) using cached
     /// GPU readback buffers for smooth 60 fps recording and headless offline rendering.
@@ -1841,6 +1864,7 @@ impl Gpu {
         // Round down to even dimensions for H.264 yuv420p compatibility
         let w = (raw_w & !1).max(4);
         let h = (raw_h & !1).max(4);
+        self.sync_rec_slot_rect(queue, w, h);
 
         let need_alloc = self
             .rec_readback
@@ -1995,6 +2019,7 @@ impl Gpu {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("crt_rec_async_encoder"),
             });
+            self.sync_rec_slot_rect(queue, w, h);
             let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
             let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
             let target = self.rec_target.as_ref().unwrap();
