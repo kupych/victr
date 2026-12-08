@@ -486,6 +486,8 @@ pub struct CrtApp {
     pip_last_track_osd_seq: u64,
     pip_previous_channel: Option<u16>,
     pip_consecutive_skips: u8,
+    pip_playing_stinger: bool,
+    pip_pending_after_stinger: Option<TuneTarget>,
     pip_corner: victr_core::badge::BadgeCorner,
     pip_large: bool,
     pip_swapped: bool,
@@ -989,6 +991,8 @@ impl CrtApp {
             pip_last_track_osd_seq: 0,
             pip_previous_channel: None,
             pip_consecutive_skips: 0,
+            pip_playing_stinger: false,
+            pip_pending_after_stinger: None,
             pip_corner: victr_core::badge::BadgeCorner::BottomRight,
             pip_large: false,
             pip_swapped: false,
@@ -2185,6 +2189,8 @@ impl CrtApp {
         self.pip_player = None;
         self.pip_watch = None;
         self.pip_image = None;
+        self.pip_playing_stinger = false;
+        self.pip_pending_after_stinger = None;
         self.pip_comp_cache = None;
         self.web_player = None;
         self.retro_player = None;
@@ -2420,7 +2426,7 @@ impl CrtApp {
             self.badge_images.insert(url, img_opt);
             self.badge_cache_key = None;
         }
-        if self.playing_stinger && !self.pip_is_big() {
+        if (self.playing_stinger && !self.pip_is_big()) || (self.pip_playing_stinger && self.pip_is_big()) {
             return None;
         }
         let big_ch_num = if self.pip_is_big() {
@@ -3091,11 +3097,13 @@ impl CrtApp {
             {
                 self.guide.active = false;
                 self.guide.close_picker();
-                self.apply_pip_target(target, true);
+                self.apply_pip_target_mode(target, true, false);
                 return;
             } else {
                 self.pip_swapped = false;
+                self.pip_audio_mix = 0.5;
                 self.pip_comp_cache = None;
+                self.sync_player_volumes();
             }
         }
         self.apply_tune_target(target);
@@ -3133,6 +3141,13 @@ impl CrtApp {
 
     fn step_episode(&mut self, delta: isize) {
         if self.pip_is_big() {
+            if self.pip_playing_stinger && delta > 0 {
+                if let Some(next) = self.pip_pending_after_stinger.take() {
+                    self.pip_playing_stinger = false;
+                    self.apply_pip_target_mode(next, false, true);
+                    return;
+                }
+            }
             let Some(w) = self.pip_watch.as_ref() else { return };
             let ch_num = w.channel_number;
             let item_id = w.item_id.clone();
@@ -3157,7 +3172,7 @@ impl CrtApp {
             };
             if let Some(t) = target {
                 let is_mv = t.provider_id == "music_video";
-                self.apply_pip_target(t, false);
+                self.apply_pip_target_mode(t, false, true);
                 self.osd.show_action(match (is_mv, delta > 0) {
                     (true, true) => "NEXT VIDEO",
                     (true, false) => "PREV VIDEO",
@@ -3241,7 +3256,7 @@ impl CrtApp {
                     };
                     if let Some(next) = self.music_video.take_next_target(&ch, None, other_url.as_deref()) {
                         if swapped {
-                            self.apply_pip_target(next, false);
+                            self.apply_pip_target_mode(next, false, true);
                         } else {
                             self.apply_tune_target_mode(next, true);
                         }
@@ -3299,10 +3314,19 @@ impl CrtApp {
                 self.guide.close_picker();
                 self.start_pip_channel(number);
                 return;
+            } else if self.current_channel == Some(number) {
+                // Tuning back to the non-video channel (e.g. PuzzleScript) already live in the corner:
+                // swap it right back to full-screen without rebooting Chrome / losing game state!
+                self.guide.active = false;
+                self.guide.close_picker();
+                self.swap_pip();
+                return;
             } else {
-                // Non-video channel (e.g. switching to another game): un-swap and tune Main.
+                // Non-video channel (e.g. switching to a different game): un-swap, keep audio balanced, and tune Main.
                 self.pip_swapped = false;
+                self.pip_audio_mix = 0.5;
                 self.pip_comp_cache = None;
+                self.sync_player_volumes();
             }
         }
         if let ChannelKind::Series { ref episodes, loaded_episodes, .. } = ch.kind {
@@ -3362,7 +3386,10 @@ impl CrtApp {
         let cur = if self.guide.active {
             Some(1)
         } else if swapped_big {
-            self.pip_watch.as_ref().map(|w| w.channel_number)
+            self.pip_watch
+                .as_ref()
+                .map(|w| w.channel_number)
+                .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number))
         } else {
             self.pending_tune_channel.or(self.current_channel)
         };
@@ -3422,7 +3449,10 @@ impl CrtApp {
 
     fn big_channel_number(&self) -> Option<u16> {
         if self.pip_is_big() {
-            self.pip_watch.as_ref().map(|w| w.channel_number)
+            self.pip_watch
+                .as_ref()
+                .map(|w| w.channel_number)
+                .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number))
         } else {
             self.current_channel
         }
@@ -3576,8 +3606,17 @@ impl CrtApp {
     }
 
     fn apply_pip_target(&mut self, target: TuneTarget, show_osd: bool) {
+        self.apply_pip_target_mode(target, show_osd, false);
+    }
+
+    fn apply_pip_target_mode(&mut self, target: TuneTarget, show_osd: bool, seamless: bool) {
         let was_active = self.pip_player.is_some();
-        if let Some(prev_ch) = self.pip_watch.as_ref().map(|w| w.channel_number) {
+        if let Some(prev_ch) = self
+            .pip_watch
+            .as_ref()
+            .map(|w| w.channel_number)
+            .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number))
+        {
             if prev_ch > 1 && prev_ch != target.channel_number {
                 self.pip_previous_channel = Some(prev_ch);
             }
@@ -3585,6 +3624,8 @@ impl CrtApp {
         if self.pip_is_big() {
             self.stop_vcr_shuttle_silent();
         }
+        self.pip_playing_stinger = false;
+        self.pip_pending_after_stinger = None;
         self.pip_player = None;
         self.pip_image = None;
         self.pip_frame_no = 0;
@@ -3602,18 +3643,60 @@ impl CrtApp {
             self.pip_audio_mix = if main_is_non_video { 0.5 } else { 0.0 };
         }
 
+        let (_, pip_gain) = victr_core::pip::pip_mix_gains(self.pip_audio_mix);
+        let init_vol = if !self.muted && self.s.sound && self.sim.power_on {
+            (self.s.volume * pip_gain * 100.0) as f64
+        } else {
+            0.0
+        };
+
+        // Play the channel's local station-ID bumper in PiP too on fresh channel tune-in
+        // while prefetching the upcoming YouTube stream URL in the background!
+        if !seamless {
+            if let Some(stinger_file) = self.resolve_channel_stinger(&target.provider_id, &target.source_key) {
+                if self.pip_swapped {
+                    self.sim.switch_channel();
+                    self.apply_channel_profile(&target.channel_type, target.profile_override.as_deref());
+                }
+                if target.stream_url.contains("youtube.com") || target.stream_url.contains("youtu.be") {
+                    self.music_video.prefetch_stream_url(&target.stream_url);
+                }
+                let opts = StartOpts {
+                    volume: init_vol,
+                    crop: self.crop,
+                    start: 0.0,
+                    user_config: self.use_my_mpv,
+                    audio_delay: 0.0,
+                    audio_lang: self.app_cfg.audio_lang.clone(),
+                    sub_lang: self.app_cfg.sub_lang.clone(),
+                };
+                self.pip_watch = None;
+                self.pip_pending_after_stinger = Some(target.clone());
+                self.pip_playing_stinger = true;
+                self.pip_player = Some(Player::start(&stinger_file.to_string_lossy(), opts, None));
+                self.sync_player_volumes();
+                if show_osd {
+                    if self.pip_swapped {
+                        self.osd
+                            .show_channel(target.channel_number, &target.callsign, "", self.s.mono);
+                    } else {
+                        self.osd
+                            .show_action(&format!("PIP: CH {:02} {}", target.channel_number, target.callsign));
+                    }
+                }
+                return;
+            }
+        }
+
+        if self.pip_swapped {
+            self.apply_channel_profile(&target.channel_type, target.profile_override.as_deref());
+        }
         let play_url = if target.provider_id == "music_video" {
             self.music_video
                 .take_prefetched_url(&target.stream_url)
                 .unwrap_or_else(|| target.stream_url.clone())
         } else {
             target.stream_url.clone()
-        };
-        let (_, pip_gain) = victr_core::pip::pip_mix_gains(self.pip_audio_mix);
-        let init_vol = if !self.muted && self.s.sound && self.sim.power_on {
-            (self.s.volume * pip_gain * 100.0) as f64
-        } else {
-            0.0
         };
         let opts = StartOpts {
             volume: init_vol,
@@ -3660,14 +3743,69 @@ impl CrtApp {
     }
 
     fn stop_pip(&mut self) {
+        // When swapped (PiP is BIG and Main/PuzzleScript is in the corner), closing PiP closes the
+        // CORNER channel and promotes the BIG PiP channel seamlessly onto Main instead of killing
+        // the show you're actively watching!
+        if self.pip_swapped && self.pip_player.is_some() {
+            self.stop_vcr_shuttle_silent();
+            self.finish_active_watch();
+            self.web_player = None;
+            self.retro_player = None;
+            self.capture_player = None;
+            self.video_raw_composite = None;
+            self.seamless_transition = false;
+            self.seamless_outgoing_frame = None;
+            self.seamless_fade_in_at = None;
+            self.player = self.pip_player.take();
+            self.active_watch = self.pip_watch.take();
+            self.video_image = self.pip_image.take();
+            self.video_frame_no = self.pip_frame_no;
+            self.last_ended_item = self.pip_last_ended_item.take();
+            self.last_track_osd_seq = self.pip_last_track_osd_seq;
+            self.playing_stinger = self.pip_playing_stinger;
+            self.pending_after_stinger = self.pip_pending_after_stinger.take();
+            self.current_channel = self
+                .active_watch
+                .as_ref()
+                .map(|w| w.channel_number)
+                .or_else(|| self.pending_after_stinger.as_ref().map(|t| t.channel_number));
+            if let Some(w) = &self.active_watch {
+                self.video_name = format!("CH {:02} {}", w.channel_number, w.callsign);
+                let ch_type = w.channel_type.clone();
+                let prof_ov = self
+                    .channel_by_number(w.channel_number)
+                    .and_then(|c| c.profile_override.clone());
+                self.apply_channel_profile(&ch_type, prof_ov.as_deref());
+            } else if let Some(t) = &self.pending_after_stinger {
+                self.video_name = format!("CH {:02} {}", t.channel_number, t.channel_name);
+                let ch_type = t.channel_type.clone();
+                let prof_ov = t.profile_override.clone();
+                self.apply_channel_profile(&ch_type, prof_ov.as_deref());
+            }
+            self.s.pattern = Pattern::Video;
+            self.pip_frame_no = 0;
+            self.pip_consecutive_skips = 0;
+            self.pip_playing_stinger = false;
+            self.pip_swapped = false;
+            self.pip_audio_mix = 0.0;
+            self.pip_comp_cache = None;
+            self.badge_cache_key = None;
+            self.sync_player_volumes();
+            self.osd.show_action("PIP OFF");
+            return;
+        }
         self.pip_player = None;
         self.pip_watch = None;
         self.pip_image = None;
         self.pip_frame_no = 0;
         self.pip_last_ended_item = None;
         self.pip_consecutive_skips = 0;
+        self.pip_playing_stinger = false;
+        self.pip_pending_after_stinger = None;
         self.pip_swapped = false;
+        self.pip_audio_mix = 0.0;
         self.pip_comp_cache = None;
+        self.badge_cache_key = None;
         self.sync_player_volumes();
         self.osd.show_action("PIP OFF");
     }
@@ -3730,16 +3868,42 @@ impl CrtApp {
         // (0.0 Main <-> 1.0 PiP, while 0.5 Both stays 0.5 Both!).
         self.pip_audio_mix = (1.0 - self.pip_audio_mix).clamp(0.0, 1.0);
         self.pip_comp_cache = None;
+        self.badge_cache_key = None;
         self.sync_player_volumes();
+        // Switch TV Look preset to match whichever channel just became BIG (e.g. Game 2 <-> Broadcast)
+        let big_ch_num = if self.pip_swapped {
+            self.pip_watch
+                .as_ref()
+                .map(|w| w.channel_number)
+                .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number))
+        } else {
+            self.current_channel
+        };
+        if let Some((ct, ov)) = big_ch_num
+            .and_then(|n| self.channel_by_number(n))
+            .map(|ch| (ch.effective_type().to_string(), ch.profile_override.clone()))
+        {
+            self.apply_channel_profile(&ct, ov.as_deref());
+        }
         let big_label = if self.pip_swapped {
             self.pip_watch
                 .as_ref()
                 .map(|w| format!("SWAP: CH {:02} {}", w.channel_number, w.callsign))
+                .or_else(|| {
+                    self.pip_pending_after_stinger
+                        .as_ref()
+                        .map(|t| format!("SWAP: CH {:02} {}", t.channel_number, t.callsign))
+                })
                 .unwrap_or_else(|| "PIP SWAP".to_string())
         } else {
             self.active_watch
                 .as_ref()
                 .map(|w| format!("SWAP: CH {:02} {}", w.channel_number, w.callsign))
+                .or_else(|| {
+                    self.pending_after_stinger
+                        .as_ref()
+                        .map(|t| format!("SWAP: CH {:02} {}", t.channel_number, t.callsign))
+                })
                 .unwrap_or_else(|| "PIP SWAP".to_string())
         };
         self.osd.show_action(&big_label);
@@ -9547,11 +9711,12 @@ impl CrtApp {
             return;
         }
         let ui_owns_pad = self.guide.active || self.welcome_open || self.settings_open || self.save_preset_open;
+        let pip_big = self.pip_is_big();
         if let Some(rp) = &self.retro_player {
-            rp.gamepad_paused.store(ui_owns_pad, std::sync::atomic::Ordering::Relaxed);
+            rp.gamepad_paused.store(ui_owns_pad || pip_big, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(wp) = &self.web_player {
-            wp.gamepad_paused.store(ui_owns_pad, std::sync::atomic::Ordering::Relaxed);
+            wp.gamepad_paused.store(ui_owns_pad || pip_big, std::sync::atomic::Ordering::Relaxed);
         }
 
         let mask = self.ui_gamepad.poll_mask();
@@ -12371,46 +12536,55 @@ impl CrtApp {
                     }
                 }
             }
-            if self.pip_frame_no > 0 {
-                self.pip_consecutive_skips = 0;
-            }
-            let is_pip_mv_dead = ended
-                && self.pip_frame_no == 0
-                && self.pip_consecutive_skips < 5
-                && self.pip_watch.as_ref().is_some_and(|w| w.provider_id == "music_video");
-            if (ended && self.app_cfg.autoplay_next && self.pip_frame_no > 0) || is_pip_mv_dead {
-                if let Some(w) = &self.pip_watch {
-                    if self.pip_last_ended_item.as_deref() != Some(w.item_id.as_str()) {
-                        let ch_num = w.channel_number;
-                        let item_id = w.item_id.clone();
-                        let source_key = w.source_key.clone();
-                        let is_mv = w.provider_id == "music_video";
-                        self.pip_last_ended_item = Some(item_id.clone());
-                        if is_pip_mv_dead {
-                            self.pip_consecutive_skips = self.pip_consecutive_skips.saturating_add(1);
-                            if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
-                                self.music_video.record_play(&source_key, &url, false);
+            if self.pip_playing_stinger {
+                if ended {
+                    self.pip_playing_stinger = false;
+                    if let Some(next) = self.pip_pending_after_stinger.take() {
+                        pip_next_target = Some(next);
+                    }
+                }
+            } else {
+                if self.pip_frame_no > 0 {
+                    self.pip_consecutive_skips = 0;
+                }
+                let is_pip_mv_dead = ended
+                    && self.pip_frame_no == 0
+                    && self.pip_consecutive_skips < 5
+                    && self.pip_watch.as_ref().is_some_and(|w| w.provider_id == "music_video");
+                if (ended && self.app_cfg.autoplay_next && self.pip_frame_no > 0) || is_pip_mv_dead {
+                    if let Some(w) = &self.pip_watch {
+                        if self.pip_last_ended_item.as_deref() != Some(w.item_id.as_str()) {
+                            let ch_num = w.channel_number;
+                            let item_id = w.item_id.clone();
+                            let source_key = w.source_key.clone();
+                            let is_mv = w.provider_id == "music_video";
+                            self.pip_last_ended_item = Some(item_id.clone());
+                            if is_pip_mv_dead {
+                                self.pip_consecutive_skips = self.pip_consecutive_skips.saturating_add(1);
+                                if let Some(url) = self.music_video.track_meta.get(&item_id).map(|t| t.youtube_url.clone()) {
+                                    self.music_video.record_play(&source_key, &url, false);
+                                }
                             }
-                        }
-                        if let Some(ch) = self.channel_by_number(ch_num).cloned() {
-                            if is_mv {
-                                let main_url = self
-                                    .active_watch
-                                    .as_ref()
-                                    .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
-                                pip_next_target = self.music_video.take_next_target(&ch, Some(&item_id), main_url.as_deref());
-                            } else {
-                                pip_next_target = ch.next_after(&item_id);
+                            if let Some(ch) = self.channel_by_number(ch_num).cloned() {
+                                if is_mv {
+                                    let main_url = self
+                                        .active_watch
+                                        .as_ref()
+                                        .and_then(|mw| self.music_video.track_meta.get(&mw.item_id).map(|t| t.youtube_url.clone()));
+                                    pip_next_target = self.music_video.take_next_target(&ch, Some(&item_id), main_url.as_deref());
+                                } else {
+                                    pip_next_target = ch.next_after(&item_id);
+                                }
                             }
                         }
                     }
+                } else if !ended && self.pip_last_ended_item.is_some() {
+                    self.pip_last_ended_item = None;
                 }
-            } else if !ended && self.pip_last_ended_item.is_some() {
-                self.pip_last_ended_item = None;
             }
         }
         if let Some(next) = pip_next_target {
-            self.apply_pip_target(next, false);
+            self.apply_pip_target_mode(next, false, true);
         }
         self.update_audio();
 
@@ -12802,7 +12976,7 @@ impl CrtApp {
                                 let vis_len = self.guide_visible_channels().len();
                                 self.guide.scroll_rows(step, vis_len);
                             }
-                        } else if shift_down && !self.guide.active && self.web_player.is_some() {
+                        } else if shift_down && !self.guide.active && !self.pip_is_big() && self.web_player.is_some() {
                             if let (Some(wp), Some(mp)) = (&self.web_player, resp.hover_pos()) {
                                 let nx = (mp.x - rect.left()) / rect.width().max(1.0) * 2.0 - 1.0;
                                 let ny = (mp.y - rect.top()) / rect.height().max(1.0) * 2.0 - 1.0;
@@ -12892,6 +13066,7 @@ impl CrtApp {
                         self.tune_channel(n);
                     }
                 } else if !self.guide.active
+                    && !self.pip_is_big()
                     && !overlay_active
                     && (resp.clicked() || resp.secondary_clicked())
                 {
@@ -13181,10 +13356,20 @@ impl CrtApp {
                                 self.active_watch
                                     .as_ref()
                                     .map(|w| format!("CH {:02} {}", w.channel_number, w.callsign))
+                                    .or_else(|| {
+                                        self.pending_after_stinger
+                                            .as_ref()
+                                            .map(|t| format!("CH {:02} {}", t.channel_number, t.callsign))
+                                    })
                             } else {
                                 self.pip_watch
                                     .as_ref()
                                     .map(|w| format!("CH {:02} {}", w.channel_number, w.callsign))
+                                    .or_else(|| {
+                                        self.pip_pending_after_stinger
+                                            .as_ref()
+                                            .map(|t| format!("CH {:02} {}", t.channel_number, t.callsign))
+                                    })
                             };
                             let comp = victr_core::pip::composite_pip_frame(
                                 big.map(|(_, f)| f.as_ref()),
