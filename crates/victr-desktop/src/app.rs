@@ -41,6 +41,7 @@ pub struct FrameOutput {
     pub close_cmd: bool,
     pub take_screenshot: Option<PathBuf>,
     pub record_frame: bool,
+    pub recording_active: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1320,6 +1321,9 @@ impl CrtApp {
 
     pub fn toggle_recording(&mut self) {
         if let Some(rec) = self.recorder.take() {
+            if self.s.rolling_scan {
+                self.reset_trails = true;
+            }
             match rec.stop(self.audio.as_ref()) {
                 Ok(path) => {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video.mp4");
@@ -1334,13 +1338,28 @@ impl CrtApp {
             }
             return;
         }
-        let w = self.hdr_status.crt_window_px[0].max(640);
-        let h = self.hdr_status.crt_window_px[1].max(480);
+        let (w, h) = victr_core::gpu::compute_live_capture_dims(
+            self.hdr_status.crt_window_px[0].max(640),
+            self.hdr_status.crt_window_px[1].max(480),
+            1080,
+        );
         let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
         let out_path = crate::recorder::default_recording_path();
         match crate::recorder::LiveRecorder::start(out_path.clone(), w, h, fps, self.audio.as_ref()) {
             Ok(rec) => {
-                self.rec_status = format!("Recording {}x{} @ {}fps -> {}", rec.width, rec.height, rec.fps, out_path.display());
+                let beam_note = if self.s.rolling_scan {
+                    self.reset_trails = true;
+                    " (rolling beam paused for clean capture)"
+                } else {
+                    ""
+                };
+                self.rec_status = format!(
+                    "Recording {}x{} @ {}fps{beam_note} -> {}",
+                    rec.width,
+                    rec.height,
+                    rec.fps,
+                    out_path.display()
+                );
                 self.recorder = Some(rec);
                 self.osd.show_action("REC STARTED");
             }
@@ -1353,12 +1372,18 @@ impl CrtApp {
 
     pub fn start_video_out(&mut self, kind: crate::recorder::VideoOutKind) {
         self.video_out = None;
-        let w = self.hdr_status.crt_window_px[0].max(640);
-        let h = self.hdr_status.crt_window_px[1].max(480);
+        let (w, h) = victr_core::gpu::compute_live_capture_dims(
+            self.hdr_status.crt_window_px[0].max(640),
+            self.hdr_status.crt_window_px[1].max(480),
+            1080,
+        );
         let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
         let lbl = kind.label();
         match crate::recorder::LiveVideoOut::start(kind, w, h, fps) {
             Ok(out) => {
+                if self.s.rolling_scan {
+                    self.reset_trails = true;
+                }
                 self.video_out_status = format!("Live out active -> {lbl} ({}x{} @ {}fps)", out.width, out.height, out.fps);
                 self.video_out = Some(out);
                 self.osd.show_action("VIDEO OUT LIVE");
@@ -1372,18 +1397,22 @@ impl CrtApp {
 
     pub fn stop_video_out(&mut self) {
         self.video_out = None;
+        if self.s.rolling_scan {
+            self.reset_trails = true;
+        }
         self.video_out_status = "Live video output stopped.".into();
         self.osd.show_action("VIDEO OUT OFF");
     }
 
     pub fn push_recorded_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+        let frame = Arc::new(rgba);
         match (&mut self.recorder, &mut self.video_out) {
             (Some(rec), Some(vout)) => {
-                vout.push_frame(w, h, rgba.clone());
-                rec.push_frame(w, h, rgba);
+                vout.push_frame(w, h, frame.clone());
+                rec.push_frame(w, h, frame);
             }
-            (Some(rec), None) => rec.push_frame(w, h, rgba),
-            (None, Some(vout)) => vout.push_frame(w, h, rgba),
+            (Some(rec), None) => rec.push_frame(w, h, frame),
+            (None, Some(vout)) => vout.push_frame(w, h, frame),
             (None, None) => {}
         }
     }
@@ -13121,10 +13150,14 @@ impl CrtApp {
                 // simulation step
                 let tuning_static = self.is_tuning_static();
                 self.sim.set_tuning_static(tuning_static);
+                // Auto-pause rolling beam scan while live recording or OBS streaming is active so
+                // captured frames are full-brightness and flicker-free (no rolling shutter bars!).
+                let rec_active = self.recorder.is_some() || self.video_out.is_some();
+                let effective_rolling = self.s.rolling_scan && !rec_active;
                 // In slow motion the whole TV (beam, signal, animation) runs on a slowed clock.
-                let slow = if self.s.rolling_scan { self.s.slow_mo.max(1.0) } else { 1.0 };
+                let slow = if effective_rolling { self.s.slow_mo.max(1.0) } else { 1.0 };
                 let mut scan_step = (0.0f32, 1.0f32, 1.0f32 / 60.0); // (phase, window, frame time)
-                let new_field = if self.s.rolling_scan {
+                let new_field = if effective_rolling {
                     // Beam clock locked to the display's refresh: every displayed frame
                     // advances the beam by exactly the slice it shows, so slices tile
                     // seamlessly (no gaps or double-lit bands).
@@ -13162,8 +13195,8 @@ impl CrtApp {
                 fi.u.diffuse_sigma_px = (0.9 * mm * px_per_face / 4.0).clamp(0.3, 30.0);
                 fi.u.halation_sigma_px = (9.0 * mm * px_per_face / 4.0).clamp(0.8, 60.0);
                 // rolling scan: how much beam time this displayed frame covers
-                fi.u.scan = self.s.rolling_scan as i32;
-                if self.s.rolling_scan {
+                fi.u.scan = effective_rolling as i32;
+                if effective_rolling {
                     let (phase, w, frame_dt) = scan_step;
                     fi.u.scan_phase = phase;
                     fi.u.scan_w = w;
@@ -13824,7 +13857,9 @@ impl CrtApp {
             focus_cmd,
             close_cmd: self.pending_close,
             take_screenshot,
-            record_frame: self.recorder.is_some() || self.video_out.is_some(),
+            record_frame: self.recorder.as_ref().is_some_and(|r| r.needs_frame_now())
+                || self.video_out.as_ref().is_some_and(|v| v.needs_frame_now()),
+            recording_active: self.recorder.is_some() || self.video_out.is_some(),
         }
     }
 }

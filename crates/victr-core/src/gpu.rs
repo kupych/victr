@@ -331,6 +331,32 @@ struct ViewTargets {
     cur: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct AsyncReadbackSlot {
+    w: u32,
+    h: u32,
+    bpr: u32,
+    buf: wgpu::Buffer,
+    in_flight: bool,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ok: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Computes even-aligned live capture dimensions preserving aspect ratio, capped at `max_h`
+/// (e.g. `1080` so 4K/1440p monitors capture at crisp 1080p without PCIe/CPU bottlenecks).
+pub fn compute_live_capture_dims(raw_w: u32, raw_h: u32, max_h: u32) -> (u32, u32) {
+    let rw = raw_w.max(4);
+    let rh = raw_h.max(4);
+    if max_h > 0 && rh > max_h {
+        let scale = max_h as f64 / rh as f64;
+        let w = (((rw as f64 * scale).round() as u32) & !1).max(4);
+        let h = (max_h & !1).max(4);
+        (w, h)
+    } else {
+        ((rw & !1).max(4), (rh & !1).max(4))
+    }
+}
+
 pub struct Gpu {
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -387,6 +413,10 @@ pub struct Gpu {
     ui_tex: Target,
     rec_target: Option<Target>,
     rec_readback: Option<(u32, u32, u32, wgpu::Buffer)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    rec_async_slots: [Option<AsyncReadbackSlot>; 2],
+    #[cfg(not(target_arch = "wasm32"))]
+    rec_async_next: usize,
     surface_config: wgpu::SurfaceConfiguration,
     surface_mode: SurfaceMode,
     hdr_supported: bool,
@@ -989,6 +1019,10 @@ impl Gpu {
             ui_tex,
             rec_target: None,
             rec_readback: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            rec_async_slots: [None, None],
+            #[cfg(not(target_arch = "wasm32"))]
+            rec_async_next: 0,
             surface_config,
             surface_mode,
             hdr_supported,
@@ -1877,6 +1911,130 @@ impl Gpu {
         readback.unmap();
         Ok((w, h, out))
     }
+
+    /// Double-buffered, **non-blocking** GPU readback of the clean UI-free CRT frame (downscaled on
+    /// the GPU to at most `max_h` pixels tall, e.g. `1080`, preserving aspect ratio).
+    /// Returns the *previously* submitted frame once ready without ever calling `wait_indefinitely()`,
+    /// eliminating frame drops and GPU pipeline stalls during live `Ctrl+R` recording & OBS streaming!
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_crt_rgba8_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_h: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        use std::sync::atomic::Ordering;
+
+        let (w, h) = compute_live_capture_dims(self.crt_window_px[0], self.crt_window_px[1], max_h);
+
+        // 1. Non-blocking poll to harvest any completed slot from the previous frame.
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut completed: Option<(u32, u32, Vec<u8>)> = None;
+        for step in 0..2 {
+            let idx = (self.rec_async_next + step) % 2;
+            if let Some(slot) = self.rec_async_slots[idx].as_mut() {
+                if slot.in_flight && slot.ready.load(Ordering::Acquire) {
+                    slot.in_flight = false;
+                    if slot.ok.load(Ordering::Acquire) {
+                        let slice = slot.buf.slice(..);
+                        if let Ok(mapped) = slice.get_mapped_range() {
+                            let row_bytes = (slot.w * 4) as usize;
+                            let mut out = Vec::with_capacity(row_bytes * slot.h as usize);
+                            if slot.bpr as usize == row_bytes {
+                                out.extend_from_slice(&mapped[..row_bytes * slot.h as usize]);
+                            } else {
+                                for row in 0..slot.h as usize {
+                                    let start = row * slot.bpr as usize;
+                                    out.extend_from_slice(&mapped[start..start + row_bytes]);
+                                }
+                            }
+                            drop(mapped);
+                            slot.buf.unmap();
+                            completed = Some((slot.w, slot.h, out));
+                            break;
+                        }
+                        slot.buf.unmap();
+                    }
+                }
+            }
+        }
+
+        // 2. Kick off the next async copy into whichever slot is currently free.
+        let free_idx = (0..2)
+            .map(|s| (self.rec_async_next + s) % 2)
+            .find(|&idx| self.rec_async_slots[idx].as_ref().map_or(true, |s| !s.in_flight));
+        if let Some(idx) = free_idx {
+            let need_target = self
+                .rec_target
+                .as_ref()
+                .map_or(true, |t| t.w != w || t.h != h);
+            if need_target {
+                self.rec_target = Some(make_target(device, "crt_rec_rgba8", w, h, wgpu::TextureFormat::Rgba8Unorm));
+            }
+            let need_slot = self.rec_async_slots[idx]
+                .as_ref()
+                .map_or(true, |s| s.w != w || s.h != h);
+            if need_slot {
+                let bpr = align_up((w * 4) as usize, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) as u32;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("crt_rec_async_readback"),
+                    size: (bpr * h) as u64,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                self.rec_async_slots[idx] = Some(AsyncReadbackSlot {
+                    w,
+                    h,
+                    bpr,
+                    buf,
+                    in_flight: false,
+                    ready: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    ok: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                });
+            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("crt_rec_async_encoder"),
+            });
+            let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
+            let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+            let target = self.rec_target.as_ref().unwrap();
+            self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+            let slot = self.rec_async_slots[idx].as_mut().unwrap();
+            encoder.copy_texture_to_buffer(
+                target._tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &slot.buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(slot.bpr),
+                        rows_per_image: Some(slot.h),
+                    },
+                },
+                wgpu::Extent3d { width: slot.w, height: slot.h, depth_or_array_layers: 1 },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+
+            slot.ready.store(false, Ordering::Release);
+            slot.ok.store(false, Ordering::Release);
+            slot.in_flight = true;
+            let ready_flag = slot.ready.clone();
+            let ok_flag = slot.ok.clone();
+            slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                ok_flag.store(res.is_ok(), Ordering::Release);
+                ready_flag.store(true, Ordering::Release);
+            });
+            self.rec_async_next = (idx + 1) % 2;
+        }
+
+        completed
+    }
+
+    /// Drops async readback slots when live recording / video output stops.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn reset_async_capture(&mut self) {
+        self.rec_async_slots = [None, None];
+        self.rec_async_next = 0;
+    }
 }
 
 /// Fast IEEE-754 binary32 -> binary16 conversion for uploading raw composite `R16Float` textures.
@@ -1912,5 +2070,13 @@ mod tests {
         assert_eq!(f32_to_f16(1.0), 0x3C00);
         assert_eq!(f32_to_f16(-0.5), 0xB800);
         assert_eq!(f32_to_f16(-0.4), 0xB666);
+    }
+
+    #[test]
+    fn live_capture_dims_preserve_aspect_cap_1080p_and_stay_even() {
+        assert_eq!(compute_live_capture_dims(3840, 2160, 1080), (1920, 1080));
+        assert_eq!(compute_live_capture_dims(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(compute_live_capture_dims(1920, 1440, 1080), (1440, 1080));
+        assert_eq!(compute_live_capture_dims(1281, 961, 1080), (1280, 960));
     }
 }

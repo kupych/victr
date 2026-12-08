@@ -606,11 +606,13 @@ impl Runtime {
             self.egui_renderer.free_texture(&id);
         }
 
-        // 3b. Clean CRT-only live video recording capture (UI-free!)
+        // 3b. Clean CRT-only live video recording capture (UI-free, double-buffered non-blocking 1080p cap)
         if out.record_frame {
-            if let Ok((w, h, rgba)) = self.gpu.capture_crt_rgba8(&self.device, &self.queue) {
+            if let Some((w, h, rgba)) = self.gpu.capture_crt_rgba8_async(&self.device, &self.queue, 1080) {
                 self.app.push_recorded_frame(w, h, rgba);
             }
+        } else if !out.recording_active {
+            self.gpu.reset_async_capture();
         }
 
         // 4. Headless / CLI screenshot capture (clean SDR PNG readback)

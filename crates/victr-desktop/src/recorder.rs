@@ -53,7 +53,8 @@ pub struct LiveRecorder {
     pub started_at: Instant,
     pub frames_written: u64,
     pub dropped_frames: u64,
-    tx: Option<SyncSender<Vec<u8>>>,
+    last_frame: Option<Arc<Vec<u8>>>,
+    tx: Option<SyncSender<Arc<Vec<u8>>>>,
     join: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
@@ -97,9 +98,9 @@ impl LiveRecorder {
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "ultrafast",
                 "-crf",
-                "16",
+                "17",
                 "-pix_fmt",
                 "yuv420p",
                 "-movflags",
@@ -118,8 +119,10 @@ impl LiveRecorder {
                 eng.set_rec_tap(f);
             }
         }
+        // Anchor wall-clock right when the audio tap opens so video CFR frames stay locked to audio!
+        let started_at = Instant::now();
 
-        let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(16);
         let join = std::thread::spawn(move || {
             while let Ok(frame) = rx.recv() {
                 if let Err(e) = stdin.write_all(&frame) {
@@ -144,31 +147,66 @@ impl LiveRecorder {
             width: w,
             height: h,
             fps,
-            started_at: Instant::now(),
+            started_at,
             frames_written: 0,
             dropped_frames: 0,
+            last_frame: None,
             tx: Some(tx),
             join: Some(join),
         })
     }
 
-    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+    /// Returns `true` when wall-clock time has reached the next target CFR frame slot
+    /// (prevents high-refresh 120/144/240Hz monitors from over-capturing into slow-motion video).
+    pub fn needs_frame_now(&self) -> bool {
+        let elapsed_frames = (self.started_at.elapsed().as_secs_f64() * self.fps as f64).floor() as u64;
+        elapsed_frames >= self.frames_written
+    }
+
+    /// Wall-clock-paced CFR push: emits `frame` for every elapsed frame slot (duplicating via
+    /// zero-copy `Arc` only if a render hitch occurred) so video duration stays locked 1:1 with
+    /// the 48 kHz live audio tap regardless of monitor Hz or transient frame hitches.
+    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Arc<Vec<u8>>) {
         if w != self.width || h != self.height {
             self.dropped_frames += 1;
             return;
         }
+        let target_total = ((self.started_at.elapsed().as_secs_f64() * self.fps as f64).round() as u64).max(1);
+        if target_total <= self.frames_written {
+            return;
+        }
+        let repeats = (target_total - self.frames_written).min(8);
+        self.last_frame = Some(rgba.clone());
         if let Some(ref tx) = self.tx {
-            match tx.try_send(rgba) {
-                Ok(()) => self.frames_written += 1,
-                Err(TrySendError::Full(_)) => self.dropped_frames += 1,
-                Err(TrySendError::Disconnected(_)) => {
-                    self.dropped_frames += 1;
+            for _ in 0..repeats {
+                match tx.try_send(rgba.clone()) {
+                    Ok(()) => self.frames_written += 1,
+                    Err(TrySendError::Full(_)) => {
+                        self.dropped_frames += 1;
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        self.dropped_frames += 1;
+                        break;
+                    }
                 }
             }
         }
     }
 
     pub fn stop(mut self, audio: Option<&AudioEngine>) -> Result<PathBuf, String> {
+        // Pad any final fractional wall-clock frames before closing the audio tap so tail aligns cleanly.
+        if let (Some(frame), Some(tx)) = (self.last_frame.take(), self.tx.as_ref()) {
+            let target_total = (self.started_at.elapsed().as_secs_f64() * self.fps as f64).round() as u64;
+            let pad = target_total.saturating_sub(self.frames_written).min(8);
+            for _ in 0..pad {
+                if tx.try_send(frame.clone()).is_ok() {
+                    self.frames_written += 1;
+                } else {
+                    break;
+                }
+            }
+        }
         if let Some(eng) = audio {
             eng.clear_rec_tap();
         }
@@ -327,9 +365,10 @@ pub struct LiveVideoOut {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub started_at: Instant,
     pub frames_sent: u64,
     pub last_error: Arc<Mutex<String>>,
-    tx: Option<SyncSender<Vec<u8>>>,
+    tx: Option<SyncSender<Arc<Vec<u8>>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -375,7 +414,7 @@ impl LiveVideoOut {
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
         let last_error = Arc::new(Mutex::new(String::new()));
         let err_bg = last_error.clone();
-        let (tx, rx) = sync_channel::<Vec<u8>>(2);
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(4);
         let join = std::thread::spawn(move || {
             while let Ok(frame) = rx.recv() {
                 if stdin.write_all(&frame).is_err() {
@@ -397,6 +436,7 @@ impl LiveVideoOut {
             width: w,
             height: h,
             fps,
+            started_at: Instant::now(),
             frames_sent: 0,
             last_error,
             tx: Some(tx),
@@ -404,7 +444,12 @@ impl LiveVideoOut {
         })
     }
 
-    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
+    pub fn needs_frame_now(&self) -> bool {
+        let elapsed_frames = (self.started_at.elapsed().as_secs_f64() * self.fps as f64).floor() as u64;
+        elapsed_frames >= self.frames_sent
+    }
+
+    pub fn push_frame(&mut self, w: u32, h: u32, rgba: Arc<Vec<u8>>) {
         // If the window/CRT resized, seamlessly restart the ffmpeg output pipe at the new size!
         if w != self.width || h != self.height {
             if let Ok(restarted) = Self::start(self.kind.clone(), w, h, self.fps) {
@@ -414,6 +459,9 @@ impl LiveVideoOut {
             } else {
                 return;
             }
+        }
+        if !self.needs_frame_now() {
+            return;
         }
         if let Some(ref tx) = self.tx {
             if tx.try_send(rgba).is_ok() {
