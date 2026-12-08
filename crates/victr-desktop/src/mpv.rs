@@ -325,6 +325,28 @@ pub fn format_track_osd(kind: &str, id: Option<&str>, lang: Option<&str>, title:
     }
 }
 
+/// Returns the `aid` value to pass to libmpv when re-attaching audio after
+/// shuttling or A/V resync so a user-selected audio track (or `"no"`) is
+/// preserved instead of snapping back to `"auto"`.
+fn resolve_restore_aid(preferred: Option<&str>) -> &str {
+    match preferred.map(str::trim) {
+        Some(s) if !s.is_empty() => s,
+        _ => "auto",
+    }
+}
+
+/// Formats comma-separated per-file `loadfile` options for stall-recovery reloads.
+fn format_reload_options(start: Option<f64>, preferred_aid: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(pos) = start {
+        parts.push(format!("start={pos:.2}"));
+    }
+    if let Some(aid) = preferred_aid.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        parts.push(format!("aid={aid}"));
+    }
+    parts.join(",")
+}
+
 /// Baseline DSP pipeline latency compensation (in seconds) when routing audio through `AudioRing` + sink:
 /// ~55 ms steady-state pcm_pipe + ~45 ms AudioRing + ~5 ms block + ~21 ms out pipe + ~35 ms sink
 /// minus ~21 ms video presentation latency ≈ 140 ms net audio lag -> advance audio by -0.14 s.
@@ -824,6 +846,7 @@ fn run_libmpv(
         let mut stall_recoveries: u32 = 0;
         let mut last_resync = Instant::now() - Duration::from_secs(10);
         let mut shuttle_active = false;
+        let mut preferred_aid: Option<String> = None;
         let mut was_paused = false;
         let mut file_ended_event = false;
         'outer: loop {
@@ -900,6 +923,14 @@ fn run_libmpv(
                             }
                             Cmd::SetShuttle(spd) => {
                                 if spd.abs() > 0.1 {
+                                    // Snapshot the active audio track once on shuttle entry so
+                                    // consecutive speed/direction changes (e.g. 4x -> 8x or FF -> RW)
+                                    // never overwrite it with `"no"`.
+                                    if !shuttle_active {
+                                        if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty()) {
+                                            preferred_aid = Some(cur_aid);
+                                        }
+                                    }
                                     shuttle_active = true;
                                     // Detach audio decoding (`aid=no`) while shuttling, then flush any
                                     // remaining initial-burst bytes out of the kernel pipe.
@@ -923,18 +954,16 @@ fn run_libmpv(
                                     audio.drain_pipe();
                                     if was_sh {
                                         let cur_pos = get_f64("time-pos").unwrap_or_else(|| sh.lock().unwrap().pos).max(0.0);
-                                        // Re-attach audio BEFORE seeking, and use an exact `absolute` seek
-                                        // so playback resumes right where shuttle stopped instead of snapping
-                                        // backwards 3-5 seconds to a previous keyframe.
-                                        prop("aid", "auto");
+                                        // Re-attach the user's selected audio track BEFORE seeking, and
+                                        // use an exact `absolute` seek so playback resumes right where
+                                        // shuttle stopped instead of snapping backwards 3-5 seconds.
+                                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                                         cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
                                         sh.lock().unwrap().seeking = true;
                                         silent_play_since = None;
                                         healthy_audio_since = None;
                                         stall_recoveries = 0;
                                         last_resync = Instant::now();
-                                    } else {
-                                        prop("aid", "auto");
                                     }
                                 }
                             }
@@ -953,6 +982,12 @@ fn run_libmpv(
                             }
                             Cmd::CycleAudio => {
                                 cmd(&["cycle", "audio"]);
+                                let aid = get_str("aid");
+                                if let Some(ref a) = aid {
+                                    if !a.is_empty() {
+                                        preferred_aid = Some(a.clone());
+                                    }
+                                }
                                 if pcm_pipe.is_some() {
                                     audio.clear();
                                     silent_play_since = None;
@@ -960,7 +995,6 @@ fn run_libmpv(
                                     stall_recoveries = 0;
                                     last_resync = Instant::now();
                                 }
-                                let aid = get_str("aid");
                                 let lang = get_str("current-tracks/audio/lang");
                                 let title = get_str("current-tracks/audio/title");
                                 let label = format_track_osd("AUDIO", aid.as_deref(), lang.as_deref(), title.as_deref());
@@ -980,6 +1014,11 @@ fn run_libmpv(
                             }
                             Cmd::Key(k) => {
                                 cmd(&["keypress", &k]);
+                                if !shuttle_active {
+                                    if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty()) {
+                                        preferred_aid = Some(cur_aid);
+                                    }
+                                }
                                 if let Some(p) = get_flag("pause") {
                                     audio.set_paused(p && !shuttle_active);
                                     was_paused = p;
@@ -1071,7 +1110,9 @@ fn run_libmpv(
                 // Track prolonged silent playback while video is actively advancing (PCM pipe only —
                 // when `libmpv` outputs directly to CoreAudio/WASAPI, `audio.bytes_in` is unused
                 // and must NEVER trigger phantom seek/reload recovery loops!).
-                if pcm_pipe.is_some() && !is_paused && !shuttle_active && !is_seeking {
+                // Also skip when the user explicitly disabled the audio track (`aid=no`).
+                let audio_track_disabled = preferred_aid.as_deref() == Some("no");
+                if pcm_pipe.is_some() && !is_paused && !shuttle_active && !is_seeking && !audio_track_disabled {
                     if bytes_delta > 0 {
                         silent_play_since = None;
                         let h0 = healthy_audio_since.get_or_insert_with(Instant::now);
@@ -1101,15 +1142,19 @@ fn run_libmpv(
                 let is_seekable = !is_live_http && get_flag("seekable").unwrap_or(true);
                 // Only resync on unpause if audio-pts genuinely ran far away (> 3.5s) on a seekable file;
                 // normal early pauses during ao_pcm's 1.36s burst resume cleanly from the kernel pipe.
-                if pcm_pipe.is_some() && was_paused && !is_paused && !shuttle_active {
+                if pcm_pipe.is_some() && was_paused && !is_paused && !shuttle_active && !audio_track_disabled {
                     let far_drift = is_seekable && pos.is_some() && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
                     if far_drift && last_resync.elapsed() > Duration::from_secs(2) {
+                        if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                            preferred_aid = Some(cur_aid);
+                        }
                         audio.drain_pipe();
-                        prop("aid", "auto");
+                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                         cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
                         last_resync = Instant::now();
                     }
-                } else if (apts_runaway || prolonged_silence || severe_desync)
+                } else if !audio_track_disabled
+                    && (apts_runaway || prolonged_silence || severe_desync)
                     && stall_recoveries < 2
                     && last_resync.elapsed() > Duration::from_secs(4)
                 {
@@ -1128,20 +1173,26 @@ fn run_libmpv(
                         );
                     }
                     if stall_recoveries == 1 {
+                        if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                            preferred_aid = Some(cur_aid);
+                        }
                         prop("aid", "no");
                         audio.drain_pipe();
-                        prop("aid", "auto");
+                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                         if is_seekable {
                             cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
                         }
                     } else if stall_recoveries == 2 {
                         audio.drain_pipe();
-                        if is_seekable {
-                            let start_opt = format!("start={cur_pos:.2}");
+                        let reload_opts = format_reload_options(
+                            if is_seekable { Some(cur_pos) } else { None },
+                            preferred_aid.as_deref(),
+                        );
+                        if !reload_opts.is_empty() {
                             // mpv >= 0.38 expects `loadfile <url> <flags> <index> <options>`;
                             // fall back to the legacy 3-arg form for older libmpv releases.
-                            if cmd(&["loadfile", src, "replace", "-1", &start_opt]) < 0 {
-                                cmd(&["loadfile", src, "replace", &start_opt]);
+                            if cmd(&["loadfile", src, "replace", "-1", &reload_opts]) < 0 {
+                                cmd(&["loadfile", src, "replace", &reload_opts]);
                             }
                         } else {
                             cmd(&["loadfile", src, "replace"]);
@@ -1747,5 +1798,141 @@ mod tests {
             "SUB 1: ENG (Forced)"
         );
         assert_eq!(format_track_osd("AUDIO", Some("1"), None, Some("Commentary")), "AUDIO 1: Commentary");
+    }
+
+    #[test]
+    fn restore_aid_preserves_selected_track_and_reload_options() {
+        assert_eq!(resolve_restore_aid(None), "auto");
+        assert_eq!(resolve_restore_aid(Some("")), "auto");
+        assert_eq!(resolve_restore_aid(Some("2")), "2");
+        assert_eq!(resolve_restore_aid(Some("no")), "no");
+
+        assert_eq!(format_reload_options(Some(12.345), None), "start=12.35");
+        assert_eq!(format_reload_options(Some(12.345), Some("auto")), "start=12.35");
+        assert_eq!(format_reload_options(Some(12.345), Some("2")), "start=12.35,aid=2");
+        assert_eq!(format_reload_options(None, Some("2")), "aid=2");
+        assert_eq!(format_reload_options(None, None), "");
+    }
+
+    #[test]
+    fn libmpv_shuttle_preserves_non_default_audio_track() {
+        let Some(ff) = find_ffmpeg() else { return };
+        let tmp = std::env::temp_dir().join(format!("victr_test_dual_audio_{}.mkv", std::process::id()));
+        let mk = Command::new(ff)
+            .args([
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=160x120:d=3:r=15",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=3",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-metadata:s:a:0",
+                "language=eng",
+                "-metadata:s:a:1",
+                "language=jpn",
+                "-c:v",
+                "mpeg2video",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&tmp)
+            .status();
+        let Ok(st) = mk else { return };
+        if !st.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+
+        let player = Player::start(
+            &tmp.to_string_lossy(),
+            StartOpts {
+                volume: 0.0,
+                crop: false,
+                start: 0.0,
+                user_config: false,
+                audio_delay: 0.0,
+                audio_lang: "eng,en".into(),
+                sub_lang: "eng,en".into(),
+            },
+            None,
+        );
+        // Wait for first frame so libmpv has loaded tracks.
+        let t = Instant::now();
+        let mut ready = false;
+        while t.elapsed() < Duration::from_secs(6) {
+            let sh = player.shared.lock().unwrap();
+            if sh.frame_no > 0 {
+                ready = true;
+                break;
+            }
+            if !sh.running {
+                break;
+            }
+            drop(sh);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if ready {
+            // Switch from default track 1 (ENG) to track 2 (JPN).
+            let seq0 = player.shared.lock().unwrap().track_osd_seq;
+            player.cycle_audio();
+            let t1 = Instant::now();
+            let mut osd1 = String::new();
+            while t1.elapsed() < Duration::from_secs(3) {
+                let sh = player.shared.lock().unwrap();
+                if sh.track_osd_seq != seq0 {
+                    osd1 = sh.track_osd.clone();
+                    break;
+                }
+                drop(sh);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(osd1.starts_with("AUDIO 2:"), "expected track 2 after first cycle, got {osd1:?}");
+
+            // Engage FF shuttle (4x -> 8x -> RW -4x) and return to normal playback.
+            player.set_shuttle(4.0);
+            std::thread::sleep(Duration::from_millis(80));
+            player.set_shuttle(8.0);
+            std::thread::sleep(Duration::from_millis(80));
+            player.set_shuttle(-4.0);
+            std::thread::sleep(Duration::from_millis(80));
+            player.set_shuttle(0.0);
+            std::thread::sleep(Duration::from_millis(150));
+
+            // If track 2 was preserved, cycling once more advances past track 2 to AUDIO: OFF
+            // (whereas resetting to track 1 would cycle right back to AUDIO 2).
+            let seq1 = player.shared.lock().unwrap().track_osd_seq;
+            player.cycle_audio();
+            let t2 = Instant::now();
+            let mut osd2 = String::new();
+            while t2.elapsed() < Duration::from_secs(3) {
+                let sh = player.shared.lock().unwrap();
+                if sh.track_osd_seq != seq1 {
+                    osd2 = sh.track_osd.clone();
+                    break;
+                }
+                drop(sh);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(osd2, "AUDIO: OFF", "track 2 should stay selected after shuttle instead of resetting to track 1");
+        }
+        drop(player);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
