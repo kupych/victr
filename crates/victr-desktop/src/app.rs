@@ -1216,14 +1216,24 @@ impl CrtApp {
     fn apply_director_action(&mut self, act: crate::director::DirectorAction) {
         use crate::director::DirectorAction;
         match act {
-            DirectorAction::PowerOn => self.sim.set_power(true),
-            DirectorAction::PowerOff => self.sim.set_power(false),
+            DirectorAction::PowerOn => {
+                self.sim.set_power(true);
+                self.sync_player_volumes();
+            }
+            DirectorAction::PowerOff => {
+                self.sim.set_power(false);
+                self.sync_player_volumes();
+            }
             DirectorAction::PowerOffInstant => {
                 self.sim.power_on = false;
                 self.sim.warm = 0.0;
                 self.sim.off_t = 10.0;
+                self.sync_player_volumes();
             }
-            DirectorAction::PowerToggle => self.sim.set_power(!self.sim.power_on),
+            DirectorAction::PowerToggle => {
+                self.sim.set_power(!self.sim.power_on);
+                self.sync_player_volumes();
+            }
             DirectorAction::Degauss => self.sim.degauss(),
             DirectorAction::Whack => {
                 self.sim.whack();
@@ -2172,6 +2182,10 @@ impl CrtApp {
             return;
         }
         self.player = None;
+        self.pip_player = None;
+        self.pip_watch = None;
+        self.pip_image = None;
+        self.pip_comp_cache = None;
         self.web_player = None;
         self.retro_player = None;
         self.capture_player = None;

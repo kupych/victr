@@ -726,6 +726,7 @@ fn run_libmpv(
             } else {
                 set("audio-delay", &format!("{:.4}", o.audio_delay));
                 set("volume", &format!("{volume:.0}"));
+                set("mute", if volume <= 0.01 { "yes" } else { "no" });
             }
         };
         if !o.audio_lang.trim().is_empty() {
@@ -940,6 +941,7 @@ fn run_libmpv(
                             Cmd::Volume(v) => {
                                 if pcm_pipe.is_none() {
                                     prop("volume", &format!("{v:.0}"));
+                                    prop("mute", if v <= 0.01 { "yes" } else { "no" });
                                 }
                             }
                             Cmd::AudioDelay(offset) => {
