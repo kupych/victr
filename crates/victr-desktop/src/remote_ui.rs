@@ -450,7 +450,7 @@ pub fn show_skeuomorphic_remote(
 
                 // Right: CH +/- rocker
                 let ch_rect = Rect::from_min_size(Pos2::new(x0 + INNER_W - rocker_w, ry), Vec2::new(rocker_w, rocker_h));
-                match rocker_paddle(ui, ch_rect, "rem_ch", "CH", "Next channel (PgUp or ])", "Previous channel (PgDn or [)", &pal) {
+                match rocker_paddle(ui, ch_rect, "rem_ch", "CH", "Next channel (PgUp, ] or Alt+])", "Previous channel (PgDn, [ or Alt+[)", &pal) {
                     Some(1) => actions.push(RemoteAction::ChDelta(1)),
                     Some(-1) => actions.push(RemoteAction::ChDelta(-1)),
                     _ => {}
@@ -487,7 +487,7 @@ pub fn show_skeuomorphic_remote(
                 if transport_key(ui, r_ff, "rem_ff", TransportGlyph::FastForward, st.vcr_shuttle_speed > 0.1, "VHS Fast-Forward picture search (Shift+Right or .)", &pal) {
                     actions.push(RemoteAction::VcrFastForward);
                 }
-                if transport_key(ui, r_rs, "rem_rst", TransportGlyph::Restart, false, "Restart from 0:00 / Retry stream (R)", &pal) {
+                if transport_key(ui, r_rs, "rem_rst", TransportGlyph::Restart, false, "Restart from 0:00 / Retry stream (R / Alt+R)", &pal) {
                     actions.push(RemoteAction::Restart);
                 }
                 y += th + 7.0;
@@ -495,39 +495,39 @@ pub fn show_skeuomorphic_remote(
                 let eg = 8.0;
                 let ew = (INNER_W - eg * 2.0) / 3.0;
                 let eh = 22.0;
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(ew, eh)), "rem_prev", "PREV", KeyRole::Dark, false, "Previous episode (P)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(ew, eh)), "rem_prev", "PREV", KeyRole::Dark, false, "Previous episode (P / Alt+P)", &pal) {
                     actions.push(RemoteAction::PrevEpisode);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + ew + eg, y), Vec2::new(ew, eh)), "rem_next", "NEXT", KeyRole::Dark, false, "Next episode (N)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + ew + eg, y), Vec2::new(ew, eh)), "rem_next", "NEXT", KeyRole::Dark, false, "Next episode (N / Alt+N)", &pal) {
                     actions.push(RemoteAction::NextEpisode);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (ew + eg) * 2.0, y), Vec2::new(ew, eh)), "rem_seen", "SEEN", KeyRole::Dark, false, "Toggle watched status (W)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (ew + eg) * 2.0, y), Vec2::new(ew, eh)), "rem_seen", "SEEN", KeyRole::Dark, false, "Toggle watched status (W / Alt+W)", &pal) {
                     actions.push(RemoteAction::ToggleSeen);
                 }
                 y += eh + 6.0;
 
                 // Audio track (SAP) & Subtitle / Closed Caption (CC) cycle keys
                 let tw2 = (INNER_W - eg) / 2.0;
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(tw2, eh)), "rem_audio", "AUDIO / SAP", KeyRole::Dark, false, "Cycle audio track / language (A)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(tw2, eh)), "rem_audio", "AUDIO / SAP", KeyRole::Dark, false, "Cycle audio track / language (A / Alt+A)", &pal) {
                     actions.push(RemoteAction::CycleAudio);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + tw2 + eg, y), Vec2::new(tw2, eh)), "rem_sub", "CC / SUB", KeyRole::Dark, false, "Cycle subtitles / closed captions (S or C)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + tw2 + eg, y), Vec2::new(tw2, eh)), "rem_sub", "CC / SUB", KeyRole::Dark, false, "Cycle subtitles / closed captions (S / C / Alt+S)", &pal) {
                     actions.push(RemoteAction::CycleSub);
                 }
                 y += eh + 6.0;
 
                 // Last Channel (JUMP) + 90s Trinitron Picture-in-Picture (PIP / SWAP / POS)
                 let pw4 = (INNER_W - eg * 3.0) / 4.0;
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(pw4, eh)), "rem_last", "LAST", KeyRole::Dark, false, "Jump to previous channel (L / Backspace)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(pw4, eh)), "rem_last", "LAST", KeyRole::Dark, false, "Jump to previous channel (L / Backspace / Alt+L)", &pal) {
                     actions.push(RemoteAction::LastChannel);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + pw4 + eg, y), Vec2::new(pw4, eh)), "rem_pip", "PIP", KeyRole::Dark, st.pip_active, "Toggle Picture-in-Picture — or send highlighted Guide channel to PiP (V)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + pw4 + eg, y), Vec2::new(pw4, eh)), "rem_pip", "PIP", KeyRole::Dark, st.pip_active, "Toggle Picture-in-Picture — or send highlighted Guide channel to PiP (V / Alt+V)", &pal) {
                     actions.push(RemoteAction::TogglePip);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 2.0, y), Vec2::new(pw4, eh)), "rem_swap", "SWAP", KeyRole::Dark, false, "Swap Main & PiP screens + audio focus (X)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 2.0, y), Vec2::new(pw4, eh)), "rem_swap", "SWAP", KeyRole::Dark, false, "Swap Main & PiP screens + audio focus (X / Alt+X)", &pal) {
                     actions.push(RemoteAction::PipSwap);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 3.0, y), Vec2::new(pw4, eh)), "rem_pos", "POS", KeyRole::Dark, false, "Cycle PiP corner & size (4 normal, then 4 large) (B)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (pw4 + eg) * 3.0, y), Vec2::new(pw4, eh)), "rem_pos", "POS", KeyRole::Dark, false, "Cycle PiP corner & size (4 normal, then 4 large) (B / Alt+B)", &pal) {
                     actions.push(RemoteAction::PipMove);
                 }
                 y += eh + 10.0;
@@ -547,13 +547,13 @@ pub fn show_skeuomorphic_remote(
                 let gap = 6.0;
                 let cw = (INNER_W - gap * 3.0) / 4.0;
                 let ch = 22.0;
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(cw, ch)), "rem_crop", "4:3", KeyRole::Dark, st.crop_43, "Crop widescreen video to fill 4:3 (Shift+Z)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0, y), Vec2::new(cw, ch)), "rem_crop", "4:3", KeyRole::Dark, st.crop_43, "Crop widescreen video to fill 4:3 (Shift+Z / Alt+Z)", &pal) {
                     actions.push(RemoteAction::ToggleCrop);
                 }
                 if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + cw + gap, y), Vec2::new(cw, ch)), "rem_pp", "1:1", KeyRole::Dark, false, "1:1 pixel-perfect phosphors (Ctrl+1)", &pal) {
                     actions.push(RemoteAction::PixelPerfect);
                 }
-                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (cw + gap) * 2.0, y), Vec2::new(cw, ch)), "rem_dg", "DGS", KeyRole::Dark, false, "Fire the CRT degaussing coil (D)", &pal) {
+                if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (cw + gap) * 2.0, y), Vec2::new(cw, ch)), "rem_dg", "DGS", KeyRole::Dark, false, "Fire the CRT degaussing coil (D / Alt+D)", &pal) {
                     actions.push(RemoteAction::Degauss);
                 }
                 if skeuo_key(ui, Rect::from_min_size(Pos2::new(x0 + (cw + gap) * 3.0, y), Vec2::new(cw, ch)), "rem_fs", "FULL", KeyRole::Dark, false, "Toggle fullscreen (F11)", &pal) {

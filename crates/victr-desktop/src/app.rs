@@ -11689,6 +11689,11 @@ impl CrtApp {
         if let Some(rp) = &self.retro_player {
             if retro_playing && !self.guide.active && !ctx.text_edit_focused() && !self.save_preset_open {
                 let mask = ctx.input(|i| {
+                    // Never leak Alt/Ctrl/Cmd TV shortcuts (e.g. Alt+X PiP swap, Alt+V PiP,
+                    // Alt+A audio, Ctrl+R record) into the console controller buttons!
+                    if i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command {
+                        return 0;
+                    }
                     let mut m: u32 = 0;
                     if i.key_down(egui::Key::ArrowUp) { m |= retro::BTN_UP; }
                     if i.key_down(egui::Key::ArrowDown) { m |= retro::BTN_DOWN; }
@@ -11844,8 +11849,11 @@ impl CrtApp {
                 self.toggle_current_favorite();
             }
 
-            // Volume (- / +) and Mute (M) always work like a real TV remote
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Minus)) {
+            // Volume (- / + / Alt+- / Alt+=) and Mute (M / Alt+M) always work like a real TV remote
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Minus)
+                    || i.consume_key(egui::Modifiers::ALT, egui::Key::Minus)
+            }) {
                 self.adjust_volume(-0.05);
                 remote_consumed = true;
             }
@@ -11853,32 +11861,54 @@ impl CrtApp {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
                     || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals)
+                    || i.consume_key(egui::Modifiers::ALT, egui::Key::Equals)
+                    || i.consume_key(egui::Modifiers::ALT, egui::Key::Plus)
+                    || i.consume_key(egui::Modifiers::ALT | egui::Modifiers::SHIFT, egui::Key::Equals)
             }) {
                 self.adjust_volume(0.05);
                 remote_consumed = true;
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::M)) {
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::M)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::M)
+            }) {
                 self.toggle_mute();
                 remote_consumed = true;
             }
-            if !game_keys_active
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Z))
-            {
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Z)
+                    || (!game_keys_active && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Z))
+            }) {
                 self.toggle_crop();
                 remote_consumed = true;
             }
-            if !game_keys_active
-                && !self.guide.active
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A))
+            if ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::D)
+                    || (!game_keys_active && !self.guide.active && i.consume_key(egui::Modifiers::NONE, egui::Key::D))
+            }) {
+                self.sim.degauss();
+                if self.s.magnetization > 0.001 {
+                    self.degauss_mag_start = Some(self.s.magnetization);
+                }
+                self.osd.show_action("DEGAUSS");
+                remote_consumed = true;
+            }
+            if !self.guide.active
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::A)
+                        || (!game_keys_active && i.consume_key(egui::Modifiers::NONE, egui::Key::A))
+                })
             {
                 self.cycle_audio_track();
                 remote_consumed = true;
             }
-            if !game_keys_active
-                && !self.guide.active
+            if !self.guide.active
                 && ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::S)
-                        || i.consume_key(egui::Modifiers::NONE, egui::Key::C)
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::S)
+                        || i.consume_key(egui::Modifiers::ALT, egui::Key::C)
+                        || (!game_keys_active
+                            && (i.consume_key(egui::Modifiers::NONE, egui::Key::S)
+                                || i.consume_key(egui::Modifiers::NONE, egui::Key::C)))
                 })
             {
                 self.cycle_sub_track();
@@ -11941,35 +11971,53 @@ impl CrtApp {
                 self.cycle_pip_corner();
                 remote_consumed = true;
             }
-            if self.s.chaos && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::K)) {
+            if self.s.chaos
+                && ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::K)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::K)
+                })
+            {
                 self.sim.whack();
                 remote_consumed = true;
             }
 
             if self.has_channels() {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::G)) {
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::G)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::G)
+                }) {
                     self.toggle_guide();
                     remote_consumed = true;
                 }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
-                        || i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket)
+                        || i.consume_key(egui::Modifiers::ALT, egui::Key::PageUp)
+                        || i.consume_key(egui::Modifiers::ALT, egui::Key::CloseBracket)
+                        || (!retro_playing && i.consume_key(egui::Modifiers::NONE, egui::Key::CloseBracket))
                 }) {
                     self.surf_channel(1);
                     remote_consumed = true;
                 }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)
-                        || i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket)
+                        || i.consume_key(egui::Modifiers::ALT, egui::Key::PageDown)
+                        || i.consume_key(egui::Modifiers::ALT, egui::Key::OpenBracket)
+                        || (!retro_playing && i.consume_key(egui::Modifiers::NONE, egui::Key::OpenBracket))
                 }) {
                     self.surf_channel(-1);
                     remote_consumed = true;
                 }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::I)) {
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::I)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::I)
+                }) {
                     self.show_info_osd();
                     remote_consumed = true;
                 }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::E)) {
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::E)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::E)
+                }) {
                     remote_consumed = true;
                     if self.guide.active {
                         if self.guide.picker_channel().is_some() {
@@ -11987,7 +12035,11 @@ impl CrtApp {
                         self.open_episode_picker(cur);
                     }
                 }
-                if (!game_keys_active || self.guide.active) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::W)) {
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::W)
+                        || ((!game_keys_active || self.guide.active)
+                            && i.consume_key(egui::Modifiers::NONE, egui::Key::W))
+                }) {
                     remote_consumed = true;
                     if let (true, Some((ch_num, idx))) = (self.guide.active, self.guide.picker_selected()) {
                         if let Some((iid, played)) = self
@@ -12002,11 +12054,21 @@ impl CrtApp {
                         self.toggle_current_watched();
                     }
                 }
-                if !self.guide.active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::N)) {
+                if !self.guide.active
+                    && ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::ALT, egui::Key::N)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::N)
+                    })
+                {
                     self.step_episode(1);
                     remote_consumed = true;
                 }
-                if !self.guide.active && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::P)) {
+                if !self.guide.active
+                    && ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::ALT, egui::Key::P)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::P)
+                    })
+                {
                     self.step_episode(-1);
                     remote_consumed = true;
                 }
@@ -12044,7 +12106,11 @@ impl CrtApp {
                     remote_consumed = true;
                 }
                 let teletext_showing = self.teletext_status().is_some();
-                if (!web_playing || self.guide.active || teletext_showing) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::R)) {
+                if ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::ALT, egui::Key::R)
+                        || ((!web_playing || self.guide.active || teletext_showing)
+                            && i.consume_key(egui::Modifiers::NONE, egui::Key::R))
+                }) {
                     if self.guide.active && self.guide.picker_selected().is_none() {
                         self.refresh_all_sources();
                         remote_consumed = true;
