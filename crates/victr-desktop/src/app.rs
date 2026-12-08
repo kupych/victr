@@ -3129,10 +3129,7 @@ impl CrtApp {
                 self.apply_pip_target_mode(target, true, false);
                 return;
             } else {
-                self.pip_swapped = false;
-                self.pip_audio_mix = 0.5;
-                self.pip_comp_cache = None;
-                self.sync_player_volumes();
+                self.prepare_main_for_non_video_while_swapped();
             }
         }
         self.apply_tune_target(target);
@@ -3336,26 +3333,41 @@ impl CrtApp {
             return;
         };
         // When PiP is swapped full-screen, tuning a video channel updates the BIG screen while
-        // keeping the corner channel (e.g. PuzzleScript / SNES) running untouched!
+        // keeping the corner channel untouched; tuning back to the channel already live in the
+        // corner swaps it right back to BIG without rebooting Chrome/emulators or duplicating it.
         if self.pip_is_big() {
-            if Self::channel_supports_pip(&ch) {
-                self.guide.active = false;
-                self.guide.close_picker();
-                self.start_pip_channel(number);
-                return;
-            } else if self.current_channel == Some(number) {
-                // Tuning back to the non-video channel (e.g. PuzzleScript) already live in the corner:
-                // swap it right back to full-screen without rebooting Chrome / losing game state!
+            if self.current_channel == Some(number) {
                 self.guide.active = false;
                 self.guide.close_picker();
                 self.swap_pip();
                 return;
-            } else {
-                // Non-video channel (e.g. switching to a different game): un-swap, keep audio balanced, and tune Main.
-                self.pip_swapped = false;
-                self.pip_audio_mix = 0.5;
-                self.pip_comp_cache = None;
-                self.sync_player_volumes();
+            } else if Self::channel_supports_pip(&ch) {
+                if let ChannelKind::Series { ref episodes, loaded_episodes, .. } = ch.kind {
+                    if !loaded_episodes {
+                        self.ensure_channel_episodes(&ch);
+                        if episodes.is_empty() {
+                            self.pending_tune_channel = Some(number);
+                            self.pending_tune_key = Some((ch.provider_id.clone(), ch.source_key.clone()));
+                            self.pending_surf_delta = surf_delta;
+                            self.sim.switch_channel();
+                            self.osd.show_channel(number, &ch.callsign, "TUNING...", self.s.mono);
+                            return;
+                        }
+                    }
+                } else if let ChannelKind::Block { ref items, pending_loads, .. } = ch.kind {
+                    if items.is_empty() && pending_loads {
+                        self.pending_tune_channel = Some(number);
+                        self.pending_tune_key = Some((ch.provider_id.clone(), ch.source_key.clone()));
+                        self.pending_surf_delta = surf_delta;
+                        self.sim.switch_channel();
+                        self.osd.show_channel(number, &ch.callsign, "LOADING BLOCK...", self.s.mono);
+                        return;
+                    }
+                }
+                self.guide.active = false;
+                self.guide.close_picker();
+                self.start_pip_channel(number);
+                return;
             }
         }
         if let ChannelKind::Series { ref episodes, loaded_episodes, .. } = ch.kind {
@@ -3395,10 +3407,18 @@ impl CrtApp {
             self.pending_tune_key = None;
             self.pending_surf_delta = None;
             // Advance current_channel past the off-air slot so pressing CH+/CH- again never loops back to it.
-            self.current_channel = Some(number);
+            if !self.pip_is_big() {
+                self.current_channel = Some(number);
+            }
             self.osd.show_action(&format!("CH {:02} OFF AIR", number));
             return;
         };
+        // Non-video channel (e.g. PuzzleScript / NES / SNES) tuned while PiP is swapped full-screen:
+        // move the corner video channel seamlessly into PiP so BIG opens the new channel while the
+        // corner keeps playing what was already there (instead of teleporting the old BIG into PiP!).
+        if self.pip_is_big() {
+            self.prepare_main_for_non_video_while_swapped();
+        }
         self.apply_tune_target(target);
     }
 
@@ -3768,6 +3788,110 @@ impl CrtApp {
                 self.osd
                     .show_action(&format!("PIP: CH {:02} {}", target.channel_number, target.callsign));
             }
+        }
+    }
+
+    /// Captures the video channel currently running on `Main` (at its live playback timestamp)
+    /// so it can be moved seamlessly into the PiP corner when a non-video channel takes `Main`.
+    fn snapshot_main_video_as_pip_target(&self) -> Option<TuneTarget> {
+        if self.web_player.is_some() || self.retro_player.is_some() || self.capture_player.is_some() {
+            return None;
+        }
+        if let Some(pending) = &self.pending_after_stinger {
+            if !web_channel::is_web_channel_url(&pending.stream_url)
+                && !retro::is_retro_url(&pending.stream_url)
+                && !capture::is_capture_url(&pending.stream_url)
+            {
+                return Some(pending.clone());
+            }
+            return None;
+        }
+        if self.player.is_none() {
+            return None;
+        }
+        let now_unix = chrono::Utc::now().timestamp();
+        if let Some(w) = &self.active_watch {
+            if let Some(ch) = self.channel_by_number(w.channel_number) {
+                if !Self::channel_supports_pip(ch) {
+                    return None;
+                }
+                let live_pos = self
+                    .player
+                    .as_ref()
+                    .map(|p| p.shared.lock().unwrap().pos)
+                    .filter(|p| p.is_finite() && *p >= 0.0)
+                    .unwrap_or(w.last_pos)
+                    .max(0.0);
+                if let Some(item) = ch.items().iter().find(|m| m.id == w.item_id) {
+                    let mut t = ch.tune_specific_item(item, false);
+                    if !matches!(ch.kind, ChannelKind::LiveStream { .. }) {
+                        t.start_secs = live_pos;
+                    }
+                    return Some(t);
+                }
+                if let Some(mut t) = ch.resolve_now(now_unix) {
+                    if !matches!(ch.kind, ChannelKind::LiveStream { .. }) {
+                        t.start_secs = live_pos;
+                    }
+                    return Some(t);
+                }
+            }
+        }
+        if let Some(ch_num) = self.current_channel {
+            if let Some(ch) = self.channel_by_number(ch_num) {
+                if Self::channel_supports_pip(ch) {
+                    return ch.resolve_now(now_unix);
+                }
+            }
+        }
+        None
+    }
+
+    /// Prepares `Main` to open a non-video channel (e.g. PuzzleScript / NES / SNES) while PiP is
+    /// currently swapped full-screen (`BIG = pip_player`, `SMALL = Main`):
+    /// - If `SMALL` (`Main`) is a video channel, moves it seamlessly into `pip_player` at its live
+    ///   timestamp and un-swaps so BIG switches to the new channel while PiP stays on the corner channel.
+    /// - If `SMALL` (`Main`) is also non-video (cannot run inside PiP), clears PiP silently instead
+    ///   of demoting the outgoing BIG channel back into the corner.
+    fn prepare_main_for_non_video_while_swapped(&mut self) {
+        let outgoing_big = self
+            .pip_watch
+            .as_ref()
+            .map(|w| w.channel_number)
+            .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number));
+        if let Some(corner_target) = self.snapshot_main_video_as_pip_target() {
+            let prev_main_img = self.video_image.clone();
+            self.pip_audio_mix = (1.0 - self.pip_audio_mix).clamp(0.0, 1.0);
+            self.pip_swapped = false;
+            self.pip_comp_cache = None;
+            self.badge_cache_key = None;
+            self.active_watch = None;
+            self.playing_stinger = false;
+            self.pending_after_stinger = None;
+            if outgoing_big.is_some() {
+                self.current_channel = outgoing_big;
+            }
+            self.apply_pip_target_mode(corner_target, false, true);
+            if self.pip_image.is_none() {
+                self.pip_image = prev_main_img;
+            }
+        } else {
+            self.pip_player = None;
+            self.pip_watch = None;
+            self.pip_image = None;
+            self.pip_frame_no = 0;
+            self.pip_last_ended_item = None;
+            self.pip_consecutive_skips = 0;
+            self.pip_playing_stinger = false;
+            self.pip_pending_after_stinger = None;
+            self.pip_swapped = false;
+            self.pip_audio_mix = 0.0;
+            self.pip_comp_cache = None;
+            self.badge_cache_key = None;
+            if outgoing_big.is_some() {
+                self.current_channel = outgoing_big;
+            }
+            self.sync_player_volumes();
         }
     }
 
