@@ -1427,6 +1427,7 @@ pub fn parse_puzzlescript_games_dat(js: &str, dat_url: &str, include_nsfw: bool)
             resume_secs: 0.0,
             artwork_id,
             stream_url: ensure_web_prefix(&play_url),
+            ..Default::default()
         });
     }
     Ok(out)
@@ -1610,6 +1611,7 @@ pub fn parse_pico8_bbs_lister(html: &str) -> Result<Vec<MediaItem>, String> {
             resume_secs: 0.0,
             artwork_id,
             stream_url: ensure_web_prefix(&play_url),
+            ..Default::default()
         });
     }
     Ok(out)

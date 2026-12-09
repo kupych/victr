@@ -295,6 +295,7 @@ fn build_channels_from_defs(defs: &[WebChannelDef]) -> Vec<Channel> {
                 resume_secs: 0.0,
                 artwork_id: String::new(),
                 stream_url: m.stream_url.trim().to_string(),
+                ..Default::default()
             })
             .collect();
 

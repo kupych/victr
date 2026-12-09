@@ -2645,6 +2645,10 @@ impl MusicVideoState {
                 resume_secs: 0.0,
                 artwork_id: t.thumbnail_url.clone(),
                 stream_url: t.youtube_url.clone(),
+                year: t.year,
+                series_name: t.artist.clone(),
+                origin_provider: "music_video".into(),
+                ..Default::default()
             });
         }
 
@@ -3847,6 +3851,7 @@ mod tests {
                 resume_secs: 0.0,
                 artwork_id: String::new(),
                 stream_url: url.into(),
+                ..Default::default()
             };
             let track = MusicVideoTrack {
                 artist: artist.into(),
@@ -4002,6 +4007,7 @@ mod tests {
             resume_secs: 0.0,
             artwork_id: String::new(),
             stream_url: url.into(),
+            ..Default::default()
         };
         let items = vec![
             mk_item("t0", 200.0, "https://www.youtube.com/watch?v=vid00000000"),

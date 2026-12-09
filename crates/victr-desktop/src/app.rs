@@ -86,14 +86,16 @@ enum AddChKind {
     WebPage,
     VideoFolder,
     BlockMix,
+    SmartQuery,
 }
 
 impl AddChKind {
-    const ALL: [AddChKind; 4] = [
+    const ALL: [AddChKind; 5] = [
         AddChKind::LiveStream,
         AddChKind::WebPage,
         AddChKind::VideoFolder,
         AddChKind::BlockMix,
+        AddChKind::SmartQuery,
     ];
 
     fn label(self) -> &'static str {
@@ -102,6 +104,7 @@ impl AddChKind {
             AddChKind::WebPage => "Website / Arcade",
             AddChKind::VideoFolder => "Video Folder",
             AddChKind::BlockMix => "TV Block (Mix)",
+            AddChKind::SmartQuery => "Smart (SQL)",
         }
     }
 }
@@ -298,6 +301,8 @@ struct ChannelManagerUi {
     add_block_shuffle: bool,
     add_block_live: bool,
     add_block_hide_sources: bool,
+    add_query: String,
+    add_smart_live: bool,
     add_msg: String,
     search: String,
     show_hidden: bool,
@@ -313,6 +318,9 @@ struct ChannelManagerUi {
     edit_url: String,
     edit_path: String,
     edit_stinger: String,
+    edit_is_smart: bool,
+    edit_query: String,
+    edit_smart_live: bool,
     edit_hidden: bool,
 }
 
@@ -333,6 +341,8 @@ impl Default for ChannelManagerUi {
             add_block_shuffle: false,
             add_block_live: true,
             add_block_hide_sources: false,
+            add_query: crate::smart_query::SMART_TEMPLATES[0].query.to_string(),
+            add_smart_live: false,
             add_msg: String::new(),
             search: String::new(),
             show_hidden: false,
@@ -348,6 +358,9 @@ impl Default for ChannelManagerUi {
             edit_url: String::new(),
             edit_path: String::new(),
             edit_stinger: String::new(),
+            edit_is_smart: false,
+            edit_query: String::new(),
+            edit_smart_live: false,
             edit_hidden: false,
         }
     }
@@ -507,6 +520,8 @@ pub struct CrtApp {
     web_profile_confirm_wipe: bool,
     new_type_name: String,
     channels_file_msg: String,
+    smart_catalog: Vec<crate::smart_query::CatalogRow>,
+    smart_shuffle_seed: u64,
     retro_selected_core: String,
     capture_windows: Vec<WindowInfo>,
     capture_monitors: Vec<String>,
@@ -1008,6 +1023,11 @@ impl CrtApp {
             web_profile_confirm_wipe: false,
             new_type_name: String::new(),
             channels_file_msg: String::new(),
+            smart_catalog: Vec::new(),
+            smart_shuffle_seed: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1),
             retro_selected_core: String::new(),
             capture_windows: Vec::new(),
             capture_monitors: Vec::new(),
@@ -2287,7 +2307,7 @@ impl CrtApp {
     fn is_empty_channel(ch: &Channel) -> bool {
         match &ch.kind {
             ChannelKind::Series { episodes, loaded_episodes: true, .. } => episodes.is_empty(),
-            ChannelKind::Block { items, pending_loads: false, .. } => items.is_empty(),
+            ChannelKind::Block { mode, items, pending_loads: false, .. } => mode != "smart" && items.is_empty(),
             ChannelKind::MovieGenre { movies, .. } => movies.is_empty(),
             _ => false,
         }
@@ -2333,6 +2353,21 @@ impl CrtApp {
         raw.extend(self.m3u.channels.iter().cloned());
         raw.extend(self.music_video.channels.iter().cloned());
         raw.extend(self.custom.channels.iter().cloned());
+        // Build unified cross-provider catalog & evaluate SQL Smart Channels before blocks/overrides.
+        let now_unix = chrono::Utc::now().timestamp();
+        self.smart_catalog = crate::smart_query::build_catalog(
+            &raw,
+            &[
+                ("jellyfin", &self.jellyfin.recent_episodes),
+                ("plex", &self.plex.recent_episodes),
+            ],
+        );
+        let smart_channels = channels_file::build_smart_channels(
+            &self.channels_file.cfg,
+            &self.smart_catalog,
+            now_unix,
+            self.smart_shuffle_seed,
+        );
         let block_res = channels_file::build_block_channels(&self.channels_file.cfg, &raw);
         if !block_res.hidden_source_keys.is_empty() {
             raw.retain(|c| {
@@ -2342,6 +2377,7 @@ impl CrtApp {
                     .any(|(p, sk)| c.provider_id == *p && c.source_key == *sk)
             });
         }
+        raw.extend(smart_channels);
         raw.extend(block_res.channels);
         for (prov, sid) in block_res.pending_episode_fetches {
             match prov.as_str() {
@@ -2635,16 +2671,43 @@ impl CrtApp {
             "folders" => self.folders.request_artwork(art_id),
             "m3u" => self.m3u.request_artwork(art_id),
             "custom" => self.custom.request_artwork(art_id),
-            "channels" => self.channels_file.request_artwork(art_id),
+            "channels" => {
+                if let Some(img) = self.channels_file.request_artwork(art_id) {
+                    return Some(img);
+                }
+                // Smart & Block channels carry artwork IDs from their origin provider (Jellyfin UUIDs,
+                // Plex `/library/...` paths, or local folder image files).
+                if art_id.starts_with("/library/") && self.plex.connected {
+                    self.plex.request_artwork(art_id)
+                } else if !art_id.starts_with("http://")
+                    && !art_id.starts_with("https://")
+                    && !art_id.contains('/')
+                    && !art_id.contains('\\')
+                    && self.jellyfin.connected
+                {
+                    self.jellyfin.request_artwork(art_id)
+                } else {
+                    self.folders.request_artwork(art_id)
+                }
+            }
             _ => None,
         }
     }
 
+    fn item_origin_provider(&self, channel_number: u16, item_id: &str) -> String {
+        if let Some(ch) = self.channel_by_number(channel_number) {
+            if let Some(it) = ch.items().iter().find(|m| m.id == item_id) {
+                if !it.origin_provider.is_empty() {
+                    return it.origin_provider.clone();
+                }
+            }
+            return ch.provider_id.clone();
+        }
+        String::new()
+    }
+
     fn set_channel_item_played(&mut self, channel_number: u16, item_id: &str, played: bool) {
-        let provider_id = self
-            .channel_by_number(channel_number)
-            .map(|c| c.provider_id.clone())
-            .unwrap_or_default();
+        let provider_id = self.item_origin_provider(channel_number, item_id);
         match provider_id.as_str() {
             "jellyfin" => self.jellyfin.set_item_played(item_id, played),
             "plex" => self.plex.set_item_played(item_id, played),
@@ -2663,7 +2726,9 @@ impl CrtApp {
 
     fn finish_active_watch(&mut self) {
         let Some(w) = self.active_watch.take() else { return };
-        match w.provider_id.as_str() {
+        let eff_prov = self.item_origin_provider(w.channel_number, &w.item_id);
+        let prov = if eff_prov.is_empty() { w.provider_id.as_str() } else { eff_prov.as_str() };
+        match prov {
             "jellyfin" => self.jellyfin.finish_watch(),
             "plex" => self.plex.finish_watch(),
             "folders" => {
@@ -3075,9 +3140,14 @@ impl CrtApp {
             last_pos: target.start_secs,
             last_paused: false,
         });
-        if target.provider_id == "jellyfin" {
+        let scrobble_prov = if !target.item.origin_provider.is_empty() {
+            target.item.origin_provider.as_str()
+        } else {
+            target.provider_id.as_str()
+        };
+        if scrobble_prov == "jellyfin" {
             self.jellyfin.begin_watch(&target);
-        } else if target.provider_id == "plex" {
+        } else if scrobble_prov == "plex" {
             self.plex.begin_watch(&target);
         } else if target.provider_id == "channels" && !target.item.id.is_empty() && target.item.id != target.source_key {
             self.channels_file.record_last_item(&target.source_key, &target.item.id);
@@ -4610,6 +4680,7 @@ impl CrtApp {
                                     AddChKind::WebPage => "e.g. WeatherStar 4000+",
                                     AddChKind::VideoFolder => "e.g. 90s Cartoons",
                                     AddChKind::BlockMix => "e.g. Saturday Morning Cartoons",
+                                    AddChKind::SmartQuery => "e.g. New Episodes",
                                 })
                                 .desired_width(210.0),
                         );
@@ -4723,6 +4794,82 @@ impl CrtApp {
                                     .on_hover_text("Hide the separate channels for these shows so they only appear in this block");
                             });
                         }
+                        AddChKind::SmartQuery => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Templates:").weak().small());
+                                for tmpl in crate::smart_query::SMART_TEMPLATES {
+                                    if ui.small_button(tmpl.label).clicked() {
+                                        self.ch_mgr.add_name = tmpl.name.into();
+                                        self.ch_mgr.add_callsign = tmpl.callsign.into();
+                                        self.ch_mgr.add_query = tmpl.query.into();
+                                        self.ch_mgr.add_smart_live = tmpl.live;
+                                        self.ch_mgr.add_msg.clear();
+                                    }
+                                }
+                            });
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.ch_mgr.add_query)
+                                    .code_editor()
+                                    .desired_rows(4)
+                                    .desired_width(410.0)
+                                    .hint_text("SELECT * FROM episodes WHERE NOT played AND (added >= -7d OR aired >= -7d) GROUP BY series PICK MIN(season, episode) ORDER BY newest DESC"),
+                            );
+                            let now_unix = chrono::Utc::now().timestamp();
+                            match crate::smart_query::run_query(
+                                &self.ch_mgr.add_query,
+                                &self.smart_catalog,
+                                now_unix,
+                                self.smart_shuffle_seed,
+                            ) {
+                                Ok(rows) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "✓ {} matching item{} right now (catalog: {} items)",
+                                            rows.len(),
+                                            if rows.len() == 1 { "" } else { "s" },
+                                            self.smart_catalog.len()
+                                        ))
+                                        .small()
+                                        .color(Color32::from_rgb(138, 240, 178)),
+                                    );
+                                    let preview = crate::smart_query::rows_to_media_items(&rows);
+                                    for (pi, it) in preview.iter().take(5).enumerate() {
+                                        ui.label(
+                                            RichText::new(format!("  {}. {}", pi + 1, it.short_label()))
+                                                .small()
+                                                .weak()
+                                                .monospace(),
+                                        );
+                                    }
+                                    if preview.len() > 5 {
+                                        ui.label(
+                                            RichText::new(format!("  … and {} more", preview.len() - 5))
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    ui.label(
+                                        RichText::new(format!("SQL error: {err}"))
+                                            .small()
+                                            .color(Color32::from_rgb(245, 132, 118)),
+                                    );
+                                }
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut self.ch_mgr.add_smart_live, "24/7 Live broadcast clock")
+                                    .on_hover_text("Off = play from top / next unwatched from 0:00 (recommended for New Episodes). On = drop in mid-video on a 24/7 schedule.");
+                                ui.label(RichText::new("Fields ?").small().weak().underline()).on_hover_text(
+                                    "Sources: episodes, movies, music, videos, all\n\
+                                     Fields: played, unwatched, in_progress, next_up, favorite, special,\n\
+                                     added, aired, newest, year, season, episode, runtime, title, series, genre, provider\n\
+                                     Ops: = != < <= > >= CONTAINS LIKE IN BETWEEN AND OR NOT\n\
+                                     Durations: -7d, -24h, -2w, -30d, NOW() - 7d, 30m, 2h\n\
+                                     Grouping: GROUP BY series PICK MIN(season, episode)  |  ONE PER series BY ...",
+                                );
+                            });
+                        }
                     }
 
                     let mut prof_val = self.ch_mgr.add_profile.clone();
@@ -4762,6 +4909,7 @@ impl CrtApp {
                                             name,
                                             callsign: cs,
                                             kind: "live".into(),
+                                            query: String::new(),
                                             channel_type: "live".into(),
                                             profile: prof,
                                             stream_url: u,
@@ -4777,7 +4925,7 @@ impl CrtApp {
                                             shows: Vec::new(),
                                             genres: Vec::new(),
                                             mode: String::new(),
-                                            live: true,
+                                            live: Some(true),
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
                                             stinger: None,
@@ -4808,6 +4956,7 @@ impl CrtApp {
                                             name,
                                             callsign: cs,
                                             kind: kind.into(),
+                                            query: String::new(),
                                             channel_type: "web".into(),
                                             profile: prof,
                                             stream_url: u,
@@ -4823,7 +4972,7 @@ impl CrtApp {
                                             shows: Vec::new(),
                                             genres: Vec::new(),
                                             mode: String::new(),
-                                            live: true,
+                                            live: Some(true),
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
                                             stinger: None,
@@ -4851,6 +5000,7 @@ impl CrtApp {
                                             name: folder_name,
                                             callsign: cs,
                                             kind: "folder".into(),
+                                            query: String::new(),
                                             channel_type: "series".into(),
                                             profile: prof,
                                             stream_url: String::new(),
@@ -4866,7 +5016,7 @@ impl CrtApp {
                                             shows: Vec::new(),
                                             genres: Vec::new(),
                                             mode: String::new(),
-                                            live: true,
+                                            live: Some(true),
                                             hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
                                             stinger: None,
@@ -4884,6 +5034,7 @@ impl CrtApp {
                                             name,
                                             callsign: cs,
                                             kind: "block".into(),
+                                            query: String::new(),
                                             channel_type: "series".into(),
                                             profile: prof,
                                             stream_url: String::new(),
@@ -4899,8 +5050,46 @@ impl CrtApp {
                                             shows: self.ch_mgr.add_block_shows.clone(),
                                             genres: Vec::new(),
                                             mode: if self.ch_mgr.add_block_shuffle { "shuffle" } else { "alternate" }.into(),
-                                            live: self.ch_mgr.add_block_live,
+                                            live: Some(self.ch_mgr.add_block_live),
                                             hide_sources: self.ch_mgr.add_block_hide_sources,
+                                            badge: self.ch_mgr.add_badge.to_opt(),
+                                            stinger: None,
+                                        })
+                                    }
+                                }
+                                AddChKind::SmartQuery => {
+                                    let q = self.ch_mgr.add_query.trim().to_string();
+                                    if name.is_empty() {
+                                        err = Some("Give the smart channel a name.".into());
+                                        None
+                                    } else if let Err(parse_err) = crate::smart_query::parse_query(&q) {
+                                        err = Some(format!("SQL query error: {parse_err}"));
+                                        None
+                                    } else {
+                                        Some(channels_file::FileChannelDef {
+                                            number: num,
+                                            id: String::new(),
+                                            name,
+                                            callsign: cs,
+                                            kind: "smart".into(),
+                                            query: q,
+                                            channel_type: String::new(),
+                                            profile: prof,
+                                            stream_url: String::new(),
+                                            path: String::new(),
+                                            group: "Smart".into(),
+                                            genre: String::new(),
+                                            now_title: String::new(),
+                                            overview: String::new(),
+                                            artwork_url: String::new(),
+                                            is_favorite: false,
+                                            enabled: true,
+                                            items: Vec::new(),
+                                            shows: Vec::new(),
+                                            genres: Vec::new(),
+                                            mode: "smart".into(),
+                                            live: Some(self.ch_mgr.add_smart_live),
+                                            hide_sources: false,
                                             badge: self.ch_mgr.add_badge.to_opt(),
                                             stinger: None,
                                         })
@@ -5024,8 +5213,14 @@ impl CrtApp {
                                         format!("cfg:{}", def.id.trim())
                                     };
                                     let block_id = format!("cfg:block:{idx}:{}", def.name.trim());
+                                    let smart_id = if def.id.trim().is_empty() {
+                                        format!("smart:{idx}:{}", def.name.trim())
+                                    } else {
+                                        format!("smart:{}", def.id.trim())
+                                    };
                                     ch.source_key == expected_id
                                         || ch.source_key == block_id
+                                        || ch.source_key == smart_id
                                         || def.name.eq_ignore_ascii_case(&ch.name)
                                 })
                             } else {
@@ -5089,6 +5284,9 @@ impl CrtApp {
                                                 self.ch_mgr.edit_url = def.stream_url.clone();
                                                 self.ch_mgr.edit_path = def.path.clone();
                                                 self.ch_mgr.edit_stinger = def.stinger.clone().unwrap_or_default();
+                                                self.ch_mgr.edit_is_smart = def.is_smart();
+                                                self.ch_mgr.edit_query = def.query.clone();
+                                                self.ch_mgr.edit_smart_live = def.is_live_clock();
                                                 self.ch_mgr.edit_hidden = !def.enabled;
                                             } else {
                                                 let existing_ov = self
@@ -5121,6 +5319,9 @@ impl CrtApp {
                                                 );
                                                 self.ch_mgr.edit_url.clear();
                                                 self.ch_mgr.edit_path.clear();
+                                                self.ch_mgr.edit_is_smart = false;
+                                                self.ch_mgr.edit_query.clear();
+                                                self.ch_mgr.edit_smart_live = false;
                                                 self.ch_mgr.edit_stinger = existing_ov
                                                     .as_ref()
                                                     .and_then(|o| o.stinger.clone())
@@ -5195,6 +5396,42 @@ impl CrtApp {
                                                             .desired_width(320.0),
                                                     );
                                                 });
+                                            }
+                                            if self.ch_mgr.edit_is_smart {
+                                                ui.label(RichText::new("SQL Query").small().weak());
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut self.ch_mgr.edit_query)
+                                                        .code_editor()
+                                                        .desired_rows(4)
+                                                        .desired_width(385.0),
+                                                );
+                                                let now_unix = chrono::Utc::now().timestamp();
+                                                match crate::smart_query::run_query(
+                                                    &self.ch_mgr.edit_query,
+                                                    &self.smart_catalog,
+                                                    now_unix,
+                                                    self.smart_shuffle_seed,
+                                                ) {
+                                                    Ok(rows) => {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "✓ {} match{}",
+                                                                rows.len(),
+                                                                if rows.len() == 1 { "" } else { "es" }
+                                                            ))
+                                                            .small()
+                                                            .color(Color32::from_rgb(138, 240, 178)),
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        ui.label(
+                                                            RichText::new(format!("SQL error: {err}"))
+                                                                .small()
+                                                                .color(Color32::from_rgb(245, 132, 118)),
+                                                        );
+                                                    }
+                                                }
+                                                ui.checkbox(&mut self.ch_mgr.edit_smart_live, "24/7 Live broadcast clock");
                                             }
                                         }
                                         let mut edit_prof = self.ch_mgr.edit_profile.clone();
@@ -5355,6 +5592,10 @@ impl CrtApp {
                             }
                             if !self.ch_mgr.edit_path.trim().is_empty() {
                                 def.path = self.ch_mgr.edit_path.trim().to_string();
+                            }
+                            if self.ch_mgr.edit_is_smart {
+                                def.query = self.ch_mgr.edit_query.trim().to_string();
+                                def.live = Some(self.ch_mgr.edit_smart_live);
                             }
                             let _ = self.channels_file.upsert_inline_channel(Some(idx), def);
                         }
@@ -12502,27 +12743,38 @@ impl CrtApp {
                 if dur > 10.0 {
                     w.duration_secs = dur;
                 }
-                if w.provider_id == "jellyfin" {
+                let eff_prov = if w.provider_id == "channels" {
+                    self.lineup
+                        .iter()
+                        .find(|c| c.number == w.channel_number)
+                        .and_then(|c| c.items().iter().find(|m| m.id == w.item_id))
+                        .map(|m| m.origin_provider.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(w.provider_id.as_str())
+                        .to_string()
+                } else {
+                    w.provider_id.clone()
+                };
+                if eff_prov == "jellyfin" {
                     if self.jellyfin.tick_watch(real_dt, pos, dur, paused) {
                         w.marked_played = true;
                         rebuild_after_tick = true;
                     }
-                } else if w.provider_id == "plex" {
+                } else if eff_prov == "plex" {
                     if self.plex.tick_watch(real_dt, pos, dur, paused) {
                         w.marked_played = true;
                         rebuild_after_tick = true;
                     }
-                } else if (w.provider_id == "folders" || w.provider_id == "custom") && w.dwell_secs >= 20.0 {
+                } else if (eff_prov == "folders" || eff_prov == "custom") && w.dwell_secs >= 20.0 {
                     let hit_90 = !w.marked_played && w.duration_secs > 30.0 && pos >= w.duration_secs * 0.90;
                     if hit_90 || w.dwell_secs - w.last_progress_secs >= 15.0 {
                         w.last_progress_secs = w.dwell_secs;
                         let iid = w.item_id.clone();
                         let d = w.duration_secs;
-                        let prov = w.provider_id.clone();
                         if hit_90 {
                             w.marked_played = true;
                         }
-                        if prov == "folders" {
+                        if eff_prov == "folders" {
                             self.folders.save_resume(&iid, pos, d);
                         } else {
                             self.custom.save_resume(&iid, pos, d);

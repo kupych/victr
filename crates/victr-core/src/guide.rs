@@ -927,6 +927,7 @@ mod tests {
                     resume_secs: 0.0,
                     artwork_id: "s1".into(),
                     stream_url: "http://example/e1".into(),
+                    ..Default::default()
                 }],
                 next_up_episode_id: Some("e1".into()),
                 loaded_episodes: true,

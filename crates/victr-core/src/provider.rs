@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub type ArtworkImage = Arc<(usize, usize, Vec<u8>)>;
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct MediaItem {
     pub id: String,
     pub title: String,
@@ -23,6 +23,25 @@ pub struct MediaItem {
     pub artwork_id: String,
     /// Direct playable path or stream URL (local file path, Jellyfin/Plex HTTP stream, or HLS `.m3u8`).
     pub stream_url: String,
+    /// Unix timestamp (seconds) when this item was added to the library / file mtime.
+    #[serde(default)]
+    pub added_at: Option<i64>,
+    /// Unix timestamp (seconds) when this episode/movie originally aired / premiered.
+    #[serde(default)]
+    pub aired_at: Option<i64>,
+    /// Release / premiere year (e.g. `1994`, `2026`).
+    #[serde(default)]
+    pub year: Option<u16>,
+    /// Optional origin series/show title (useful in multi-show smart/block channels).
+    #[serde(default)]
+    pub series_name: String,
+    /// Optional genre tags (e.g. `["Comedy", "Animation"]`).
+    #[serde(default)]
+    pub genres: Vec<String>,
+    /// Optional origin provider id (`"jellyfin"`, `"plex"`, `"folders"`, `"music_video"`) so
+    /// multi-source smart/block channels scrobble, toggle watched, and load artwork via the source.
+    #[serde(default)]
+    pub origin_provider: String,
 }
 
 impl MediaItem {
@@ -482,6 +501,7 @@ impl Channel {
                     resume_secs: 0.0,
                     artwork_id: self.artwork_id.clone(),
                     stream_url: stream_url.clone(),
+                    ..Default::default()
                 };
                 Some(TuneTarget {
                     channel_number: self.number,
@@ -1061,6 +1081,7 @@ mod tests {
             resume_secs: 0.0,
             artwork_id: String::new(),
             stream_url: "/tmp/ep1.mkv".into(),
+            ..Default::default()
         };
         let mov = MediaItem {
             id: "m1".into(),
@@ -1073,6 +1094,7 @@ mod tests {
             resume_secs: 0.0,
             artwork_id: String::new(),
             stream_url: "/tmp/diehard.mkv".into(),
+            ..Default::default()
         };
         let raw = vec![
             Channel {
@@ -1196,6 +1218,7 @@ mod tests {
             resume_secs: 0.0,
             artwork_id: String::new(),
             stream_url: format!("web://https://example.org/{id}"),
+            ..Default::default()
         };
         let mut channels = vec![Channel {
             number: 71,

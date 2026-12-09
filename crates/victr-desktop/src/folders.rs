@@ -282,22 +282,38 @@ fn build_media_item(
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Video");
     let (season, episode, title) = parse_episode_filename(stem, folder_season);
     let ws = watch_state.get(&path_str);
+    let added_at = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    let series_name = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
     MediaItem {
         id: path_str.clone(),
         title: if title.is_empty() { stem.to_string() } else { title },
         season,
         episode,
-        overview: path
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(|n| format!("Local file · {n}"))
-            .unwrap_or_else(|| "Local video file".into()),
+        overview: if series_name.is_empty() {
+            "Local video file".into()
+        } else {
+            format!("Local file · {series_name}")
+        },
         runtime_secs: default_runtime_secs,
         played: ws.map(|w| w.played).unwrap_or(false),
         resume_secs: ws.map(|w| w.resume_secs).unwrap_or(0.0),
         artwork_id: fallback_art.to_string(),
         stream_url: path_str,
+        added_at,
+        aired_at: None,
+        year: None,
+        series_name,
+        genres: Vec::new(),
+        origin_provider: "folders".into(),
     }
 }
 

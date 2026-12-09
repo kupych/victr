@@ -254,6 +254,8 @@ struct PlexMetadata {
     rating_key: String,
     #[serde(rename = "grandparentRatingKey", default)]
     grandparent_rating_key: Option<String>,
+    #[serde(rename = "grandparentTitle", default)]
+    grandparent_title: Option<String>,
     #[serde(default)]
     title: String,
     #[serde(default)]
@@ -262,6 +264,12 @@ struct PlexMetadata {
     parent_index: Option<i32>,
     #[serde(default)]
     index: Option<i32>,
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(rename = "addedAt", default)]
+    added_at: Option<i64>,
+    #[serde(rename = "originallyAvailableAt", default)]
+    originally_available_at: Option<String>,
     #[serde(default)]
     duration: Option<i64>,
     #[serde(rename = "viewOffset", default)]
@@ -313,6 +321,34 @@ impl PlexMetadata {
         let resume_secs = self.view_offset.unwrap_or(0) as f64 / 1000.0;
         let played = self.view_count.unwrap_or(0) > 0;
         let stream_url = build_stream_url(base, token, self.first_part_key());
+        let aired_at = self.originally_available_at.as_deref().and_then(|s| {
+            let t = s.trim();
+            if t.len() >= 10 {
+                chrono::NaiveDate::parse_from_str(&t[..10], "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .map(|dt| dt.and_utc().timestamp())
+            } else {
+                None
+            }
+        });
+        let year = self
+            .year
+            .and_then(|y| u16::try_from(y).ok())
+            .filter(|&y| (1900..=2200).contains(&y))
+            .or_else(|| {
+                self.originally_available_at
+                    .as_deref()
+                    .and_then(|s| s.get(..4))
+                    .and_then(|y| y.parse::<u16>().ok())
+                    .filter(|&y| (1900..=2200).contains(&y))
+            });
+        let genres: Vec<String> = self
+            .genres
+            .iter()
+            .map(|g| g.tag.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
         MediaItem {
             id: self.rating_key.clone(),
             title: self.title.clone(),
@@ -324,6 +360,12 @@ impl PlexMetadata {
             resume_secs,
             artwork_id: self.preferred_art(fallback_art),
             stream_url,
+            added_at: self.added_at,
+            aired_at,
+            year,
+            series_name: self.grandparent_title.clone().unwrap_or_default(),
+            genres,
+            origin_provider: "plex".into(),
         }
     }
 }
@@ -366,7 +408,12 @@ pub fn fetch_series_episodes(server_url: &str, token: &str, rating_key: &str) ->
     Ok(eps)
 }
 
+#[allow(dead_code)]
 pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> {
+    fetch_lineup_with_recent(cfg).map(|(s, chs, _)| (s, chs))
+}
+
+pub fn fetch_lineup_with_recent(cfg: &PlexConfig) -> Result<(String, Vec<Channel>, Vec<(String, MediaItem)>), String> {
     let base = cfg.normalized_url();
     let tok = cfg.token.trim();
     if base.is_empty() || tok.is_empty() {
@@ -399,9 +446,10 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         }
     }
 
-    // 3. Library sections
+    // 3. Library sections + recently added episodes
     let sections: PlexEnvelope = get_json(&agent, &format!("{base}/library/sections"), tok)?;
     let mut raw_shows: Vec<PlexMetadata> = Vec::new();
+    let mut raw_recent_eps: Vec<PlexMetadata> = Vec::new();
     let mut by_genre: BTreeMap<String, Vec<MediaItem>> = BTreeMap::new();
 
     for sec in &sections.container.directories {
@@ -411,6 +459,16 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         if sec.kind.eq_ignore_ascii_case("show") {
             if let Ok(env) = get_json::<PlexEnvelope>(&agent, &format!("{base}/library/sections/{}/all?type=2", sec.key), tok) {
                 raw_shows.extend(env.container.metadata);
+            }
+            if let Ok(env) = get_json::<PlexEnvelope>(
+                &agent,
+                &format!(
+                    "{base}/library/sections/{}/all?type=4&sort=addedAt:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=200",
+                    sec.key
+                ),
+                tok,
+            ) {
+                raw_recent_eps.extend(env.container.metadata);
             }
         } else if sec.kind.eq_ignore_ascii_case("movie") {
             if let Ok(env) = get_json::<PlexEnvelope>(&agent, &format!("{base}/library/sections/{}/all?type=1", sec.key), tok) {
@@ -439,6 +497,41 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         }
     }
 
+    let mut show_genres: HashMap<String, Vec<String>> = HashMap::new();
+    let mut show_names: HashMap<String, String> = HashMap::new();
+    for s in &raw_shows {
+        let gs: Vec<String> = s
+            .genres
+            .iter()
+            .map(|g| g.tag.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        if !gs.is_empty() {
+            show_genres.insert(s.rating_key.clone(), gs);
+        }
+        show_names.insert(s.rating_key.clone(), s.title.clone());
+    }
+
+    let mut recent_episodes: Vec<(String, MediaItem)> = Vec::new();
+    for ep in raw_recent_eps {
+        if ep.rating_key.is_empty() || ep.first_part_key().is_empty() {
+            continue;
+        }
+        let sid = ep.grandparent_rating_key.clone().unwrap_or_default();
+        let mut item = ep.to_media_item(&base, tok, "", 1800.0);
+        if item.series_name.is_empty() {
+            if let Some(sn) = show_names.get(&sid) {
+                item.series_name = sn.clone();
+            }
+        }
+        if item.genres.is_empty() {
+            if let Some(gs) = show_genres.get(&sid) {
+                item.genres = gs.clone();
+            }
+        }
+        recent_episodes.push((sid, item));
+    }
+
     // Sort shows so On Deck shows pre-fetch episodes first
     raw_shows.sort_by(|a, b| {
         let ra = next_up_order.get(&a.rating_key).copied().unwrap_or(usize::MAX);
@@ -455,7 +548,7 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         let next_ep = next_up_by_series.remove(&s.rating_key);
         let next_ep_id = next_ep.as_ref().map(|e| e.id.clone());
         let art = s.preferred_art("");
-        let (episodes, loaded) = if s.leaf_count == Some(0) && next_ep.is_none() {
+        let (mut episodes, loaded) = if s.leaf_count == Some(0) && next_ep.is_none() {
             (Vec::new(), true)
         } else if i < 8 {
             match fetch_series_episodes(&base, tok, &s.rating_key) {
@@ -465,6 +558,17 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         } else {
             (next_ep.into_iter().collect(), false)
         };
+        let s_genres = show_genres.get(&s.rating_key);
+        for ep in &mut episodes {
+            if ep.series_name.is_empty() {
+                ep.series_name = s.title.clone();
+            }
+            if ep.genres.is_empty() {
+                if let Some(gs) = s_genres {
+                    ep.genres = gs.clone();
+                }
+            }
+        }
         channels.push(Channel {
             number: 0,
             provider_id: "plex".into(),
@@ -515,7 +619,7 @@ pub fn fetch_lineup(cfg: &PlexConfig) -> Result<(String, Vec<Channel>), String> 
         });
     }
 
-    Ok((server_name, channels))
+    Ok((server_name, channels, recent_episodes))
 }
 
 pub fn trigger_library_refresh(server_url: &str, token: &str) -> Result<(), String> {
@@ -612,7 +716,7 @@ fn scrobble_with_agent(
 // ------------------------------------------------------------------ Async Manager
 
 enum PlexEvent {
-    LineupLoaded(Result<(String, Vec<Channel>), String>),
+    LineupLoaded(Result<(String, Vec<Channel>, Vec<(String, MediaItem)>), String>),
     EpisodesLoaded(String, Result<Vec<MediaItem>, String>),
     ScanTriggered(Result<(), String>),
     PlayedSynced(Result<(), String>),
@@ -623,6 +727,8 @@ pub struct PlexManager {
     pub cfg: PlexConfig,
     pub server_name: String,
     pub channels: Vec<Channel>,
+    /// Recently added episodes across all Plex TV sections `(series_id, item)`.
+    pub recent_episodes: Vec<(String, MediaItem)>,
     pub connected: bool,
     pub busy: bool,
     pub status: String,
@@ -643,6 +749,7 @@ impl PlexManager {
             cfg: PlexConfig::default(),
             server_name: String::new(),
             channels: Vec::new(),
+            recent_episodes: Vec::new(),
             connected: false,
             busy: false,
             status: String::new(),
@@ -682,7 +789,7 @@ impl PlexManager {
         self.last_sync_at = Some(std::time::Instant::now());
         self.status = "Loading Plex channels…".into();
         std::thread::spawn(move || {
-            let res = fetch_lineup(&cfg);
+            let res = fetch_lineup_with_recent(&cfg);
             ev.lock().unwrap().push(PlexEvent::LineupLoaded(res));
         });
     }
@@ -697,7 +804,7 @@ impl PlexManager {
         self.busy = true;
         self.last_sync_at = Some(std::time::Instant::now());
         std::thread::spawn(move || {
-            let res = fetch_lineup(&cfg);
+            let res = fetch_lineup_with_recent(&cfg);
             ev.lock().unwrap().push(PlexEvent::LineupLoaded(res));
         });
     }
@@ -720,6 +827,7 @@ impl PlexManager {
     pub fn disconnect(&mut self) {
         self.finish_watch();
         self.channels.clear();
+        self.recent_episodes.clear();
         self.artwork_cache.clear();
         self.episodes_loading.clear();
         self.episodes_failed_at.clear();
@@ -830,6 +938,14 @@ impl PlexManager {
                 ChannelKind::Guide | ChannelKind::LiveStream { .. } | ChannelKind::Block { .. } => {}
             }
         }
+        for (_, ep) in &mut self.recent_episodes {
+            if ep.id == item_id {
+                ep.played = played;
+                if played {
+                    ep.resume_secs = 0.0;
+                }
+            }
+        }
         if let Some(w) = &mut self.active_watch {
             if w.item_id == item_id {
                 w.marked_played = played;
@@ -850,7 +966,7 @@ impl PlexManager {
 
     pub fn begin_watch(&mut self, target: &TuneTarget) {
         self.finish_watch();
-        if target.provider_id != "plex" {
+        if target.provider_id != "plex" && target.item.origin_provider != "plex" {
             return;
         }
         self.active_watch = Some(ActiveWatch {
@@ -1013,11 +1129,12 @@ impl PlexManager {
                     self.busy = false;
                     let was_bg = std::mem::take(&mut self.background_refresh);
                     match res {
-                        Ok((srv_name, chs)) => {
+                        Ok((srv_name, chs, recent)) => {
                             let n_series = chs.iter().filter(|c| matches!(c.kind, ChannelKind::Series { .. })).count();
                             let n_genres = chs.iter().filter(|c| matches!(c.kind, ChannelKind::MovieGenre { .. })).count();
                             self.server_name = srv_name;
                             self.channels = chs;
+                            self.recent_episodes = recent;
                             self.connected = true;
                             self.episodes_loading.clear();
                             self.last_sync_at = Some(std::time::Instant::now());
@@ -1117,7 +1234,7 @@ mod tests {
         let base = format!("http://{addr}");
 
         let srv = std::thread::spawn(move || {
-            for _ in 0..8 {
+            for _ in 0..9 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
@@ -1134,6 +1251,8 @@ mod tests {
                     r#"{"MediaContainer":{"Directory":[{"key":"1","type":"show","title":"TV Shows"},{"key":"2","type":"movie","title":"Movies"}]}}"#
                 } else if first_line.starts_with("GET /library/sections/1/all?type=2 ") {
                     r#"{"MediaContainer":{"Metadata":[{"ratingKey":"100","title":"The Simpsons","summary":"Springfield family.","art":"/library/metadata/100/art/1"}]}}"#
+                } else if first_line.starts_with("GET /library/sections/1/all?type=4") {
+                    r#"{"MediaContainer":{"Metadata":[{"ratingKey":"102","grandparentRatingKey":"100","grandparentTitle":"The Simpsons","title":"Bart the Genius","parentIndex":1,"index":2,"addedAt":1765100000,"duration":1380000,"viewOffset":120000,"Media":[{"Part":[{"key":"/library/parts/102/file.mkv"}]}]}]}}"#
                 } else if first_line.starts_with("GET /library/sections/2/all?type=1 ") {
                     r#"{"MediaContainer":{"Metadata":[{"ratingKey":"200","title":"Blade Runner","summary":"Replicants.","duration":7020000,"Genre":[{"tag":"Sci-Fi"}],"Media":[{"Part":[{"key":"/library/parts/200/br.mkv"}]}]}]}}"#
                 } else if first_line.starts_with("GET /library/metadata/100/allLeaves ") {

@@ -27,6 +27,7 @@ mod plex;
 mod recorder;
 mod remote_ui;
 mod retro;
+mod smart_query;
 mod sys_check;
 mod updater;
 mod web_channel;

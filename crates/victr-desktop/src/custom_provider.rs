@@ -301,6 +301,8 @@ pub fn parse_custom_provider_json(
                                 m.artwork_url
                             },
                             stream_url: m.stream_url.trim().to_string(),
+                            origin_provider: "custom".into(),
+                            ..Default::default()
                         }
                     })
                     .collect();
@@ -348,6 +350,8 @@ pub fn parse_custom_provider_json(
                                 m.artwork_url
                             },
                             stream_url: m.stream_url.trim().to_string(),
+                            origin_provider: "custom".into(),
+                            ..Default::default()
                         }
                     })
                     .collect();

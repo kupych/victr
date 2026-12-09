@@ -471,6 +471,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
                 resume_secs: 0.0,
                 artwork_id: String::new(),
                 stream_url: make_retro_url(&path_str, Some(&core.name)),
+                ..Default::default()
             })
         })
         .collect();
@@ -492,6 +493,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
                 resume_secs: 0.0,
                 artwork_id: String::new(),
                 stream_url: url,
+                ..Default::default()
             });
         } else {
             items.push(MediaItem {
@@ -505,6 +507,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
                 resume_secs: 0.0,
                 artwork_id: String::new(),
                 stream_url: "retro://standby".into(),
+                ..Default::default()
             });
         }
     }

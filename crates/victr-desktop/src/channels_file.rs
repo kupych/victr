@@ -53,9 +53,12 @@ pub struct FileChannelDef {
     pub name: String,
     #[serde(default)]
     pub callsign: String,
-    /// `"live"`, `"web"`, `"series"`, `"movies"`, `"folder"`, `"game"`, `"capture"`, or `"block"`.
+    /// `"live"`, `"web"`, `"series"`, `"movies"`, `"folder"`, `"game"`, `"capture"`, `"block"`, or `"smart"`.
     #[serde(default)]
     pub kind: String,
+    /// SQL-esque Smart Channel query when `kind == "smart"` (e.g. `SELECT * FROM episodes WHERE NOT played AND added >= -7d GROUP BY series PICK MIN(season, episode) ORDER BY newest DESC`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub query: String,
     /// Semantic channel type mapped through `type_profiles` (e.g. `"broadcast"`, `"vhs"`, `"weather"`, `"animated"`).
     #[serde(rename = "type", default)]
     pub channel_type: String,
@@ -92,9 +95,10 @@ pub struct FileChannelDef {
     /// Rotation mode for `kind: "block"`: `"alternate"` (round-robin, default), `"shuffle"`, or `"sequential"`.
     #[serde(default)]
     pub mode: String,
-    /// For `kind: "block"`: `true` (default) = drop in live on a 24/7 broadcast clock; `false` = episodic next-unwatched from 0:00.
-    #[serde(default = "default_true")]
-    pub live: bool,
+    /// For `kind: "block"` / `"smart"`: `true` = drop in live on a 24/7 broadcast clock; `false` = episodic next-unwatched from 0:00.
+    /// Defaults to `true` for `"block"` and `false` for `"smart"` when omitted.
+    #[serde(default)]
+    pub live: Option<bool>,
     /// For `kind: "block"`: if `true`, hides the individual matched source channels from the main lineup.
     #[serde(default)]
     pub hide_sources: bool,
@@ -104,6 +108,19 @@ pub struct FileChannelDef {
     /// Optional local stinger/bumper video file (or folder of clips) played on channel tune-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stinger: Option<String>,
+}
+
+impl FileChannelDef {
+    pub fn is_smart(&self) -> bool {
+        let k = self.kind.trim();
+        k.eq_ignore_ascii_case("smart")
+            || k.eq_ignore_ascii_case("query")
+            || (!self.query.trim().is_empty() && k.is_empty())
+    }
+
+    pub fn is_live_clock(&self) -> bool {
+        self.live.unwrap_or(!self.is_smart())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,10 +253,12 @@ pub fn build_inline_channels_with_galleries(
         }
         let name = def.name.trim().to_string();
         let kind_norm = def.kind.trim().to_ascii_lowercase();
-        // Programming blocks (`kind: "block"` / `"mix"` / `"playlist"`) are built in `build_block_channels`
-        // once all Jellyfin, Plex, and Local Folder channels have been collected.
+        // Programming blocks (`kind: "block"` / `"mix"` / `"playlist"`) and SQL Smart Channels
+        // (`kind: "smart"` / `"query"`) are built once all Jellyfin, Plex, and Local Folder channels
+        // have been collected.
         if matches!(kind_norm.as_str(), "block" | "mix" | "playlist")
             || (!def.shows.is_empty() && kind_norm.is_empty())
+            || def.is_smart()
         {
             continue;
         }
@@ -506,6 +525,8 @@ pub fn build_inline_channels_with_galleries(
                         resume_secs: 0.0,
                         artwork_id: if m.artwork_url.is_empty() { def.artwork_url.clone() } else { m.artwork_url.clone() },
                         stream_url: m.stream_url.trim().to_string(),
+                        origin_provider: "channels".into(),
+                        ..Default::default()
                     })
                     .collect();
                 if episodes.is_empty() {
@@ -539,6 +560,8 @@ pub fn build_inline_channels_with_galleries(
                         resume_secs: 0.0,
                         artwork_id: if m.artwork_url.is_empty() { def.artwork_url.clone() } else { m.artwork_url.clone() },
                         stream_url: m.stream_url.trim().to_string(),
+                        origin_provider: "channels".into(),
+                        ..Default::default()
                     })
                     .collect();
                 if movies.is_empty() {
@@ -623,6 +646,16 @@ fn format_block_item(show_name: &str, show_art: &str, ep: &MediaItem) -> MediaIt
             show_art.to_string()
         },
         stream_url: ep.stream_url.clone(),
+        added_at: ep.added_at,
+        aired_at: ep.aired_at,
+        year: ep.year,
+        series_name: if ep.series_name.is_empty() {
+            show_name.to_string()
+        } else {
+            ep.series_name.clone()
+        },
+        genres: ep.genres.clone(),
+        origin_provider: ep.origin_provider.clone(),
     }
 }
 
@@ -740,6 +773,8 @@ pub fn build_block_channels(cfg: &ChannelsFileConfig, source_channels: &[Channel
                     resume_secs: 0.0,
                     artwork_id: it.artwork_url.trim().to_string(),
                     stream_url: it.stream_url.trim().to_string(),
+                    origin_provider: "channels".into(),
+                    ..Default::default()
                 })
                 .collect();
             if !inline_eps.is_empty() {
@@ -828,7 +863,7 @@ pub fn build_block_channels(cfg: &ChannelsFileConfig, source_channels: &[Channel
             badge: def.badge.clone(),
             kind: ChannelKind::Block {
                 mode: mode.into(),
-                live_clock: def.live,
+                live_clock: def.is_live_clock(),
                 overview,
                 is_favorite: def.is_favorite,
                 items: combined,
@@ -838,6 +873,100 @@ pub fn build_block_channels(cfg: &ChannelsFileConfig, source_channels: &[Channel
     }
 
     res
+}
+
+/// Builds `kind: "smart"` SQL query channels evaluated against the unified cross-provider catalog.
+pub fn build_smart_channels(
+    cfg: &ChannelsFileConfig,
+    catalog: &[crate::smart_query::CatalogRow],
+    now_unix: i64,
+    shuffle_seed: u64,
+) -> Vec<Channel> {
+    let mut out = Vec::new();
+    for (idx, def) in cfg.channels.iter().enumerate() {
+        if !def.enabled || !def.is_smart() {
+            continue;
+        }
+        let name = def.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let ch_id = if def.id.trim().is_empty() {
+            format!("smart:{idx}:{name}")
+        } else {
+            format!("smart:{}", def.id.trim())
+        };
+        let callsign = if !def.callsign.trim().is_empty() {
+            def.callsign.trim().chars().take(5).collect::<String>().to_ascii_uppercase()
+        } else {
+            make_callsign(&name)
+        };
+        let (items, overview, inferred_type, primary_art) =
+            match crate::smart_query::parse_query(&def.query) {
+                Ok(parsed) => {
+                    let rows = crate::smart_query::evaluate_query(&parsed, catalog, now_unix, shuffle_seed);
+                    let items = crate::smart_query::rows_to_media_items(&rows);
+                    let art = if !def.artwork_url.trim().is_empty() {
+                        def.artwork_url.trim().to_string()
+                    } else {
+                        items
+                            .iter()
+                            .find(|m| !m.artwork_id.is_empty())
+                            .map(|m| m.artwork_id.clone())
+                            .unwrap_or_default()
+                    };
+                    let ov = if !def.overview.trim().is_empty() {
+                        def.overview.trim().to_string()
+                    } else if items.is_empty() {
+                        "Smart channel · No matching items right now".into()
+                    } else {
+                        format!(
+                            "Smart channel · {} item{} · Press E to browse",
+                            items.len(),
+                            if items.len() == 1 { "" } else { "s" }
+                        )
+                    };
+                    let t = match parsed.source {
+                        crate::smart_query::SourceKind::Movies => "movies",
+                        crate::smart_query::SourceKind::Episodes => "series",
+                        crate::smart_query::SourceKind::Music => "music_video",
+                        _ => "block",
+                    };
+                    (items, ov, t, art)
+                }
+                Err(err) => (
+                    Vec::new(),
+                    format!("Smart query error: {err}"),
+                    "block",
+                    def.artwork_url.trim().to_string(),
+                ),
+            };
+        let ch_type = if def.channel_type.trim().is_empty() {
+            inferred_type.to_string()
+        } else {
+            def.channel_type.trim().to_string()
+        };
+        out.push(Channel {
+            number: def.number.filter(|&n| n >= 2).unwrap_or(0),
+            provider_id: "channels".into(),
+            source_key: ch_id,
+            callsign,
+            name,
+            artwork_id: primary_art,
+            channel_type: ch_type,
+            profile_override: def.profile.clone().filter(|s| !s.trim().is_empty()),
+            badge: def.badge.clone(),
+            kind: ChannelKind::Block {
+                mode: "smart".into(),
+                live_clock: def.is_live_clock(),
+                overview,
+                is_favorite: def.is_favorite,
+                items,
+                pending_loads: false,
+            },
+        });
+    }
+    out
 }
 
 pub fn rule_matches_channel(rule: &ChannelOverride, ch: &Channel) -> bool {
@@ -1148,6 +1277,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             name: "WeatherStar 4000+".into(),
             callsign: "WS4K".into(),
             kind: "web".into(),
+            query: String::new(),
             channel_type: "web".into(),
             profile: None,
             stream_url: crate::web_channel::WEATHERSTAR_PRESET_URL.into(),
@@ -1163,7 +1293,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             shows: Vec::new(),
             genres: Vec::new(),
             mode: String::new(),
-            live: true,
+            live: Some(true),
             hide_sources: false,
             badge: None,
             stinger: None,
@@ -1174,6 +1304,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             name: "PICO-8 BBS Arcade".into(),
             callsign: "PICO8".into(),
             kind: "pico8".into(),
+            query: String::new(),
             channel_type: "web".into(),
             profile: None,
             stream_url: String::new(),
@@ -1189,7 +1320,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             shows: Vec::new(),
             genres: Vec::new(),
             mode: String::new(),
-            live: true,
+            live: Some(true),
             hide_sources: false,
             badge: None,
             stinger: None,
@@ -1200,6 +1331,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             name: "PuzzleScript Gallery".into(),
             callsign: "PZLS".into(),
             kind: "puzzlescript".into(),
+            query: String::new(),
             channel_type: "web".into(),
             profile: None,
             stream_url: String::new(),
@@ -1215,7 +1347,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             shows: Vec::new(),
             genres: Vec::new(),
             mode: String::new(),
-            live: true,
+            live: Some(true),
             hide_sources: false,
             badge: None,
             stinger: None,
@@ -1226,6 +1358,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             name: "NHK World-Japan".into(),
             callsign: "NHK".into(),
             kind: "live".into(),
+            query: String::new(),
             channel_type: "live".into(),
             profile: None,
             stream_url: "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8".into(),
@@ -1241,7 +1374,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             shows: Vec::new(),
             genres: Vec::new(),
             mode: String::new(),
-            live: true,
+            live: Some(true),
             hide_sources: false,
             badge: None,
             stinger: None,
@@ -1252,6 +1385,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             name: "DW News".into(),
             callsign: "DW".into(),
             kind: "live".into(),
+            query: String::new(),
             channel_type: "live".into(),
             profile: None,
             stream_url: "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8".into(),
@@ -1267,7 +1401,7 @@ pub fn starter_channel_defs() -> Vec<FileChannelDef> {
             shows: Vec::new(),
             genres: Vec::new(),
             mode: String::new(),
-            live: true,
+            live: Some(true),
             hide_sources: false,
             badge: None,
             stinger: None,
@@ -1676,6 +1810,7 @@ mod tests {
             resume_secs: 0.0,
             artwork_id: String::new(),
             stream_url: format!("/media/{id}.mkv"),
+            ..Default::default()
         };
         let sources = vec![
             Channel {

@@ -312,6 +312,8 @@ struct RawItem {
     #[serde(default)]
     series_id: Option<String>,
     #[serde(default)]
+    series_name: Option<String>,
+    #[serde(default)]
     parent_index_number: Option<i32>,
     #[serde(default)]
     index_number: Option<i32>,
@@ -319,6 +321,12 @@ struct RawItem {
     overview: Option<String>,
     #[serde(default)]
     genres: Vec<String>,
+    #[serde(default)]
+    date_created: Option<String>,
+    #[serde(default)]
+    premiere_date: Option<String>,
+    #[serde(default)]
+    production_year: Option<i32>,
     #[serde(default)]
     run_time_ticks: Option<i64>,
     #[serde(default)]
@@ -331,6 +339,22 @@ struct RawItem {
     user_data: Option<RawUserData>,
 }
 
+fn parse_iso_unix(s: &str) -> Option<i64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if trimmed.len() >= 10 {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d") {
+            return d.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
 impl RawItem {
     fn to_media_item(&self, base: &str, api_key: &str, fallback_art: &str) -> MediaItem {
         let ud = self.user_data.as_ref();
@@ -339,6 +363,19 @@ impl RawItem {
         let art = self.series_id.clone().unwrap_or_else(|| {
             if fallback_art.is_empty() { self.id.clone() } else { fallback_art.to_string() }
         });
+        let added_at = self.date_created.as_deref().and_then(parse_iso_unix);
+        let aired_at = self.premiere_date.as_deref().and_then(parse_iso_unix);
+        let year = self
+            .production_year
+            .and_then(|y| u16::try_from(y).ok())
+            .filter(|&y| (1900..=2200).contains(&y))
+            .or_else(|| {
+                self.premiere_date
+                    .as_deref()
+                    .and_then(|s| s.get(..4))
+                    .and_then(|y| y.parse::<u16>().ok())
+                    .filter(|&y| (1900..=2200).contains(&y))
+            });
         MediaItem {
             id: self.id.clone(),
             title: self.name.clone(),
@@ -350,6 +387,12 @@ impl RawItem {
             resume_secs,
             artwork_id: art,
             stream_url: build_stream_url(base, api_key, &self.id),
+            added_at,
+            aired_at,
+            year,
+            series_name: self.series_name.clone().unwrap_or_default(),
+            genres: self.genres.clone(),
+            origin_provider: "jellyfin".into(),
         }
     }
 }
@@ -444,13 +487,13 @@ pub fn fetch_series_episodes(server_url: &str, api_key: &str, user_id: &str, ser
     // Query both `/Shows/{id}/Episodes` AND `/Items?userId={uid}&ParentId={id}` (with legacy `/Users/{uid}/Items` fallback)
     // and merge by ID so every real episode file and its exact UserData (watched/resume state) shows up across Jellyfin 10.8–10.11+.
     let shows_url = format!(
-        "{base}/Shows/{series_id}/Episodes?userId={user_id}&IsMissing=false&Fields=Overview,RunTimeTicks,UserData&EnableUserData=true"
+        "{base}/Shows/{series_id}/Episodes?userId={user_id}&IsMissing=false&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName&EnableUserData=true"
     );
     let items_v2_url = format!(
-        "{base}/Items?userId={user_id}&ParentId={series_id}&IncludeItemTypes=Episode,Video&Recursive=true&IsMissing=false&Fields=Overview,RunTimeTicks,UserData&EnableUserData=true"
+        "{base}/Items?userId={user_id}&ParentId={series_id}&IncludeItemTypes=Episode,Video&Recursive=true&IsMissing=false&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName&EnableUserData=true"
     );
     let items_legacy_url = format!(
-        "{base}/Users/{user_id}/Items?ParentId={series_id}&IncludeItemTypes=Episode,Video&Recursive=true&IsMissing=false&Fields=Overview,RunTimeTicks,UserData&EnableUserData=true"
+        "{base}/Users/{user_id}/Items?ParentId={series_id}&IncludeItemTypes=Episode,Video&Recursive=true&IsMissing=false&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName&EnableUserData=true"
     );
     let r_shows = get_json::<RawItemsResp>(&agent, &shows_url, api_key);
     let r_items = get_json::<RawItemsResp>(&agent, &items_v2_url, api_key)
@@ -563,7 +606,12 @@ pub fn fetch_artwork(server_url: &str, api_key: &str, item_id: &str) -> Option<A
 /// - Ch 01: Program Guide
 /// - Ch 02+: TV Series (Continue Watching / Favorites first, then alphabetical)
 /// - Ch 50+ (or next round block): Movie Genre channels
+#[allow(dead_code)]
 pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
+    fetch_lineup_with_recent(cfg).map(|(chs, _)| chs)
+}
+
+pub fn fetch_lineup_with_recent(cfg: &JellyfinConfig) -> Result<(Vec<Channel>, Vec<(String, MediaItem)>), String> {
     let base = cfg.normalized_url();
     let key = cfg.api_key.trim();
     let uid = cfg.user_id.trim();
@@ -573,7 +621,9 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
     let agent = make_agent();
 
     // 1. Continue Watching / Next Up episodes
-    let next_up_url = format!("{base}/Shows/NextUp?UserId={uid}&Limit=60&Fields=Overview,RunTimeTicks,UserData");
+    let next_up_url = format!(
+        "{base}/Shows/NextUp?UserId={uid}&Limit=60&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName"
+    );
     let next_up: RawItemsResp = get_json(&agent, &next_up_url, key).unwrap_or(RawItemsResp { items: Vec::new() });
     let mut next_up_by_series: HashMap<String, MediaItem> = HashMap::new();
     let mut next_up_order: HashMap<String, usize> = HashMap::new();
@@ -586,6 +636,17 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
         }
     }
 
+    // 1b. Recently added/aired episodes across ALL series (powers SQL Smart Channels even for lazy-loaded shows)
+    let recent_v2_url = format!(
+        "{base}/Items?userId={uid}&IncludeItemTypes=Episode&Recursive=true&IsMissing=false&SortBy=DateCreated,PremiereDate&SortOrder=Descending&Limit=250&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName&EnableUserData=true"
+    );
+    let recent_legacy_url = format!(
+        "{base}/Users/{uid}/Items?IncludeItemTypes=Episode&Recursive=true&IsMissing=false&SortBy=DateCreated,PremiereDate&SortOrder=Descending&Limit=250&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear,SeriesName&EnableUserData=true"
+    );
+    let raw_recent: RawItemsResp = get_json(&agent, &recent_v2_url, key)
+        .or_else(|_| get_json(&agent, &recent_legacy_url, key))
+        .unwrap_or(RawItemsResp { items: Vec::new() });
+
     // 2. All TV Series (prefer Jellyfin 10.9+ `/Items?userId=`, fallback to legacy `/Users/{uid}/Items`)
     let series_v2_url = format!(
         "{base}/Items?userId={uid}&IncludeItemTypes=Series&Recursive=true&Fields=Overview,Genres,UserData,RecursiveItemCount&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
@@ -595,6 +656,35 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
     );
     let raw_series: RawItemsResp = get_json(&agent, &series_v2_url, key)
         .or_else(|_| get_json(&agent, &series_legacy_url, key))?;
+
+    let mut series_genres_map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut series_name_map: HashMap<String, String> = HashMap::new();
+    for s in &raw_series.items {
+        if !s.genres.is_empty() {
+            series_genres_map.insert(s.id.clone(), s.genres.clone());
+        }
+        series_name_map.insert(s.id.clone(), s.name.clone());
+    }
+
+    let mut recent_episodes: Vec<(String, MediaItem)> = Vec::new();
+    for ep in raw_recent.items {
+        if ep.is_folder || ep.location_type.as_deref() == Some("Virtual") {
+            continue;
+        }
+        let sid = ep.series_id.clone().unwrap_or_default();
+        let mut item = ep.to_media_item(&base, key, &sid);
+        if item.series_name.is_empty() {
+            if let Some(sn) = series_name_map.get(&sid) {
+                item.series_name = sn.clone();
+            }
+        }
+        if item.genres.is_empty() {
+            if let Some(gs) = series_genres_map.get(&sid) {
+                item.genres = gs.clone();
+            }
+        }
+        recent_episodes.push((sid, item));
+    }
 
     let mut series_entries: Vec<(usize, bool, String, RawItem)> = raw_series
         .items
@@ -610,10 +700,10 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
 
     // 3. All Movies -> grouped by Genre
     let movies_v2_url = format!(
-        "{base}/Items?userId={uid}&IncludeItemTypes=Movie&Recursive=true&Fields=Overview,Genres,RunTimeTicks,UserData&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
+        "{base}/Items?userId={uid}&IncludeItemTypes=Movie&Recursive=true&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
     );
     let movies_legacy_url = format!(
-        "{base}/Users/{uid}/Items?IncludeItemTypes=Movie&Recursive=true&Fields=Overview,Genres,RunTimeTicks,UserData&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
+        "{base}/Users/{uid}/Items?IncludeItemTypes=Movie&Recursive=true&Fields=Overview,Genres,RunTimeTicks,UserData,DateCreated,PremiereDate,ProductionYear&EnableUserData=true&SortBy=SortName&SortOrder=Ascending"
     );
     let raw_movies: RawItemsResp = get_json(&agent, &movies_v2_url, key)
         .or_else(|_| get_json(&agent, &movies_legacy_url, key))?;
@@ -640,7 +730,7 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
         // Pre-fetch full episodes for top 8 series right away so the initial guide grid is rich!
         // If Jellyfin already reports 0 playable items, mark loaded with an empty list so the
         // lineup auto-hides the empty show immediately without wasting an extra HTTP round-trip.
-        let (episodes, loaded) = if s.recursive_item_count == Some(0) && next_ep.is_none() {
+        let (mut episodes, loaded) = if s.recursive_item_count == Some(0) && next_ep.is_none() {
             (Vec::new(), true)
         } else if i < 8 {
             match fetch_series_episodes(&base, key, uid, &s.id) {
@@ -650,6 +740,14 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
         } else {
             (next_ep.into_iter().collect(), false)
         };
+        for ep in &mut episodes {
+            if ep.genres.is_empty() && !s.genres.is_empty() {
+                ep.genres = s.genres.clone();
+            }
+            if ep.series_name.is_empty() {
+                ep.series_name = s.name.clone();
+            }
+        }
         channels.push(Channel {
             number: 0,
             provider_id: "jellyfin".into(),
@@ -691,7 +789,7 @@ pub fn fetch_lineup(cfg: &JellyfinConfig) -> Result<Vec<Channel>, String> {
         });
     }
 
-    Ok(channels)
+    Ok((channels, recent_episodes))
 }
 
 // ------------------------------------------------------------------ Playback Progress Sync
@@ -908,7 +1006,7 @@ fn mark_unplayed(server_url: &str, api_key: &str, user_id: &str, item_id: &str) 
 pub enum JellyfinEvent {
     UsersLoaded(Result<Vec<JellyfinUser>, String>),
     AuthCompleted(Result<(String, JellyfinUser), String>),
-    LineupLoaded(Result<Vec<Channel>, String>),
+    LineupLoaded(Result<(Vec<Channel>, Vec<(String, MediaItem)>), String>),
     EpisodesLoaded(String, Result<Vec<MediaItem>, String>),
     ScanProgress(String),
     LibraryScanTriggered(Result<(), String>),
@@ -920,6 +1018,8 @@ pub struct JellyfinManager {
     pub cfg: JellyfinConfig,
     pub users: Vec<JellyfinUser>,
     pub channels: Vec<Channel>,
+    /// Recently added/aired episodes across all Jellyfin series `(series_id, item)`.
+    pub recent_episodes: Vec<(String, MediaItem)>,
     pub connected: bool,
     pub busy: bool,
     pub status: String,
@@ -940,6 +1040,7 @@ impl JellyfinManager {
             cfg: JellyfinConfig::default(),
             users: Vec::new(),
             channels: Vec::new(),
+            recent_episodes: Vec::new(),
             connected: false,
             busy: false,
             status: String::new(),
@@ -1005,7 +1106,7 @@ impl JellyfinManager {
         self.last_sync_at = Some(std::time::Instant::now());
         self.status = "Loading Jellyfin channels…".into();
         std::thread::spawn(move || {
-            let res = fetch_lineup(&cfg);
+            let res = fetch_lineup_with_recent(&cfg);
             ev.lock().unwrap().push(JellyfinEvent::LineupLoaded(res));
         });
     }
@@ -1022,7 +1123,7 @@ impl JellyfinManager {
         self.busy = true;
         self.last_sync_at = Some(std::time::Instant::now());
         std::thread::spawn(move || {
-            let res = fetch_lineup(&cfg);
+            let res = fetch_lineup_with_recent(&cfg);
             ev.lock().unwrap().push(JellyfinEvent::LineupLoaded(res));
         });
     }
@@ -1054,6 +1155,7 @@ impl JellyfinManager {
     pub fn disconnect(&mut self) {
         self.finish_watch();
         self.channels.clear();
+        self.recent_episodes.clear();
         self.artwork_cache.clear();
         self.episodes_loading.clear();
         self.episodes_failed_at.clear();
@@ -1195,10 +1297,11 @@ impl JellyfinManager {
                     self.busy = false;
                     let was_bg = std::mem::take(&mut self.background_refresh);
                     match res {
-                        Ok(chs) => {
+                        Ok((chs, recent)) => {
                             let n_series = chs.iter().filter(|c| matches!(c.kind, ChannelKind::Series { .. })).count();
                             let n_genres = chs.iter().filter(|c| matches!(c.kind, ChannelKind::MovieGenre { .. })).count();
                             self.channels = chs;
+                            self.recent_episodes = recent;
                             self.connected = true;
                             self.episodes_loading.clear();
                             self.last_sync_at = Some(std::time::Instant::now());
@@ -1324,6 +1427,14 @@ impl JellyfinManager {
                 ChannelKind::Guide | ChannelKind::LiveStream { .. } | ChannelKind::Block { .. } => {}
             }
         }
+        for (_, ep) in &mut self.recent_episodes {
+            if ep.id == item_id {
+                ep.played = played;
+                if played {
+                    ep.resume_secs = 0.0;
+                }
+            }
+        }
         if let Some(w) = &mut self.active_watch {
             if w.item_id == item_id {
                 w.marked_played = played;
@@ -1349,7 +1460,7 @@ impl JellyfinManager {
 
     pub fn begin_watch(&mut self, target: &TuneTarget) {
         self.finish_watch();
-        if target.provider_id != "jellyfin" {
+        if target.provider_id != "jellyfin" && target.item.origin_provider != "jellyfin" {
             return;
         }
         self.active_watch = Some(ActiveWatch {
@@ -1526,6 +1637,7 @@ mod tests {
                 resume_secs: 0.0,
                 artwork_id: "m1".into(),
                 stream_url: "http://x/m1".into(),
+                ..Default::default()
             },
             MediaItem {
                 id: "m2".into(),
@@ -1538,6 +1650,7 @@ mod tests {
                 resume_secs: 0.0,
                 artwork_id: "m2".into(),
                 stream_url: "http://x/m2".into(),
+                ..Default::default()
             },
         ];
         let (a, off_a) = schedule_live_movie(&movies, 50, 1_700_000_123).unwrap();
@@ -1562,6 +1675,7 @@ mod tests {
                 resume_secs: 0.0,
                 artwork_id: "s1".into(),
                 stream_url: "http://x/e1".into(),
+                ..Default::default()
             },
             MediaItem {
                 id: "e2".into(),
@@ -1574,6 +1688,7 @@ mod tests {
                 resume_secs: 0.0,
                 artwork_id: "s1".into(),
                 stream_url: "http://x/e2".into(),
+                ..Default::default()
             },
         ];
         mgr.channels.push(Channel {
