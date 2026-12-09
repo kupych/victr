@@ -434,6 +434,43 @@ fn scan_roms_recursive(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn dedup_rom_paths(rom_files: Vec<PathBuf>) -> Vec<PathBuf> {
+    use std::collections::HashSet;
+
+    // 1. Deduplicate identical files discovered via overlapping `rom_dirs` or symlinks.
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut unique: Vec<PathBuf> = Vec::with_capacity(rom_files.len());
+    for p in rom_files {
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen_canon.insert(canon) {
+            unique.push(p);
+        }
+    }
+
+    // 2. If an extracted ROM (e.g. `Dr. Mario.nes`) sits next to a `.zip` with the same
+    //    file stem in the same directory, drop the redundant `.zip` archive entry.
+    let extracted_stems: HashSet<(PathBuf, String)> = unique
+        .iter()
+        .filter(|p| !rom_ext_key(p).eq_ignore_ascii_case("zip"))
+        .filter_map(|p| {
+            let parent = p.parent()?.to_path_buf();
+            let stem = p.file_stem()?.to_str()?.to_ascii_lowercase();
+            Some((parent, stem))
+        })
+        .collect();
+    unique.retain(|p| {
+        if !rom_ext_key(p).eq_ignore_ascii_case("zip") {
+            return true;
+        }
+        let Some(parent) = p.parent() else { return true };
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { return true };
+        !extracted_stems.contains(&(parent.to_path_buf(), stem.to_ascii_lowercase()))
+    });
+
+    unique.sort();
+    unique
+}
+
 pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Channel> {
     if !cfg.enabled || cores.is_empty() {
         return None;
@@ -445,7 +482,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
             scan_roms_recursive(p, 0, &mut rom_files);
         }
     }
-    rom_files.sort();
+    rom_files = dedup_rom_paths(rom_files);
 
     let mut items: Vec<MediaItem> = rom_files
         .into_iter()
@@ -475,6 +512,7 @@ pub fn build_console_channel(cfg: &RetroConfig, cores: &[CoreInfo]) -> Option<Ch
             })
         })
         .collect();
+    items.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
 
     // If no ROM dirs scanned yet, include last_rom or a standby sentinel so CH 03 is always tunable!
     if items.is_empty() {
@@ -4286,5 +4324,30 @@ mod tests {
         drop(player);
         let _ = std::fs::remove_file(&rom_path);
         assert!(got_frame, "Mesen should produce a 256x240 video frame");
+    }
+
+    #[test]
+    fn dedup_rom_paths_removes_overlapping_dirs_and_zip_siblings() {
+        let root = std::env::temp_dir().join(format!("victr_rom_dedup_{}", std::process::id()));
+        let nes = root.join("NES");
+        let _ = std::fs::create_dir_all(&nes);
+        let dr_nes = nes.join("Dr. Mario.nes");
+        let dr_zip = nes.join("Dr. Mario.zip");
+        let mm_zip = nes.join("Mega Man 2.zip");
+        std::fs::write(&dr_nes, b"nes").unwrap();
+        std::fs::write(&dr_zip, b"zip").unwrap();
+        std::fs::write(&mm_zip, b"zip").unwrap();
+
+        let mut scanned = Vec::new();
+        scan_roms_recursive(&nes, 0, &mut scanned);
+        scan_roms_recursive(&root, 0, &mut scanned);
+        let deduped = dedup_rom_paths(scanned);
+
+        let names: Vec<String> = deduped
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, vec!["Dr. Mario.nes", "Mega Man 2.zip"]);
     }
 }
