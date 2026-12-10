@@ -12575,12 +12575,12 @@ impl CrtApp {
                         self.stop_vcr_shuttle_silent();
                         let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
                         let big_p = if self.pip_swapped && self.pip_player.is_some() {
-                self.pip_player.as_ref()
-            } else {
-                self.player.as_ref()
-            };
-            if let Some(p) = big_p {
-                            p.key(&k);
+                            self.pip_player.as_ref()
+                        } else {
+                            self.player.as_ref()
+                        };
+                        if let Some(p) = big_p {
+                            p.seek(-5.0);
                         }
                         self.sim.trigger_seek_shuttle(-5.0);
                         self.osd.show_action("REW <<");
@@ -12590,12 +12590,12 @@ impl CrtApp {
                         self.stop_vcr_shuttle_silent();
                         let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
                         let big_p = if self.pip_swapped && self.pip_player.is_some() {
-                self.pip_player.as_ref()
-            } else {
-                self.player.as_ref()
-            };
-            if let Some(p) = big_p {
-                            p.key(&k);
+                            self.pip_player.as_ref()
+                        } else {
+                            self.player.as_ref()
+                        };
+                        if let Some(p) = big_p {
+                            p.seek(5.0);
                         }
                         self.sim.trigger_seek_shuttle(5.0);
                         self.osd.show_action("FF >>");
@@ -12605,12 +12605,12 @@ impl CrtApp {
                         self.stop_vcr_shuttle_silent();
                         let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
                         let big_p = if self.pip_swapped && self.pip_player.is_some() {
-                self.pip_player.as_ref()
-            } else {
-                self.player.as_ref()
-            };
-            if let Some(p) = big_p {
-                            p.key(&k);
+                            self.pip_player.as_ref()
+                        } else {
+                            self.player.as_ref()
+                        };
+                        if let Some(p) = big_p {
+                            p.seek(-60.0);
                         }
                         self.sim.trigger_seek_shuttle(-60.0);
                         self.osd.show_action("REW <<<");
@@ -12620,12 +12620,12 @@ impl CrtApp {
                         self.stop_vcr_shuttle_silent();
                         let cur_pos = self.big_mpv_player().map(|p| p.shared.lock().unwrap().pos).unwrap_or(0.0);
                         let big_p = if self.pip_swapped && self.pip_player.is_some() {
-                self.pip_player.as_ref()
-            } else {
-                self.player.as_ref()
-            };
-            if let Some(p) = big_p {
-                            p.key(&k);
+                            self.pip_player.as_ref()
+                        } else {
+                            self.player.as_ref()
+                        };
+                        if let Some(p) = big_p {
+                            p.seek(60.0);
                         }
                         self.sim.trigger_seek_shuttle(60.0);
                         self.osd.show_action("FF >>>");

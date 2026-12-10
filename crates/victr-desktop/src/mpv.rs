@@ -846,6 +846,7 @@ fn run_libmpv(
         let mut stall_recoveries: u32 = 0;
         let mut last_resync = Instant::now() - Duration::from_secs(10);
         let mut shuttle_active = false;
+        let mut reattach_aid_on_restart = false;
         let mut preferred_aid: Option<String> = None;
         let mut was_paused = false;
         let mut file_ended_event = false;
@@ -854,18 +855,52 @@ fn run_libmpv(
             // never accumulate a backlog of overlapping range requests.
             let mut pending_seek = 0.0f64;
             let mut pending_seek_fast = false;
+            let detach_audio_for_seek = |in_shuttle: bool,
+                                         reattach_aid: &mut bool,
+                                         pref_aid: &mut Option<String>,
+                                         silent_play_since: &mut Option<Instant>,
+                                         healthy_audio_since: &mut Option<Instant>,
+                                         stall_recoveries: &mut u32,
+                                         last_resync: &mut Instant| {
+                if !in_shuttle {
+                    if pcm_pipe.is_some() && pref_aid.as_deref() != Some("no") {
+                        if pref_aid.is_none() {
+                            if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                                *pref_aid = Some(cur_aid);
+                            }
+                        }
+                        if !*reattach_aid {
+                            prop("aid", "no");
+                        }
+                        *reattach_aid = true;
+                    }
+                    audio.drain_pipe();
+                    *silent_play_since = None;
+                    *healthy_audio_since = None;
+                    *stall_recoveries = 0;
+                    *last_resync = Instant::now();
+                }
+            };
             let flush_seek = |pending_seek: &mut f64,
                                   pending_seek_fast: &mut bool,
                                   in_shuttle: bool,
+                                  reattach_aid: &mut bool,
+                                  pref_aid: &mut Option<String>,
                                   silent_play_since: &mut Option<Instant>,
-                                  stall_recoveries: &mut u32| {
+                                  healthy_audio_since: &mut Option<Instant>,
+                                  stall_recoveries: &mut u32,
+                                  last_resync: &mut Instant| {
                 if pending_seek.abs() > 0.001 {
                     let mode = if *pending_seek_fast { "relative+keyframes" } else { "relative" };
-                    if !in_shuttle {
-                        audio.drain_pipe();
-                        *silent_play_since = None;
-                        *stall_recoveries = 0;
-                    }
+                    detach_audio_for_seek(
+                        in_shuttle,
+                        reattach_aid,
+                        pref_aid,
+                        silent_play_since,
+                        healthy_audio_since,
+                        stall_recoveries,
+                        last_resync,
+                    );
                     cmd(&["seek", &format!("{:.3}", *pending_seek), mode]);
                     audio.clear();
                     sh.lock().unwrap().seeking = true;
@@ -889,8 +924,12 @@ fn run_libmpv(
                             &mut pending_seek,
                             &mut pending_seek_fast,
                             shuttle_active,
+                            &mut reattach_aid_on_restart,
+                            &mut preferred_aid,
                             &mut silent_play_since,
+                            &mut healthy_audio_since,
                             &mut stall_recoveries,
+                            &mut last_resync,
                         );
                         match other {
                             Cmd::Stop => break 'outer,
@@ -907,12 +946,18 @@ fn run_libmpv(
                                 was_paused = p;
                             }
                             Cmd::SeekAbs(s) => {
-                                audio.drain_pipe();
+                                detach_audio_for_seek(
+                                    shuttle_active,
+                                    &mut reattach_aid_on_restart,
+                                    &mut preferred_aid,
+                                    &mut silent_play_since,
+                                    &mut healthy_audio_since,
+                                    &mut stall_recoveries,
+                                    &mut last_resync,
+                                );
                                 cmd(&["seek", &format!("{s:.3}"), "absolute"]);
                                 audio.clear();
                                 sh.lock().unwrap().seeking = true;
-                                silent_play_since = None;
-                                stall_recoveries = 0;
                             }
                             Cmd::Speed(sp) => {
                                 let clamped = sp.clamp(0.25, 16.0);
@@ -926,11 +971,12 @@ fn run_libmpv(
                                     // Snapshot the active audio track once on shuttle entry so
                                     // consecutive speed/direction changes (e.g. 4x -> 8x or FF -> RW)
                                     // never overwrite it with `"no"`.
-                                    if !shuttle_active {
+                                    if !shuttle_active && !reattach_aid_on_restart {
                                         if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty()) {
                                             preferred_aid = Some(cur_aid);
                                         }
                                     }
+                                    reattach_aid_on_restart = false;
                                     shuttle_active = true;
                                     // Detach audio decoding (`aid=no`) while shuttling, then flush any
                                     // remaining initial-burst bytes out of the kernel pipe.
@@ -954,11 +1000,16 @@ fn run_libmpv(
                                     audio.drain_pipe();
                                     if was_sh {
                                         let cur_pos = get_f64("time-pos").unwrap_or_else(|| sh.lock().unwrap().pos).max(0.0);
-                                        // Re-attach the user's selected audio track BEFORE seeking, and
-                                        // use an exact `absolute` seek so playback resumes right where
-                                        // shuttle stopped instead of snapping backwards 3-5 seconds.
-                                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
-                                        cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                                        if pcm_pipe.is_some() && preferred_aid.as_deref() != Some("no") {
+                                            // Keep `aid=no` while the landing `absolute` seek runs so mpv
+                                            // never dumps stale pre-seek PCM into the pipe; EV_PLAYBACK_RESTART
+                                            // re-attaches `preferred_aid` once video lands on `cur_pos`.
+                                            reattach_aid_on_restart = true;
+                                            cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                                        } else {
+                                            prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                                            cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                                        }
                                         sh.lock().unwrap().seeking = true;
                                         silent_play_since = None;
                                         healthy_audio_since = None;
@@ -981,6 +1032,7 @@ fn run_libmpv(
                                 prop("panscan", if c { "1.0" } else { "0.0" });
                             }
                             Cmd::CycleAudio => {
+                                reattach_aid_on_restart = false;
                                 cmd(&["cycle", "audio"]);
                                 let aid = get_str("aid");
                                 if let Some(ref a) = aid {
@@ -1013,8 +1065,36 @@ fn run_libmpv(
                                 s.track_osd = label;
                             }
                             Cmd::Key(k) => {
+                                let is_seek_key = matches!(
+                                    k.as_str(),
+                                    "LEFT"
+                                        | "RIGHT"
+                                        | "UP"
+                                        | "DOWN"
+                                        | "PGUP"
+                                        | "PGDWN"
+                                        | "Shift+LEFT"
+                                        | "Shift+RIGHT"
+                                        | "Shift+UP"
+                                        | "Shift+DOWN"
+                                        | "Shift+PGUP"
+                                        | "Shift+PGDWN"
+                                );
+                                if is_seek_key {
+                                    detach_audio_for_seek(
+                                        shuttle_active,
+                                        &mut reattach_aid_on_restart,
+                                        &mut preferred_aid,
+                                        &mut silent_play_since,
+                                        &mut healthy_audio_since,
+                                        &mut stall_recoveries,
+                                        &mut last_resync,
+                                    );
+                                }
                                 cmd(&["keypress", &k]);
-                                if !shuttle_active {
+                                if is_seek_key {
+                                    audio.clear();
+                                } else if !shuttle_active && !reattach_aid_on_restart {
                                     if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty()) {
                                         preferred_aid = Some(cur_aid);
                                     }
@@ -1033,9 +1113,15 @@ fn run_libmpv(
                 &mut pending_seek,
                 &mut pending_seek_fast,
                 shuttle_active,
+                &mut reattach_aid_on_restart,
+                &mut preferred_aid,
                 &mut silent_play_since,
+                &mut healthy_audio_since,
                 &mut stall_recoveries,
+                &mut last_resync,
             );
+            let mut saw_playback_restart = false;
+            let mut saw_seek_ev = false;
             loop {
                 let ev = (lib.wait_event)(h, 0.0);
                 if ev.is_null() || (*ev).event_id == 0 {
@@ -1051,14 +1137,12 @@ fn run_libmpv(
                         s.seeking = false;
                     }
                     EV_SEEK => {
+                        saw_seek_ev = true;
                         sh.lock().unwrap().seeking = true;
-                        audio.clear();
                     }
                     EV_PLAYBACK_RESTART => {
+                        saw_playback_restart = true;
                         sh.lock().unwrap().seeking = false;
-                        if !shuttle_active {
-                            audio.clear();
-                        }
                     }
                     EV_END_FILE => {
                         file_ended_event = true;
@@ -1072,6 +1156,22 @@ fn run_libmpv(
                         }
                     }
                     _ => {}
+                }
+            }
+            if saw_seek_ev && !saw_playback_restart && !shuttle_active {
+                audio.drain_pipe();
+            }
+            if saw_playback_restart && !shuttle_active {
+                if reattach_aid_on_restart && !get_flag("seeking").unwrap_or(false) {
+                    reattach_aid_on_restart = false;
+                    audio.drain_pipe();
+                    prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                    silent_play_since = None;
+                    healthy_audio_since = None;
+                    stall_recoveries = 0;
+                    last_resync = Instant::now();
+                } else if !reattach_aid_on_restart {
+                    audio.clear();
                 }
             }
             if (lib.rc_update)(rc) & 1 != 0 {
@@ -1097,6 +1197,15 @@ fn run_libmpv(
                 let audio_pts = get_f64("audio-pts");
                 let is_paused = paused.unwrap_or(was_paused);
                 let is_seeking = seeking.unwrap_or(false);
+                if reattach_aid_on_restart && !shuttle_active && !is_seeking && last_resync.elapsed() > Duration::from_millis(80) {
+                    reattach_aid_on_restart = false;
+                    audio.drain_pipe();
+                    prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                    silent_play_since = None;
+                    healthy_audio_since = None;
+                    stall_recoveries = 0;
+                    last_resync = Instant::now();
+                }
                 audio.set_paused(is_paused && !shuttle_active);
                 let cur_bytes = audio.bytes_in.load(Ordering::Relaxed);
                 let bytes_delta = cur_bytes.saturating_sub(last_poll_bytes);
@@ -1111,7 +1220,7 @@ fn run_libmpv(
                 // when `libmpv` outputs directly to CoreAudio/WASAPI, `audio.bytes_in` is unused
                 // and must NEVER trigger phantom seek/reload recovery loops!).
                 // Also skip when the user explicitly disabled the audio track (`aid=no`).
-                let audio_track_disabled = preferred_aid.as_deref() == Some("no");
+                let audio_track_disabled = preferred_aid.as_deref() == Some("no") || reattach_aid_on_restart;
                 if pcm_pipe.is_some() && !is_paused && !shuttle_active && !is_seeking && !audio_track_disabled {
                     if bytes_delta > 0 {
                         silent_play_since = None;
@@ -1145,13 +1254,17 @@ fn run_libmpv(
                 if pcm_pipe.is_some() && was_paused && !is_paused && !shuttle_active && !audio_track_disabled {
                     let far_drift = is_seekable && pos.is_some() && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
                     if far_drift && last_resync.elapsed() > Duration::from_secs(2) {
-                        if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
-                            preferred_aid = Some(cur_aid);
-                        }
-                        audio.drain_pipe();
-                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                        detach_audio_for_seek(
+                            false,
+                            &mut reattach_aid_on_restart,
+                            &mut preferred_aid,
+                            &mut silent_play_since,
+                            &mut healthy_audio_since,
+                            &mut stall_recoveries,
+                            &mut last_resync,
+                        );
                         cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
-                        last_resync = Instant::now();
+                        audio.clear();
                     }
                 } else if !audio_track_disabled
                     && (apts_runaway || prolonged_silence || severe_desync)
@@ -1173,14 +1286,25 @@ fn run_libmpv(
                         );
                     }
                     if stall_recoveries == 1 {
-                        if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
-                            preferred_aid = Some(cur_aid);
-                        }
-                        prop("aid", "no");
-                        audio.drain_pipe();
-                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                         if is_seekable {
+                            detach_audio_for_seek(
+                                false,
+                                &mut reattach_aid_on_restart,
+                                &mut preferred_aid,
+                                &mut silent_play_since,
+                                &mut healthy_audio_since,
+                                &mut stall_recoveries,
+                                &mut last_resync,
+                            );
                             cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                            audio.clear();
+                        } else {
+                            if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                                preferred_aid = Some(cur_aid);
+                            }
+                            prop("aid", "no");
+                            audio.drain_pipe();
+                            prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                         }
                     } else if stall_recoveries == 2 {
                         audio.drain_pipe();
@@ -1933,6 +2057,196 @@ mod tests {
             assert_eq!(osd2, "AUDIO: OFF", "track 2 should stay selected after shuttle instead of resetting to track 1");
         }
         drop(player);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn av_sync_after_seek_and_shuttle() {
+        let Some(ff) = find_ffmpeg() else { return };
+        let tmp = std::env::temp_dir().join(format!("victr_test_avsync_{}.mkv", std::process::id()));
+        // 120s video with 5s GOP (`-g 150`, like real TV shows) and linear frequency chirp
+        // `f(t) = 200 + 30*t` Hz so we can measure exact audio timestamp up to 120s.
+        let mk = Command::new(ff)
+            .args([
+                "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=s=160x120:r=30:d=120",
+                "-f", "lavfi", "-i", "aevalsrc=sin(2*PI*(200*t+15*t*t)):d=120:s=48000",
+                "-c:v", "mpeg2video", "-g", "150",
+                "-c:a", "aac",
+            ])
+            .arg(&tmp)
+            .status();
+        let Ok(st) = mk else { return };
+        if !st.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let ring = AudioRing::new();
+        let stop_sink = Arc::new(AtomicBool::new(false));
+        let ring_c = ring.clone();
+        let stop_c = stop_sink.clone();
+        let measured_audio_t = Arc::new(Mutex::new((0.0f64, 0usize)));
+        let measured_c = measured_audio_t.clone();
+        let sink = std::thread::spawn(move || {
+            let mut proc = crate::audio::Processor::new();
+            let params = crate::audio::AudioParams { enabled: true, power_on: true, warm: 1.0, volume: 1.0, ..Default::default() };
+            let mut out = vec![0i16; crate::audio::BLOCK * 2];
+            let block_dur = Duration::from_secs_f64(crate::audio::BLOCK as f64 / crate::audio::RATE as f64);
+            let mut next = Instant::now();
+            let mut ring_hist = Vec::with_capacity(5120);
+            let mut all_blocks_active = true;
+            while !stop_c.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+                next += block_dur;
+                proc.process(&params, &ring_c, &mut out);
+                let mut block_sq = 0.0f32;
+                for f in 0..crate::audio::BLOCK {
+                    let s = out[f * 2] as f32 / 32768.0;
+                    block_sq += s * s;
+                    ring_hist.push(s);
+                }
+                let block_rms = (block_sq / crate::audio::BLOCK as f32).sqrt();
+                if block_rms < 0.30 {
+                    all_blocks_active = false;
+                }
+                if ring_hist.len() >= 4800 {
+                    let rms: f32 = (ring_hist.iter().map(|x| x * x).sum::<f32>() / ring_hist.len() as f32).sqrt();
+                    let t_est = if all_blocks_active && rms > 0.40 {
+                        let mut zc = 0usize;
+                        for k in 1..ring_hist.len() {
+                            if ring_hist[k - 1] <= 0.0 && ring_hist[k] > 0.0 {
+                                zc += 1;
+                            }
+                        }
+                        let freq = zc as f64 * (48000.0 / ring_hist.len() as f64);
+                        (freq - 200.0) / 30.0
+                    } else {
+                        -1.0
+                    };
+                    *measured_c.lock().unwrap() = (t_est, (rms * 1000.0) as usize);
+                    ring_hist.clear();
+                    all_blocks_active = true;
+                }
+            }
+        });
+
+        let player = Player::start(
+            &tmp.to_string_lossy(),
+            StartOpts {
+                volume: 100.0,
+                crop: false,
+                start: 10.0,
+                user_config: false,
+                audio_delay: 0.0,
+                audio_lang: "eng,en".into(),
+                sub_lang: "eng,en".into(),
+            },
+            Some(ring.clone()),
+        );
+        // Sample `apos - vpos` until `max_wait_ms` and verify settled samples (`rms >= 450`,
+        // clean tone above noise floor) stay within 0.75s of video position.
+        let assert_sync = |label: &str, max_wait_ms: u64, settle_after_ms: u64| {
+            let t0 = Instant::now();
+            let mut valid = 0usize;
+            while t0.elapsed() < Duration::from_millis(max_wait_ms) {
+                std::thread::sleep(Duration::from_millis(250));
+                let sh = player.shared.lock().unwrap();
+                let (vpos, paused, seeking) = (sh.pos, sh.paused, sh.seeking);
+                drop(sh);
+                let (apos, rms) = *measured_audio_t.lock().unwrap();
+                let diff = if apos >= 0.0 { apos - vpos } else { f64::NAN };
+                eprintln!(
+                    "[SYNC {label}] ms={:4} vpos={vpos:6.2} apos={apos:6.2} (A-V={diff:+6.2}s) rms={rms} paused={paused} seeking={seeking} ring_len={}",
+                    t0.elapsed().as_millis(),
+                    ring.len()
+                );
+                if !paused
+                    && !seeking
+                    && t0.elapsed() >= Duration::from_millis(settle_after_ms)
+                    && apos >= 0.0
+                    && rms >= 450
+                {
+                    assert!(
+                        diff.abs() < 0.75,
+                        "A/V desync in phase `{label}` at ms={}: vpos={vpos:.2}s, apos={apos:.2}s, A-V={diff:+.2}s",
+                        t0.elapsed().as_millis()
+                    );
+                    valid += 1;
+                }
+            }
+            assert!(
+                valid >= 3,
+                "phase `{label}` only produced {valid} settled audio samples (expected >= 3)"
+            );
+        };
+
+        assert_sync("init", 1800, 600);
+
+        // 1. Rapid coalesced relative seeks (LEFT/RIGHT arrow keys) & staggered seeks (> 90ms apart).
+        eprintln!("=== rapid 4x seek(+5) ===");
+        for _ in 0..4 {
+            player.seek(5.0);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_sync("rapid_4x_seek_fwd", 2000, 750);
+
+        eprintln!("=== staggered 3x seek(+5, 220ms apart) ===");
+        for _ in 0..3 {
+            player.seek(5.0);
+            std::thread::sleep(Duration::from_millis(220));
+        }
+        assert_sync("staggered_3x_seek_fwd", 2000, 750);
+
+        eprintln!("=== rapid 3x seek(-5) ===");
+        for _ in 0..3 {
+            player.seek(-5.0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_sync("rapid_3x_seek_back", 2000, 750);
+
+        // 2. Direct mpv key seeks (LEFT/RIGHT if triggered via Cmd::Key).
+        eprintln!("=== 3x key(RIGHT) ===");
+        for _ in 0..3 {
+            player.key("RIGHT");
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        assert_sync("key_3x_right", 2200, 750);
+
+        // 3. Paused seek -> resume.
+        eprintln!("=== paused seek(+10) -> resume ===");
+        player.set_paused(true);
+        std::thread::sleep(Duration::from_millis(150));
+        player.seek(-15.0);
+        std::thread::sleep(Duration::from_millis(250));
+        player.set_paused(false);
+        assert_sync("paused_seek_resume", 2200, 750);
+
+        // 4. Forward shuttle 4x -> 8x -> 0.0.
+        eprintln!("=== shuttle 4x -> 8x -> 0.0 ===");
+        player.set_shuttle(4.0);
+        std::thread::sleep(Duration::from_millis(1200));
+        player.set_shuttle(8.0);
+        std::thread::sleep(Duration::from_millis(1200));
+        player.set_shuttle(0.0);
+        assert_sync("after_4x_8x_shuttle", 2200, 750);
+
+        // 5. Reverse shuttle -8x -> play + immediate seek.
+        eprintln!("=== shuttle -8x RW steps -> play + seek(+5) ===");
+        player.set_shuttle(-8.0);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(160));
+            player.seek_fast(-2.0);
+        }
+        player.set_shuttle(0.0);
+        player.seek(5.0);
+        assert_sync("after_RW_then_seek", 2500, 1000);
+
+        drop(player);
+        stop_sink.store(true, Ordering::SeqCst);
+        let _ = sink.join();
         let _ = std::fs::remove_file(&tmp);
     }
 }
