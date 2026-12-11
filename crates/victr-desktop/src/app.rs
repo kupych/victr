@@ -4137,7 +4137,7 @@ impl CrtApp {
         self.pip_corner = next_corner;
         self.pip_large = next_large;
         self.pip_comp_cache = None;
-        let sz = if self.pip_large { " (LARGE)" } else { "" };
+        let sz = if self.pip_large { " (LARGE)" } else { " (SMALL)" };
         if self.pip_player.is_some() {
             self.osd
                 .show_action(&format!("PIP: {}{}", self.pip_corner.label().to_uppercase(), sz));
@@ -4151,7 +4151,7 @@ impl CrtApp {
         self.pip_large = !self.pip_large;
         self.pip_comp_cache = None;
         self.osd
-            .show_action(if self.pip_large { "PIP: LARGE" } else { "PIP: NORMAL" });
+            .show_action(if self.pip_large { "PIP: LARGE" } else { "PIP: SMALL" });
     }
 
     fn show_info_osd(&mut self) {
@@ -11131,7 +11131,7 @@ impl CrtApp {
                     }
                     if ui
                         .add_sized([51.0, 22.0], egui::Button::new(RichText::new("POS").small()))
-                        .on_hover_text("Cycle PiP corner & size (4 normal, then 4 large) (B / Alt+B)")
+                        .on_hover_text("Cycle PiP corner & size (4 small, then 4 large) (B / Alt+B; Shift+B / Alt+Shift+B for size)")
                         .clicked()
                     {
                         self.cycle_pip_corner();

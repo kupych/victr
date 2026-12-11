@@ -11,13 +11,13 @@ use crate::osd::glyph_8x8;
 pub const PIP_RASTER_W: usize = 640;
 pub const PIP_RASTER_H: usize = 480;
 
-/// Normal PiP inset (35% of 640×480, exact 4:3).
-pub const PIP_W_NORMAL: usize = 224;
-pub const PIP_H_NORMAL: usize = 168;
+/// Compact Small PiP inset (~21.25% of 640×480, ~60.7% as wide as Large, exact 4:3).
+pub const PIP_W_NORMAL: usize = 136;
+pub const PIP_H_NORMAL: usize = 102;
 
-/// Large PiP inset (42.5% of 640×480, exact 4:3).
-pub const PIP_W_LARGE: usize = 272;
-pub const PIP_H_LARGE: usize = 204;
+/// Large PiP inset (35% of 640×480, exact 4:3).
+pub const PIP_W_LARGE: usize = 224;
+pub const PIP_H_LARGE: usize = 168;
 
 /// Inset from raster edges so the PiP box stays cleanly inside CRT overscan & curved corners.
 const PIP_MARGIN_X: usize = 32;
@@ -64,7 +64,7 @@ pub fn next_pip_corner(corner: BadgeCorner) -> BadgeCorner {
 }
 
 /// 8-step PiP position + size cycle:
-/// Cycles all 4 corners at Normal size (`BottomRight → TopRight → TopLeft → BottomLeft`),
+/// Cycles all 4 corners at Small size (`BottomRight → TopRight → TopLeft → BottomLeft`),
 /// then all 4 corners at Large size, then wraps back to `(BottomRight, false)`.
 pub fn next_pip_layout(corner: BadgeCorner, large: bool) -> (BadgeCorner, bool) {
     let next_corner = next_pip_corner(corner);
@@ -187,22 +187,26 @@ pub fn composite_pip_frame(
     if let Some((sw, sh, sdata)) = valid_small {
         let sw = *sw;
         let sh = *sh;
-        // 2×2 box-averaged sampling inside each destination pixel footprint so downscaling
-        // 640×480 -> 224×168 (or 272×204) is anti-aliased and shimmer-free without being heavy.
+        // 2×2 symmetrically centered box-averaged sampling inside each destination pixel footprint
+        // so downscaling 640×480 -> 136×102 (or 224×168) is anti-aliased and shimmer-free.
         for dy in 0..ih {
             let sy0 = (dy * sh) / ih;
             let sy1 = (((dy + 1) * sh) / ih).saturating_sub(1).max(sy0).min(sh - 1);
-            let sy_mid = (sy0 + sy1) / 2;
+            let sy_q = (sy1 - sy0) / 4;
+            let sy_a = sy0 + sy_q;
+            let sy_b = sy1 - sy_q;
             let dst_row = (iy + dy) * PIP_RASTER_W * 4;
             for dx in 0..iw {
                 let sx0 = (dx * sw) / iw;
                 let sx1 = (((dx + 1) * sw) / iw).saturating_sub(1).max(sx0).min(sw - 1);
-                let sx_mid = (sx0 + sx1) / 2;
+                let sx_q = (sx1 - sx0) / 4;
+                let sx_a = sx0 + sx_q;
+                let sx_b = sx1 - sx_q;
 
-                let i00 = (sy0 * sw + sx0) * 4;
-                let i10 = (sy0 * sw + sx_mid) * 4;
-                let i01 = (sy_mid * sw + sx0) * 4;
-                let i11 = (sy_mid * sw + sx_mid) * 4;
+                let i00 = (sy_a * sw + sx_a) * 4;
+                let i10 = (sy_a * sw + sx_b) * 4;
+                let i01 = (sy_b * sw + sx_a) * 4;
+                let i11 = (sy_b * sw + sx_b) * 4;
 
                 let r = (sdata[i00] as u16 + sdata[i10] as u16 + sdata[i01] as u16 + sdata[i11] as u16) >> 2;
                 let g = (sdata[i00 + 1] as u16
@@ -300,6 +304,14 @@ mod tests {
     fn composites_inset_and_border_in_all_four_corners() {
         let big = solid_frame(640, 480, [20, 40, 60, 0]); // alpha 0 like mpv rgb0
         let small = solid_frame(320, 240, [200, 80, 30, 0]);
+
+        // Verify compact Small (136×102, ~60% width of Large) and Large (224×168) are exact 4:3.
+        let (_, _, sw, sh) = pip_inset_rect(BadgeCorner::BottomRight, false);
+        let (_, _, lw, lh) = pip_inset_rect(BadgeCorner::BottomRight, true);
+        assert_eq!((sw, sh), (136, 102));
+        assert_eq!((lw, lh), (224, 168));
+        assert_eq!(sw * 3, sh * 4);
+        assert_eq!(lw * 3, lh * 4);
 
         for corner in BadgeCorner::ALL {
             for large in [false, true] {
