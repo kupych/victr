@@ -601,15 +601,12 @@ impl Drop for CrtApp {
                 }
             }
         }
-        // Flush local folder / custom provider watch progress if active
+        // Flush local folder / custom / channels watch progress if active (Main & PiP)
         if let Some(w) = self.active_watch.take() {
-            if w.dwell_secs >= 10.0 && !w.marked_played {
-                if w.provider_id == "folders" {
-                    self.folders.save_resume(&w.item_id, w.last_pos, w.duration_secs);
-                } else if w.provider_id == "custom" {
-                    self.custom.save_resume(&w.item_id, w.last_pos, w.duration_secs);
-                }
-            }
+            self.flush_local_watch_on_shutdown(w);
+        }
+        if let Some(w) = self.pip_watch.take() {
+            self.flush_local_watch_on_shutdown(w);
         }
         // Finalize any active live video recording & virtual cam/stream cleanly before tearing down.
         self.video_out = None;
@@ -628,7 +625,9 @@ impl Drop for CrtApp {
             let _ = h.join();
         }
         self.jellyfin.finish_watch_sync();
+        self.jellyfin.finish_pip_watch_sync();
         self.plex.finish_watch_sync();
+        self.plex.finish_pip_watch_sync();
         if self.inbox.is_some() {
             crate::link::cleanup();
         }
@@ -2236,7 +2235,6 @@ impl CrtApp {
         }
         self.player = None;
         self.pip_player = None;
-        self.pip_watch = None;
         self.pip_image = None;
         self.pip_playing_stinger = false;
         self.pip_pending_after_stinger = None;
@@ -2247,19 +2245,22 @@ impl CrtApp {
         self.sidebar_open = false;
         self.save_preset_open = false;
         if let Some(w) = self.active_watch.take() {
-            if w.dwell_secs >= 10.0 && !w.marked_played {
-                if w.provider_id == "folders" {
-                    self.folders.save_resume(&w.item_id, w.last_pos, w.duration_secs);
-                } else if w.provider_id == "custom" {
-                    self.custom.save_resume(&w.item_id, w.last_pos, w.duration_secs);
-                }
-            }
+            self.flush_local_watch_on_shutdown(w);
+        }
+        if let Some(w) = self.pip_watch.take() {
+            self.flush_local_watch_on_shutdown(w);
         }
         if self.shutdown_flushes.is_empty() {
             if let Some(h) = self.jellyfin.finish_watch_async_joinable() {
                 self.shutdown_flushes.push(h);
             }
+            if let Some(h) = self.jellyfin.finish_pip_watch_async_joinable() {
+                self.shutdown_flushes.push(h);
+            }
             if let Some(h) = self.plex.finish_watch_async_joinable() {
+                self.shutdown_flushes.push(h);
+            }
+            if let Some(h) = self.plex.finish_pip_watch_async_joinable() {
                 self.shutdown_flushes.push(h);
             }
         }
@@ -2398,7 +2399,7 @@ impl CrtApp {
             return;
         }
         self.lineup = provider::merge_channel_lineup(raw);
-        // Keep active_watch & current_channel synced if channel numbers or types shifted
+        // Keep active_watch, pip_watch & current_channel synced if channel numbers or types shifted
         if let Some(w) = &mut self.active_watch {
             if let Some(ch) = self
                 .lineup
@@ -2410,6 +2411,16 @@ impl CrtApp {
                 if self.current_channel.is_some() {
                     self.current_channel = Some(ch.number);
                 }
+            }
+        }
+        if let Some(w) = &mut self.pip_watch {
+            if let Some(ch) = self
+                .lineup
+                .iter()
+                .find(|c| c.provider_id == w.provider_id && c.source_key == w.source_key)
+            {
+                w.channel_number = ch.number;
+                w.channel_type = ch.effective_type().to_string();
             }
         }
     }
@@ -2721,16 +2732,50 @@ impl CrtApp {
                 w.marked_played = played;
             }
         }
+        if let Some(w) = &mut self.pip_watch {
+            if w.item_id == item_id {
+                w.marked_played = played;
+            }
+        }
         self.rebuild_lineup();
     }
 
-    fn finish_active_watch(&mut self) {
-        let Some(w) = self.active_watch.take() else { return };
+    fn flush_local_watch_on_shutdown(&mut self, w: ActiveWatch) {
+        if w.dwell_secs < 10.0 || w.marked_played {
+            return;
+        }
         let eff_prov = self.item_origin_provider(w.channel_number, &w.item_id);
         let prov = if eff_prov.is_empty() { w.provider_id.as_str() } else { eff_prov.as_str() };
         match prov {
-            "jellyfin" => self.jellyfin.finish_watch(),
-            "plex" => self.plex.finish_watch(),
+            "folders" => self.folders.save_resume(&w.item_id, w.last_pos, w.duration_secs),
+            "custom" => self.custom.save_resume(&w.item_id, w.last_pos, w.duration_secs),
+            "channels" if w.duration_secs > 10.0 => {
+                self.channels_file.save_resume(&w.item_id, w.last_pos, w.duration_secs);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_watch_entry(&mut self, w: ActiveWatch, is_pip: bool) {
+        let eff_prov = self.item_origin_provider(w.channel_number, &w.item_id);
+        let prov = if eff_prov.is_empty() { w.provider_id.as_str() } else { eff_prov.as_str() };
+        match prov {
+            "jellyfin" => {
+                if is_pip {
+                    self.jellyfin.finish_pip_watch();
+                } else {
+                    self.jellyfin.finish_watch();
+                }
+                self.rebuild_lineup();
+            }
+            "plex" => {
+                if is_pip {
+                    self.plex.finish_pip_watch();
+                } else {
+                    self.plex.finish_watch();
+                }
+                self.rebuild_lineup();
+            }
             "folders" => {
                 if w.dwell_secs >= 15.0 && !w.marked_played {
                     self.folders.save_resume(&w.item_id, w.last_pos, w.duration_secs);
@@ -2751,6 +2796,16 @@ impl CrtApp {
             }
             _ => {}
         }
+    }
+
+    fn finish_active_watch(&mut self) {
+        let Some(w) = self.active_watch.take() else { return };
+        self.finish_watch_entry(w, false);
+    }
+
+    fn finish_pip_watch(&mut self) {
+        let Some(w) = self.pip_watch.take() else { return };
+        self.finish_watch_entry(w, true);
     }
 
     fn refresh_all_sources(&mut self) {
@@ -3745,6 +3800,7 @@ impl CrtApp {
         }
         self.pip_playing_stinger = false;
         self.pip_pending_after_stinger = None;
+        self.finish_pip_watch();
         self.pip_player = None;
         self.pip_image = None;
         self.pip_frame_no = 0;
@@ -3845,6 +3901,19 @@ impl CrtApp {
             last_pos: target.start_secs,
             last_paused: false,
         });
+        let scrobble_prov = if !target.item.origin_provider.is_empty() {
+            target.item.origin_provider.as_str()
+        } else {
+            target.provider_id.as_str()
+        };
+        if scrobble_prov == "jellyfin" {
+            self.jellyfin.begin_pip_watch(&target);
+        } else if scrobble_prov == "plex" {
+            self.plex.begin_pip_watch(&target);
+        } else if target.provider_id == "channels" && !target.item.id.is_empty() && target.item.id != target.source_key {
+            self.channels_file.record_last_item(&target.source_key, &target.item.id);
+            self.rebuild_lineup();
+        }
         self.sync_player_volumes();
         if show_osd {
             if self.pip_swapped {
@@ -3931,11 +4000,11 @@ impl CrtApp {
             .or_else(|| self.pip_pending_after_stinger.as_ref().map(|t| t.channel_number));
         if let Some(corner_target) = self.snapshot_main_video_as_pip_target() {
             let prev_main_img = self.video_image.clone();
+            self.finish_active_watch();
             self.pip_audio_mix = (1.0 - self.pip_audio_mix).clamp(0.0, 1.0);
             self.pip_swapped = false;
             self.pip_comp_cache = None;
             self.badge_cache_key = None;
-            self.active_watch = None;
             self.playing_stinger = false;
             self.pending_after_stinger = None;
             if outgoing_big.is_some() {
@@ -3946,8 +4015,8 @@ impl CrtApp {
                 self.pip_image = prev_main_img;
             }
         } else {
+            self.finish_pip_watch();
             self.pip_player = None;
-            self.pip_watch = None;
             self.pip_image = None;
             self.pip_frame_no = 0;
             self.pip_last_ended_item = None;
@@ -3981,6 +4050,8 @@ impl CrtApp {
             self.seamless_fade_in_at = None;
             self.player = self.pip_player.take();
             self.active_watch = self.pip_watch.take();
+            self.jellyfin.promote_pip_watch_to_main();
+            self.plex.promote_pip_watch_to_main();
             self.video_image = self.pip_image.take();
             self.video_frame_no = self.pip_frame_no;
             self.last_ended_item = self.pip_last_ended_item.take();
@@ -4017,8 +4088,8 @@ impl CrtApp {
             self.osd.show_action("PIP OFF");
             return;
         }
+        self.finish_pip_watch();
         self.pip_player = None;
-        self.pip_watch = None;
         self.pip_image = None;
         self.pip_frame_no = 0;
         self.pip_last_ended_item = None;
@@ -9874,7 +9945,7 @@ impl CrtApp {
                 // ---- Quick Cable Remote (when any channel source is active)
                 if self.has_channels() {
                     ui.separator();
-                    if let Some(w) = &self.active_watch {
+                    if let Some(w) = self.big_watch() {
                         ui.label(
                             RichText::new(format!("CH {:02} {} · {}", w.channel_number, w.callsign, w.title))
                                 .small()
@@ -9898,7 +9969,7 @@ impl CrtApp {
                         if ui.small_button("Ch +").clicked() {
                             self.surf_channel(1);
                         }
-                        if let Some(w_snap) = self.active_watch.as_ref().map(|w| (w.channel_number, w.item_id.clone(), w.title.clone(), w.marked_played)) {
+                        if let Some(w_snap) = self.big_watch().map(|w| (w.channel_number, w.item_id.clone(), w.title.clone(), w.marked_played)) {
                             let (w_ch, w_iid, w_title, w_played) = w_snap;
                             let is_fav = !w_iid.is_empty() && self.app_cfg.favorite_items.contains(&w_iid);
                             if ui.small_button("Prev").clicked() {
@@ -12291,7 +12362,7 @@ impl CrtApp {
                             self.set_channel_item_played(ch_num, &iid, played);
                             self.osd.show_action(if played { "MARKED WATCHED" } else { "MARKED UNWATCHED" });
                         }
-                    } else if self.active_watch.is_some() {
+                    } else if self.big_watch().is_some() {
                         self.toggle_current_watched();
                     }
                 }
@@ -12734,53 +12805,59 @@ impl CrtApp {
                 self.osd.show_action(&lbl);
             }
             let mut rebuild_after_tick = false;
-            if let Some(w) = self.active_watch.as_mut() {
-                if !paused {
-                    w.dwell_secs += real_dt.clamp(0.0, 0.25);
-                }
-                w.last_pos = pos;
-                w.last_paused = paused;
-                if dur > 10.0 {
-                    w.duration_secs = dur;
-                }
-                let eff_prov = if w.provider_id == "channels" {
-                    self.lineup
-                        .iter()
-                        .find(|c| c.number == w.channel_number)
-                        .and_then(|c| c.items().iter().find(|m| m.id == w.item_id))
-                        .map(|m| m.origin_provider.as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(w.provider_id.as_str())
-                        .to_string()
-                } else {
-                    w.provider_id.clone()
-                };
-                if eff_prov == "jellyfin" {
-                    if self.jellyfin.tick_watch(real_dt, pos, dur, paused) {
-                        w.marked_played = true;
-                        rebuild_after_tick = true;
+            if self.video_frame_no > 0 {
+                if let Some(w) = self.active_watch.as_mut() {
+                    if !paused {
+                        w.dwell_secs += real_dt.clamp(0.0, 0.25);
                     }
-                } else if eff_prov == "plex" {
-                    if self.plex.tick_watch(real_dt, pos, dur, paused) {
-                        w.marked_played = true;
-                        rebuild_after_tick = true;
+                    w.last_pos = pos;
+                    w.last_paused = paused;
+                    if dur > 10.0 {
+                        w.duration_secs = dur;
                     }
-                } else if (eff_prov == "folders" || eff_prov == "custom") && w.dwell_secs >= 20.0 {
-                    let hit_90 = !w.marked_played && w.duration_secs > 30.0 && pos >= w.duration_secs * 0.90;
-                    if hit_90 || w.dwell_secs - w.last_progress_secs >= 15.0 {
-                        w.last_progress_secs = w.dwell_secs;
-                        let iid = w.item_id.clone();
-                        let d = w.duration_secs;
-                        if hit_90 {
+                    let eff_prov = if w.provider_id == "channels" {
+                        self.lineup
+                            .iter()
+                            .find(|c| c.number == w.channel_number)
+                            .and_then(|c| c.items().iter().find(|m| m.id == w.item_id))
+                            .map(|m| m.origin_provider.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(w.provider_id.as_str())
+                            .to_string()
+                    } else {
+                        w.provider_id.clone()
+                    };
+                    if eff_prov == "jellyfin" {
+                        if self.jellyfin.tick_watch(real_dt, pos, dur, paused) {
                             w.marked_played = true;
-                        }
-                        if eff_prov == "folders" {
-                            self.folders.save_resume(&iid, pos, d);
-                        } else {
-                            self.custom.save_resume(&iid, pos, d);
-                        }
-                        if hit_90 {
                             rebuild_after_tick = true;
+                        }
+                    } else if eff_prov == "plex" {
+                        if self.plex.tick_watch(real_dt, pos, dur, paused) {
+                            w.marked_played = true;
+                            rebuild_after_tick = true;
+                        }
+                    } else if (eff_prov == "folders" || eff_prov == "custom" || eff_prov == "channels")
+                        && w.dwell_secs >= 20.0
+                    {
+                        let hit_90 = !w.marked_played && w.duration_secs > 30.0 && pos >= w.duration_secs * 0.90;
+                        if hit_90 || w.dwell_secs - w.last_progress_secs >= 15.0 {
+                            w.last_progress_secs = w.dwell_secs;
+                            let iid = w.item_id.clone();
+                            let d = w.duration_secs;
+                            if hit_90 {
+                                w.marked_played = true;
+                            }
+                            if eff_prov == "folders" {
+                                self.folders.save_resume(&iid, pos, d);
+                            } else if eff_prov == "custom" {
+                                self.custom.save_resume(&iid, pos, d);
+                            } else if d > 10.0 {
+                                self.channels_file.save_resume(&iid, pos, d);
+                            }
+                            if hit_90 {
+                                rebuild_after_tick = true;
+                            }
                         }
                     }
                 }
@@ -12950,7 +13027,7 @@ impl CrtApp {
         // music video URL, and seamlessly advance to the next video/episode on EOF.
         let mut pip_next_target: Option<TuneTarget> = None;
         if let Some(pp) = &self.pip_player {
-            let (ended, pos, paused, track_osd) = {
+            let (ended, pos, dur, paused, track_osd) = {
                 let sh = pp.shared.lock().unwrap();
                 if sh.frame_no != self.pip_frame_no {
                     self.pip_frame_no = sh.frame_no;
@@ -12965,17 +13042,71 @@ impl CrtApp {
                 } else {
                     None
                 };
-                (sh.ended, sh.pos, sh.paused, t_osd)
+                (sh.ended, sh.pos, sh.duration, sh.paused, t_osd)
             };
             if let Some(lbl) = track_osd {
                 self.osd.show_action(&lbl);
             }
-            if let Some(w) = self.pip_watch.as_mut() {
-                w.last_pos = pos;
-                w.last_paused = paused;
-                if !paused && self.pip_frame_no > 0 {
-                    w.dwell_secs += real_dt;
+            let mut pip_rebuild_after_tick = false;
+            if self.pip_frame_no > 0 {
+                if let Some(w) = self.pip_watch.as_mut() {
+                    if !paused {
+                        w.dwell_secs += real_dt.clamp(0.0, 0.25);
+                    }
+                    w.last_pos = pos;
+                    w.last_paused = paused;
+                    if dur > 10.0 {
+                        w.duration_secs = dur;
+                    }
+                    let eff_prov = if w.provider_id == "channels" {
+                        self.lineup
+                            .iter()
+                            .find(|c| c.number == w.channel_number)
+                            .and_then(|c| c.items().iter().find(|m| m.id == w.item_id))
+                            .map(|m| m.origin_provider.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(w.provider_id.as_str())
+                            .to_string()
+                    } else {
+                        w.provider_id.clone()
+                    };
+                    if eff_prov == "jellyfin" {
+                        if self.jellyfin.tick_pip_watch(real_dt, pos, dur, paused) {
+                            w.marked_played = true;
+                            pip_rebuild_after_tick = true;
+                        }
+                    } else if eff_prov == "plex" {
+                        if self.plex.tick_pip_watch(real_dt, pos, dur, paused) {
+                            w.marked_played = true;
+                            pip_rebuild_after_tick = true;
+                        }
+                    } else if (eff_prov == "folders" || eff_prov == "custom" || eff_prov == "channels")
+                        && w.dwell_secs >= 20.0
+                    {
+                        let hit_90 = !w.marked_played && w.duration_secs > 30.0 && pos >= w.duration_secs * 0.90;
+                        if hit_90 || w.dwell_secs - w.last_progress_secs >= 15.0 {
+                            w.last_progress_secs = w.dwell_secs;
+                            let iid = w.item_id.clone();
+                            let d = w.duration_secs;
+                            if hit_90 {
+                                w.marked_played = true;
+                            }
+                            if eff_prov == "folders" {
+                                self.folders.save_resume(&iid, pos, d);
+                            } else if eff_prov == "custom" {
+                                self.custom.save_resume(&iid, pos, d);
+                            } else if d > 10.0 {
+                                self.channels_file.save_resume(&iid, pos, d);
+                            }
+                            if hit_90 {
+                                pip_rebuild_after_tick = true;
+                            }
+                        }
+                    }
                 }
+            }
+            if pip_rebuild_after_tick {
+                self.rebuild_lineup();
             }
             if let Some((source_key, item_id)) = self.pip_watch.as_mut().and_then(|w| {
                 if w.provider_id == "music_video" && !w.reported_start && w.dwell_secs >= 8.0 {

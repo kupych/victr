@@ -135,7 +135,20 @@ fn describe_http_err(err: ureq::Error) -> String {
     }
 }
 
+const CLIENT_ID_MAIN: &str = "victr-crt-receiver";
+const CLIENT_ID_PIP: &str = "victr-crt-receiver-pip";
+
 fn send_plex_req(agent: &ureq::Agent, method: &str, url: &str, token: &str) -> Result<ureq::Response, ureq::Error> {
+    send_plex_req_with_client(agent, method, url, token, CLIENT_ID_MAIN)
+}
+
+fn send_plex_req_with_client(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    token: &str,
+    client_id: &str,
+) -> Result<ureq::Response, ureq::Error> {
     let mut cur_url = url.to_string();
     let tok = token.trim();
     for _ in 0..5 {
@@ -143,7 +156,7 @@ fn send_plex_req(agent: &ureq::Agent, method: &str, url: &str, token: &str) -> R
             .request(method, &cur_url)
             .set("Accept", "application/json")
             .set("X-Plex-Token", tok)
-            .set("X-Plex-Client-Identifier", "victr-crt-receiver")
+            .set("X-Plex-Client-Identifier", client_id)
             .set("X-Plex-Product", "ViCTR")
             .set("X-Plex-Version", "0.1.0")
             .set("X-Plex-Device", "ViCTR CRT")
@@ -161,7 +174,7 @@ fn send_plex_req(agent: &ureq::Agent, method: &str, url: &str, token: &str) -> R
         .request(method, &cur_url)
         .set("Accept", "application/json")
         .set("X-Plex-Token", tok)
-        .set("X-Plex-Client-Identifier", "victr-crt-receiver")
+        .set("X-Plex-Client-Identifier", client_id)
         .set("X-Plex-Product", "ViCTR")
         .set("X-Plex-Version", "0.1.0")
         .set("X-Plex-Device", "ViCTR CRT")
@@ -678,6 +691,7 @@ fn report_timeline_with_agent(
     state: &str,
     pos_secs: f64,
     dur_secs: f64,
+    client_id: &str,
 ) {
     let base = server_url.trim().trim_end_matches('/');
     if base.is_empty() || token.trim().is_empty() || rating_key.is_empty() {
@@ -689,7 +703,7 @@ fn report_timeline_with_agent(
     let url = format!(
         "{base}/:/timeline?ratingKey={rating_key}&key={key_enc}&state={state}&time={pos_ms}&duration={dur_ms}&identifier=com.plexapp.plugins.library"
     );
-    let _ = send_plex_req(agent, "GET", &url, token);
+    let _ = send_plex_req_with_client(agent, "GET", &url, token, client_id);
 }
 
 fn scrobble_with_agent(
@@ -734,6 +748,9 @@ pub struct PlexManager {
     pub status: String,
     pub last_error: String,
     pub active_watch: Option<ActiveWatch>,
+    pub pip_watch: Option<ActiveWatch>,
+    active_watch_client: &'static str,
+    pip_watch_client: &'static str,
     pub last_sync_at: Option<std::time::Instant>,
     background_refresh: bool,
     pending_played_writes: usize,
@@ -755,6 +772,9 @@ impl PlexManager {
             status: String::new(),
             last_error: String::new(),
             active_watch: None,
+            pip_watch: None,
+            active_watch_client: CLIENT_ID_MAIN,
+            pip_watch_client: CLIENT_ID_PIP,
             last_sync_at: None,
             background_refresh: false,
             pending_played_writes: 0,
@@ -951,6 +971,11 @@ impl PlexManager {
                 w.marked_played = played;
             }
         }
+        if let Some(w) = &mut self.pip_watch {
+            if w.item_id == item_id {
+                w.marked_played = played;
+            }
+        }
         let url = self.cfg.normalized_url();
         let tok = self.cfg.token.clone();
         let id = item_id.to_string();
@@ -964,12 +989,11 @@ impl PlexManager {
         }
     }
 
-    pub fn begin_watch(&mut self, target: &TuneTarget) {
-        self.finish_watch();
+    fn make_active_watch(target: &TuneTarget) -> Option<ActiveWatch> {
         if target.provider_id != "plex" && target.item.origin_provider != "plex" {
-            return;
+            return None;
         }
-        self.active_watch = Some(ActiveWatch {
+        Some(ActiveWatch {
             channel_number: target.channel_number,
             provider_id: target.provider_id.clone(),
             source_key: target.source_key.clone(),
@@ -984,13 +1008,84 @@ impl PlexManager {
             last_progress_secs: 0.0,
             last_pos: target.start_secs,
             last_paused: false,
-        });
+        })
+    }
+
+    fn update_local_item_state(&mut self, item_id: &str, pos: f64, mark_played: bool) {
+        for ch in &mut self.channels {
+            match &mut ch.kind {
+                ChannelKind::Series { episodes, next_up_episode_id, .. } => {
+                    if let Some(idx) = episodes.iter().position(|e| e.id == item_id) {
+                        if mark_played {
+                            episodes[idx].played = true;
+                            episodes[idx].resume_secs = 0.0;
+                            *next_up_episode_id = episodes.get(idx + 1).map(|e| e.id.clone());
+                        } else {
+                            episodes[idx].resume_secs = pos;
+                        }
+                    }
+                }
+                ChannelKind::MovieGenre { movies, .. } => {
+                    if let Some(it) = movies.iter_mut().find(|m| m.id == item_id) {
+                        if mark_played {
+                            it.played = true;
+                            it.resume_secs = 0.0;
+                        } else {
+                            it.resume_secs = pos;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, ep) in &mut self.recent_episodes {
+            if ep.id == item_id {
+                if mark_played {
+                    ep.played = true;
+                    ep.resume_secs = 0.0;
+                } else {
+                    ep.resume_secs = pos;
+                }
+            }
+        }
+    }
+
+    pub fn begin_watch(&mut self, target: &TuneTarget) {
+        self.finish_watch();
+        self.active_watch_client = CLIENT_ID_MAIN;
+        self.active_watch = Self::make_active_watch(target);
+    }
+
+    pub fn begin_pip_watch(&mut self, target: &TuneTarget) {
+        self.finish_pip_watch();
+        self.pip_watch_client = CLIENT_ID_PIP;
+        self.pip_watch = Self::make_active_watch(target);
+    }
+
+    /// Transfers the active PiP watch session onto Main (used when closing swapped PiP promotes
+    /// the big PiP show onto Main) without resetting dwell time or breaking timeline continuity.
+    pub fn promote_pip_watch_to_main(&mut self) {
+        self.finish_watch();
+        self.active_watch = self.pip_watch.take();
+        self.active_watch_client = self.pip_watch_client;
+        self.pip_watch_client = CLIENT_ID_PIP;
     }
 
     /// Updates watch dwell timer & reports timeline/scrobble to Plex in background.
     /// Returns `true` if local channel watched state changed.
     pub fn tick_watch(&mut self, dt: f32, pos: f64, dur: f64, paused: bool) -> bool {
-        let Some(w) = self.active_watch.as_mut() else { return false };
+        self.tick_watch_slot(false, dt, pos, dur, paused)
+    }
+
+    /// PiP counterpart to [`Self::tick_watch`].
+    pub fn tick_pip_watch(&mut self, dt: f32, pos: f64, dur: f64, paused: bool) -> bool {
+        self.tick_watch_slot(true, dt, pos, dur, paused)
+    }
+
+    fn tick_watch_slot(&mut self, is_pip: bool, dt: f32, pos: f64, dur: f64, paused: bool) -> bool {
+        let client_id = if is_pip { self.pip_watch_client } else { self.active_watch_client };
+        let slot = if is_pip { &mut self.pip_watch } else { &mut self.active_watch };
+        let Some(w) = slot.as_mut() else { return false };
         if !paused {
             w.dwell_secs += dt.clamp(0.0, 0.25);
         }
@@ -1012,56 +1107,76 @@ impl PlexManager {
         if !w.reported_start {
             w.reported_start = true;
             w.last_progress_secs = w.dwell_secs;
+            let marked = w.marked_played;
+            let id_start = item_id.clone();
             std::thread::spawn(move || {
-                report_timeline_with_agent(&make_agent(), &url, &tok, &item_id, state, pos, duration);
+                report_timeline_with_agent(&make_agent(), &url, &tok, &id_start, state, pos, duration, client_id);
             });
+            if !marked {
+                self.update_local_item_state(&item_id, pos, false);
+            }
             return false;
         }
 
+        let mut sent_progress = false;
         if w.dwell_secs - w.last_progress_secs >= 10.0 {
             w.last_progress_secs = w.dwell_secs;
+            sent_progress = true;
             let u2 = url.clone();
             let t2 = tok.clone();
             let id2 = item_id.clone();
             std::thread::spawn(move || {
-                report_timeline_with_agent(&make_agent(), &u2, &t2, &id2, state, pos, duration);
+                report_timeline_with_agent(&make_agent(), &u2, &t2, &id2, state, pos, duration, client_id);
             });
         }
 
         if !w.marked_played && w.duration_secs > 30.0 && pos >= w.duration_secs * 0.90 {
             w.marked_played = true;
             let id_mark = item_id.clone();
-            for ch in &mut self.channels {
-                if let ChannelKind::Series { episodes, next_up_episode_id, .. } = &mut ch.kind {
-                    if let Some(idx) = episodes.iter().position(|e| e.id == id_mark) {
-                        episodes[idx].played = true;
-                        episodes[idx].resume_secs = 0.0;
-                        *next_up_episode_id = episodes.get(idx + 1).map(|e| e.id.clone());
-                    }
-                }
-            }
+            self.update_local_item_state(&id_mark, 0.0, true);
             std::thread::spawn(move || {
                 let _ = scrobble_with_agent(&make_agent(), &url, &tok, &item_id, true);
             });
             return true;
         }
+        let marked = w.marked_played;
+        if sent_progress && !marked {
+            self.update_local_item_state(&item_id, pos, false);
+        }
         false
     }
 
     pub fn finish_watch(&mut self) {
-        let _ = self.finish_watch_inner(false);
+        let _ = self.finish_watch_slot(false, false);
+    }
+
+    pub fn finish_pip_watch(&mut self) {
+        let _ = self.finish_watch_slot(true, false);
     }
 
     pub fn finish_watch_async_joinable(&mut self) -> Option<std::thread::JoinHandle<()>> {
-        self.finish_watch_inner(false)
+        self.finish_watch_slot(false, false)
+    }
+
+    pub fn finish_pip_watch_async_joinable(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.finish_watch_slot(true, false)
     }
 
     pub fn finish_watch_sync(&mut self) {
-        let _ = self.finish_watch_inner(true);
+        let _ = self.finish_watch_slot(false, true);
     }
 
-    fn finish_watch_inner(&mut self, blocking: bool) -> Option<std::thread::JoinHandle<()>> {
-        let Some(w) = self.active_watch.take() else { return None };
+    pub fn finish_pip_watch_sync(&mut self) {
+        let _ = self.finish_watch_slot(true, true);
+    }
+
+    fn finish_watch_slot(&mut self, is_pip: bool, blocking: bool) -> Option<std::thread::JoinHandle<()>> {
+        let client_id = if is_pip { self.pip_watch_client } else { self.active_watch_client };
+        let w = if is_pip {
+            self.pip_watch.take()
+        } else {
+            self.active_watch.take()
+        }?;
         if !w.reported_start {
             return None;
         }
@@ -1073,18 +1188,7 @@ impl PlexManager {
         let finished_90 = !w.marked_played && dur > 30.0 && (pos / dur) >= 0.90;
 
         if !w.marked_played {
-            for ch in &mut self.channels {
-                if let ChannelKind::Series { episodes, .. } = &mut ch.kind {
-                    if let Some(ep) = episodes.iter_mut().find(|e| e.id == item_id) {
-                        if finished_90 {
-                            ep.played = true;
-                            ep.resume_secs = 0.0;
-                        } else {
-                            ep.resume_secs = pos;
-                        }
-                    }
-                }
-            }
+            self.update_local_item_state(&item_id, pos, finished_90);
         }
 
         let flush = move || {
@@ -1093,7 +1197,7 @@ impl PlexManager {
                 let _ = scrobble_with_agent(&agent, &url, &tok, &item_id, true);
             }
             if !w.marked_played || finished_90 {
-                report_timeline_with_agent(&agent, &url, &tok, &item_id, "stopped", pos, dur);
+                report_timeline_with_agent(&agent, &url, &tok, &item_id, "stopped", pos, dur, client_id);
             }
         };
 
@@ -1311,5 +1415,132 @@ mod tests {
         scrobble_with_agent(&agent, &base, "secret-tok", "102", false).unwrap();
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn pip_watch_reports_timeline_scrobbles_and_promotes_cleanly() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = captured.clone();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n > 0 {
+                    cap_srv.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mk_ep = |id: &str, ep_no: u32| MediaItem {
+            id: id.into(),
+            title: format!("Episode {ep_no}"),
+            series_name: "Simpsons".into(),
+            season: Some(1),
+            episode: Some(ep_no),
+            runtime_secs: 1000.0,
+            resume_secs: 0.0,
+            played: false,
+            stream_url: format!("{base}/library/parts/{id}/file.mkv"),
+            artwork_id: String::new(),
+            origin_provider: "plex".into(),
+            ..Default::default()
+        };
+
+        let mut mgr = PlexManager::new_offline();
+        mgr.cfg = PlexConfig {
+            server_url: base.clone(),
+            token: "tok".into(),
+            auto_refresh_mins: 10,
+        };
+        let ep1 = mk_ep("201", 1);
+        let ep2 = mk_ep("202", 2);
+        let ep3 = mk_ep("203", 3);
+        mgr.channels.push(Channel {
+            number: 12,
+            provider_id: "plex".into(),
+            source_key: "show1".into(),
+            callsign: "SMP".into(),
+            name: "Simpsons".into(),
+            artwork_id: String::new(),
+            channel_type: "series".into(),
+            profile_override: None,
+            badge: None,
+            kind: ChannelKind::Series {
+                series_id: "show1".into(),
+                overview: String::new(),
+                is_continue: true,
+                is_favorite: false,
+                episodes: vec![ep1.clone(), ep2.clone(), ep3.clone()],
+                next_up_episode_id: Some("201".into()),
+                loaded_episodes: true,
+            },
+        });
+
+        let mk_target = |item: &MediaItem| TuneTarget {
+            channel_number: 12,
+            provider_id: "plex".into(),
+            source_key: "show1".into(),
+            channel_name: "Simpsons".into(),
+            callsign: "SMP".into(),
+            channel_type: "series".into(),
+            profile_override: None,
+            is_live_clock: false,
+            item: item.clone(),
+            stream_url: item.stream_url.clone(),
+            start_secs: 0.0,
+        };
+
+        mgr.begin_pip_watch(&mk_target(&ep1));
+        for _ in 0..85 {
+            assert!(!mgr.tick_pip_watch(0.25, 310.0, 1000.0, false));
+        }
+        mgr.finish_pip_watch_sync();
+        if let ChannelKind::Series { episodes, .. } = &mgr.channels[0].kind {
+            assert!((episodes[0].resume_secs - 310.0).abs() < 0.1);
+        }
+
+        mgr.begin_pip_watch(&mk_target(&ep2));
+        for _ in 0..85 {
+            assert!(!mgr.tick_pip_watch(0.25, 400.0, 1000.0, false));
+        }
+        mgr.promote_pip_watch_to_main();
+        assert!(mgr.tick_watch(0.25, 950.0, 1000.0, false));
+        if let ChannelKind::Series { episodes, next_up_episode_id, .. } = &mgr.channels[0].kind {
+            assert!(episodes[1].played);
+            assert_eq!(next_up_episode_id.as_deref(), Some("203"));
+        }
+        mgr.finish_watch_sync();
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert!(
+            reqs.iter().any(|r| r.contains("/:/timeline?ratingKey=201") && r.contains("state=stopped") && r.contains("time=310000") && r.contains("victr-crt-receiver-pip")),
+            "expected PiP Plex stopped timeline for 201, got: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.contains("/:/scrobble?") && r.contains("key=202")),
+            "expected Plex scrobble for promoted 202, got: {reqs:?}"
+        );
     }
 }
