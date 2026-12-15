@@ -2027,22 +2027,7 @@ fn discover_candidates(spec: &MusicVideoChannelSpec, progress: &dyn Fn(String)) 
 }
 
 fn find_yt_dlp() -> Option<PathBuf> {
-    let candidates: &[&str] = if cfg!(target_os = "windows") {
-        &["yt-dlp.exe", "yt-dlp"]
-    } else {
-        &["yt-dlp"]
-    };
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for bin in candidates {
-                let p = dir.join(bin);
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
+    crate::sys_check::find_yt_dlp()
 }
 
 fn run_yt_dlp_flat_json(yt_dlp: &Path, query_or_url: &str, max_items: usize) -> Result<Vec<YtCandidate>, String> {

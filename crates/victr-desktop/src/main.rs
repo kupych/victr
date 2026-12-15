@@ -728,6 +728,11 @@ impl ApplicationHandler for Host {
 }
 
 fn main() {
+    // Enrich PATH with standard user tool & version-manager dirs (mise, pyenv, asdf, bun, deno,
+    // ~/.local/bin, Homebrew) before spawning any threads so GUI-launched ViCTR, libmpv's
+    // ytdl_hook, and yt-dlp's JS runtimes all find user-installed tools cleanly.
+    sys_check::ensure_user_tool_paths();
+
     if std::env::args().any(|a| a == "--install-desktop") {
         match about::install_menu_entry() {
             Ok(msg) => {

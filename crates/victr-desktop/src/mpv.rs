@@ -668,6 +668,9 @@ fn run_libmpv(
         opt("config", if o.user_config { "yes" } else { "no" });
         opt("input-default-bindings", "yes");
         opt("ytdl", "yes");
+        if let Some(yt) = crate::sys_check::find_yt_dlp() {
+            opt("script-opts-append", &format!("ytdl_hook-ytdl_path={}", yt.to_string_lossy()));
+        }
         // CRT raster is 640x480 (480i/480p): cap YouTube/HLS streams to 480p (~1.8 Mbps)
         // so mpv doesn't waste bandwidth & CPU decoding 1080p/4K only to downscale to 480 lines.
         opt("ytdl-format", "bestvideo[height<=480][fps<=60]+bestaudio/best[height<=480]/best[height<=720]/best");
@@ -1622,6 +1625,11 @@ fn spawn_video(route: &Route, src: &str, start: f64, crop: bool, user_config: bo
     if !user_config {
         c.arg("--no-config");
     }
+    if matches!(route, Route::Local(_)) {
+        if let Some(yt) = crate::sys_check::find_yt_dlp() {
+            c.arg(format!("--script-opts-append=ytdl_hook-ytdl_path={}", yt.to_string_lossy()));
+        }
+    }
     c.arg("--really-quiet")
         .arg("--no-terminal")
         .arg("--no-audio")
@@ -1643,6 +1651,11 @@ fn spawn_audio(route: &Route, src: &str, start: f64, volume: f64, user_config: b
     c.arg(src);
     if !user_config {
         c.arg("--no-config");
+    }
+    if matches!(route, Route::Local(_)) {
+        if let Some(yt) = crate::sys_check::find_yt_dlp() {
+            c.arg(format!("--script-opts-append=ytdl_hook-ytdl_path={}", yt.to_string_lossy()));
+        }
     }
     c.arg("--really-quiet")
         .arg("--no-terminal")

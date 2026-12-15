@@ -2,7 +2,7 @@
 //! what is ready (video, YouTube/streams, web channels, retro cores, audio)
 //! instead of hitting silent failures.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,22 +231,182 @@ fn has_libmpv_library() -> Option<String> {
     Some("libmpv".into())
 }
 
-fn find_first_in_path(names: &[&str]) -> Option<String> {
-    for n in names {
-        if crate::web_channel::which_in_path(n).is_some() {
-            return Some((*n).to_string());
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Standard user tool & version-manager directories (mise, uv, pipx, pyenv, asdf, bun, deno,
+/// cargo, Homebrew, `~/.local/bin`) that GUI app launchers / `.desktop` entries often omit
+/// from `PATH`.
+fn extra_user_bin_dirs_for_home(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(unix)]
+    {
+        if let Some(h) = home {
+            for rel in [
+                ".local/bin",
+                "bin",
+                ".local/share/mise/shims",
+                ".pyenv/shims",
+                ".asdf/shims",
+                ".bun/bin",
+                ".deno/bin",
+                ".cargo/bin",
+                ".local/share/pipx/venvs/yt-dlp/bin",
+            ] {
+                let p = h.join(rel);
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+            // Also probe mise Python installs directly (newest first) in case shims aren't enabled.
+            let mise_py = h.join(".local/share/mise/installs/python");
+            if let Ok(rd) = std::fs::read_dir(&mise_py) {
+                let mut py_bins: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path().join("bin"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                py_bins.sort();
+                py_bins.reverse();
+                dirs.extend(py_bins);
+            }
         }
         #[cfg(target_os = "macos")]
+        for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            let p = PathBuf::from(sys_dir);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         {
-            for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
-                let p = Path::new(dir).join(n);
-                if p.is_file() {
-                    return Some(p.to_string_lossy().into_owned());
+            let p = PathBuf::from("/usr/local/bin");
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(h) = home {
+            for rel in [".local\\bin", "scoop\\shims"] {
+                let p = h.join(rel);
+                if p.is_dir() {
+                    dirs.push(p);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local);
+            for rel in ["mise\\shims", "Programs\\yt-dlp"] {
+                let p = base.join(rel);
+                if p.is_dir() {
+                    dirs.push(p);
                 }
             }
         }
     }
+    dirs
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+/// Appends missing existing user tool / version-manager bin directories to `PATH` once at
+/// startup (before spawning any threads) so GUI-launched ViCTR, `libmpv`'s `ytdl_hook`, and
+/// `yt-dlp`'s JS runtimes (`node`/`bun`/`deno`) all resolve tools like `yt-dlp`.
+pub fn ensure_user_tool_paths() {
+    let home = user_home_dir();
+    let extras = extra_user_bin_dirs_for_home(home.as_deref());
+    if extras.is_empty() {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    let mut changed = false;
+    for dir in extras {
+        if !paths.iter().any(|p| p == &dir) {
+            paths.push(dir);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(&paths) {
+            // SAFETY: Called once at the start of `main()` before any worker threads are spawned.
+            unsafe {
+                std::env::set_var("PATH", joined);
+            }
+        }
+    }
+}
+
+fn find_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in names {
+            let p = dir.join(name);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
     None
+}
+
+/// Locates a tool binary in `PATH` first, then falls back to common user/version-manager tool
+/// directories (e.g. `~/.local/bin`, `~/.local/share/mise/shims`, `~/.pyenv/shims`, Homebrew).
+pub fn find_binary(names: &[&str]) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+        if let Some(found) = find_in_dirs(&path_dirs, names) {
+            return Some(found);
+        }
+    }
+    let home = user_home_dir();
+    let extras = extra_user_bin_dirs_for_home(home.as_deref());
+    find_in_dirs(&extras, names)
+}
+
+/// Finds `yt-dlp` on `PATH` or in common user/version-manager install locations (`mise`, `uv`,
+/// `pipx`, `pyenv`, `asdf`, `~/.local/bin`, Homebrew, etc.).
+pub fn find_yt_dlp() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(target_os = "windows") {
+        &["yt-dlp.exe", "yt-dlp"]
+    } else {
+        &["yt-dlp"]
+    };
+    find_binary(candidates)
+}
+
+fn find_first_in_path(names: &[&str]) -> Option<String> {
+    find_binary(names).map(|p| {
+        p.file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    })
 }
 
 impl SystemCheck {
@@ -280,7 +440,14 @@ impl SystemCheck {
         }
 
         // 2. Online / YouTube streams (yt-dlp)
-        if let Some(bin) = find_first_in_path(&["yt-dlp", "yt-dlp.exe", "youtube-dl"]) {
+        if let Some(bin) = find_yt_dlp()
+            .map(|p| {
+                p.file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "yt-dlp".into())
+            })
+            .or_else(|| find_first_in_path(&["youtube-dl"]))
+        {
             items.push(CheckItem {
                 label: "YouTube & Web Streams",
                 level: CheckLevel::Ready,
@@ -441,5 +608,36 @@ mod tests {
         assert!(chk.hw.cpu_cores >= 1);
         #[cfg(target_os = "linux")]
         assert!(chk.hw.ram_total_mb.is_some_and(|m| m > 128));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_yt_dlp_in_mise_shims_and_python_installs_and_skips_non_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("victr_test_ytdlp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let shims = base.join(".local/share/mise/shims");
+        let py_bin = base.join(".local/share/mise/installs/python/3.13.7/bin");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&py_bin).unwrap();
+
+        // Non-executable file in shims must be skipped in favor of executable binary in python/bin.
+        let bad_shim = shims.join("yt-dlp");
+        std::fs::write(&bad_shim, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bad_shim, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let good_bin = py_bin.join("yt-dlp");
+        std::fs::write(&good_bin, "#!/bin/sh\necho 2026.12\n").unwrap();
+        std::fs::set_permissions(&good_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dirs = extra_user_bin_dirs_for_home(Some(&base));
+        assert_eq!(find_in_dirs(&dirs, &["yt-dlp"]), Some(good_bin.clone()));
+
+        // Once the shim is executable, shims take priority over versioned python install dirs.
+        std::fs::set_permissions(&bad_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_in_dirs(&dirs, &["yt-dlp"]), Some(bad_shim));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
