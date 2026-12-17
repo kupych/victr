@@ -880,22 +880,45 @@ impl Settings {
     }
 }
 
+/// Returns the sanitized active profile name from `VICTR_PROFILE` (set by `--profile <name>`),
+/// or `None` for the default user profile.
+pub fn active_profile() -> Option<String> {
+    let raw = std::env::var("VICTR_PROFILE").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    Some(slugify(trimmed))
+}
+
+fn presets_dir_for_base(base: std::path::PathBuf, profile: Option<&str>) -> std::path::PathBuf {
+    match profile {
+        Some(p) if !p.is_empty() => base.join("profiles").join(p).join("presets"),
+        _ => base.join("presets"),
+    }
+}
+
 pub fn presets_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        return std::env::var_os("APPDATA").map(|p| std::path::PathBuf::from(p).join("victr").join("presets"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join("Library/Application Support/victr/presets"));
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(std::path::PathBuf::from(xdg).join("victr").join("presets"));
+    let prof = active_profile();
+    let base = {
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA").map(|p| std::path::PathBuf::from(p).join("victr"))
         }
-        std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".config/victr/presets"))
-    }
+        #[cfg(target_os = "macos")]
+        {
+            std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join("Library/Application Support/victr"))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                Some(std::path::PathBuf::from(xdg).join("victr"))
+            } else {
+                std::env::var_os("HOME").map(|p| std::path::PathBuf::from(p).join(".config/victr"))
+            }
+        }
+    }?;
+    Some(presets_dir_for_base(base, prof.as_deref()))
 }
 
 fn slugify(name: &str) -> String {
@@ -1419,6 +1442,16 @@ pub fn save_app_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_presets_dir_isolates_named_profiles() {
+        let base = std::path::PathBuf::from("/tmp/victr");
+        assert_eq!(presets_dir_for_base(base.clone(), None), std::path::PathBuf::from("/tmp/victr/presets"));
+        assert_eq!(
+            presets_dir_for_base(base, Some("kids")),
+            std::path::PathBuf::from("/tmp/victr/profiles/kids/presets")
+        );
+    }
 
     #[test]
     fn roundtrip_all_settings_fields() {

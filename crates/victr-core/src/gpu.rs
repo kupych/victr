@@ -1437,6 +1437,23 @@ impl Gpu {
         fi: &FrameInput,
         crt_rect_px: [f32; 4],
     ) {
+        self.render_crt_for_stage(device, queue, encoder, fi, crt_rect_px, CaptureStage::FullCrt);
+    }
+
+    /// Runs only the GPU pipeline stages required by `stage`:
+    /// - `FullCrt`: full 10-stage CRT physics pipeline.
+    /// - `AnalogSignal`: uploads inputs + runs passes 1–4 (`source → baseband → channel → decode`)
+    ///   skipping tube/beam/blur/composite (ideal for ultra-lightweight headless Real CRT streaming).
+    /// - `CleanBroadcast`: uploads inputs + uniforms only, skipping all RF/CRT passes.
+    pub fn render_crt_for_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        fi: &FrameInput,
+        crt_rect_px: [f32; 4],
+        stage: CaptureStage,
+    ) {
         let full_w = (crt_rect_px[2].round() as u32).max(4);
         let full_h = (crt_rect_px[3].round() as u32).max(4);
         let eff_quality = self.resolve_quality(fi.quality, full_h);
@@ -1611,6 +1628,10 @@ impl Gpu {
         }
 
         let u = &fi.u;
+        if stage == CaptureStage::CleanBroadcast {
+            // Headless Clean 4:3 bypass only needs img/badge/osd textures & uniforms.
+            return;
+        }
         if fi.new_field {
             // Upload CPU line-timing / sync table (NL x 2 Rgba32Float).
             // When direct raw composite is active, inject each scanline's exact colorburst PLL
@@ -1665,6 +1686,11 @@ impl Gpu {
             let bg = self.make_tex_bg(device, &self.chan.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
             self.run_pass(encoder, &self.drive.view, &self.p_decode, &bg, 0);
 
+            if stage == CaptureStage::AnalogSignal {
+                // Headless Real CRT RF/VHS Signal stops right after demodulation into `self.drive`.
+                return;
+            }
+
             // 4b. APL (1x1 average picture level)
             let bg = self.make_tex_bg(device, &self.drive.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
             self.run_pass(encoder, &self.apl.view, &self.p_apl, &bg, 0);
@@ -1711,6 +1737,10 @@ impl Gpu {
                 }
                 self.eye_and_glass(device, encoder, false, skip_blur);
             }
+        }
+
+        if stage == CaptureStage::AnalogSignal {
+            return;
         }
 
         if u.scan != 0 {

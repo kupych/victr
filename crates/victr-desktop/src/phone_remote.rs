@@ -107,11 +107,27 @@ pub struct PhoneRemoteServer {
 impl PhoneRemoteServer {
     /// Starts the LAN HTTP remote server on `0.0.0.0:8765` (falling back to `8766..=8775` or any free port).
     pub fn start(egui_ctx: egui::Context, initial: PhoneRemoteSnapshot) -> Result<Self, String> {
+        Self::start_on_port(egui_ctx, initial, None)
+    }
+
+    /// Starts the LAN HTTP remote server, trying `preferred_port` first if provided.
+    pub fn start_on_port(
+        egui_ctx: egui::Context,
+        initial: PhoneRemoteSnapshot,
+        preferred_port: Option<u16>,
+    ) -> Result<Self, String> {
         let mut listener = None;
-        for port in 8765u16..=8775 {
-            if let Ok(l) = TcpListener::bind(("0.0.0.0", port)) {
+        if let Some(p) = preferred_port {
+            if let Ok(l) = TcpListener::bind(("0.0.0.0", p)) {
                 listener = Some(l);
-                break;
+            }
+        }
+        if listener.is_none() {
+            for port in 8765u16..=8775 {
+                if let Ok(l) = TcpListener::bind(("0.0.0.0", port)) {
+                    listener = Some(l);
+                    break;
+                }
             }
         }
         let listener = match listener {

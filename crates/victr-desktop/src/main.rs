@@ -43,6 +43,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 struct CliArgs {
+    profile: Option<String>,
+    headless: bool,
+    remote_port: Option<u16>,
+    channel: Option<u16>,
     screenshot: Option<PathBuf>,
     render_script: Option<PathBuf>,
     render_output: Option<PathBuf>,
@@ -51,6 +55,7 @@ struct CliArgs {
     vcam_dev: Option<String>,
     stream_url: Option<String>,
     stream_stage: victr_core::gpu::CaptureStage,
+    stream_fps: Option<u32>,
     preset: Option<usize>,
     zoom: Option<f32>,
     pattern: Option<usize>,
@@ -65,6 +70,10 @@ struct CliArgs {
 
 fn parse_args() -> CliArgs {
     let args: Vec<String> = std::env::args().collect();
+    let mut profile: Option<String> = None;
+    let headless = args.iter().any(|a| a == "--headless");
+    let mut remote_port: Option<u16> = None;
+    let mut channel: Option<u16> = None;
     let mut screenshot: Option<PathBuf> = None;
     let mut render_script: Option<PathBuf> = None;
     let mut render_output: Option<PathBuf> = None;
@@ -73,6 +82,7 @@ fn parse_args() -> CliArgs {
     let mut vcam_dev: Option<String> = None;
     let mut stream_url: Option<String> = None;
     let mut stream_stage = victr_core::gpu::CaptureStage::FullCrt;
+    let mut stream_fps: Option<u32> = None;
     let mut preset: Option<usize> = None;
     let mut zoom: Option<f32> = None;
     let mut pattern: Option<usize> = None;
@@ -89,7 +99,21 @@ fn parse_args() -> CliArgs {
         .and_then(|w| w[1].parse().ok());
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--screenshot" && i + 1 < args.len() {
+        if args[i] == "--profile" && i + 1 < args.len() {
+            profile = Some(args[i + 1].clone());
+            i += 1;
+        } else if args[i] == "--remote-port" && i + 1 < args.len() {
+            remote_port = args[i + 1].parse().ok();
+            i += 1;
+        } else if args[i] == "--channel" && i + 1 < args.len() {
+            channel = args[i + 1].parse().ok();
+            i += 1;
+        } else if args[i] == "--stream-fps" && i + 1 < args.len() {
+            stream_fps = args[i + 1].parse().ok();
+            i += 1;
+        } else if args[i] == "--headless" {
+            // handled above
+        } else if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(PathBuf::from(&args[i + 1]));
             i += 1;
         } else if args[i] == "--render" && i + 1 < args.len() {
@@ -155,6 +179,10 @@ fn parse_args() -> CliArgs {
         i += 1;
     }
     CliArgs {
+        profile,
+        headless,
+        remote_port,
+        channel,
         screenshot,
         render_script,
         render_output,
@@ -163,6 +191,7 @@ fn parse_args() -> CliArgs {
         vcam_dev,
         stream_url,
         stream_stage,
+        stream_fps,
         preset,
         zoom,
         pattern,
@@ -201,12 +230,17 @@ struct Host {
 
 impl Runtime {
     fn init(event_loop: &ActiveEventLoop, cli: CliArgs) -> Result<Self, String> {
+        let base_title = if cli.floating {
+            "ViCTR — Floating TV"
+        } else {
+            "ViCTR — Virtual CRT Television Receiver"
+        };
+        let win_title = match settings::active_profile() {
+            Some(p) => format!("{base_title} [{p}]"),
+            None => base_title.to_string(),
+        };
         let mut attrs = Window::default_attributes()
-            .with_title(if cli.floating {
-                "ViCTR — Floating TV"
-            } else {
-                "ViCTR — Virtual CRT Television Receiver"
-            })
+            .with_title(win_title)
             .with_transparent(true)
             .with_inner_size(if cli.floating {
                 LogicalSize::new(623.0, 500.0)
@@ -288,7 +322,12 @@ impl Runtime {
             cli.zoom,
             cli.pattern,
             cli.mpv_src,
+            false,
+            cli.remote_port,
         );
+        if let Some(ch) = cli.channel {
+            app.set_startup_channel(ch);
+        }
         if cli.sidebar_open {
             app.set_sidebar_locked(true);
         }
@@ -308,6 +347,7 @@ impl Runtime {
             app.load_director_script(script_p);
         }
         app.set_video_out_stage(cli.stream_stage);
+        app.set_video_out_fps(cli.stream_fps);
         if let Some(ref dev) = cli.vcam_dev {
             app.start_video_out(crate::recorder::VideoOutKind::VirtualCam(dev.clone()));
         } else if let Some(ref url) = cli.stream_url {
@@ -847,6 +887,12 @@ fn main() {
     }
 
     let cli = parse_args();
+    if let Some(ref prof) = cli.profile {
+        // SAFETY: Called once at startup in `main()` before any threads are spawned.
+        unsafe {
+            std::env::set_var("VICTR_PROFILE", prof);
+        }
+    }
 
     // Headless deterministic offline video render (`victr --render show.json -o out.mp4`)
     if let Some(script_path) = &cli.render_script {
@@ -869,8 +915,17 @@ fn main() {
         }
     }
 
+    // Headless live TV broadcaster (`victr --profile kids --headless --stream udp://<pi>:1234?pkt_size=1316 --stream-signal`)
+    if cli.headless {
+        if let Err(e) = run_headless(cli) {
+            eprintln!("[victr headless] Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Launched from the mpv shortcut while the TV is already open: hand it over.
-    if cli.screenshot.is_none() {
+    if cli.screenshot.is_none() && settings::active_profile().is_none() {
         if let Some((src, start)) = &cli.mpv_src {
             if link::forward_to_running(src, *start) {
                 return;
@@ -887,4 +942,172 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut host) {
         eprintln!("event loop error: {e}");
     }
+}
+
+static HEADLESS_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn install_headless_signal_handlers() {
+    use std::ffi::c_int;
+    const SIGINT: c_int = 2;
+    const SIGTERM: c_int = 15;
+    extern "C" fn on_sig(_sig: c_int) {
+        HEADLESS_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    unsafe extern "C" {
+        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+    unsafe {
+        signal(SIGINT, on_sig);
+        signal(SIGTERM, on_sig);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_headless_signal_handlers() {}
+
+/// Runs ViCTR completely headless (no X11/Wayland window, silent on host speakers) to broadcast
+/// a profile's TV channels, Guide, and live audio over UDP/RTMP/V4L2 with Phone Remote control.
+fn run_headless(cli: CliArgs) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    HEADLESS_STOP.store(false, Ordering::SeqCst);
+    install_headless_signal_handlers();
+
+    let (cap_w, cap_h) = cli.stream_stage.capture_dims(640, 480, 1080);
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .or_else(|_| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            apply_limit_buckets: false,
+        }))
+    })
+    .map_err(|e| format!("no headless GPU adapter available: {e}"))?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("victr_headless_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+    }))
+    .map_err(|e| format!("failed to create headless GPU device: {e}"))?;
+
+    let mut gpu = Gpu::new_headless(&device, &queue, &adapter, cap_w, cap_h);
+    let egui_ctx = egui::Context::default();
+    let mut app = CrtApp::new(
+        &egui_ctx,
+        None,
+        cli.preset,
+        cli.zoom,
+        cli.pattern,
+        cli.mpv_src,
+        true,
+        cli.remote_port,
+    );
+    app.set_hdr_status(gpu.hdr_status());
+    let target_fps = cli.stream_fps.unwrap_or(60).clamp(15, 60);
+    app.set_monitor_hz(Some(target_fps as f32));
+    if let Some(ch) = cli.channel {
+        app.set_startup_channel(ch);
+    }
+    if cli.open_guide {
+        app.request_open_guide();
+    }
+    if let Some(port) = cli.osc_port {
+        app.start_osc_server(port);
+    }
+    if let Some(ref script_p) = cli.live_script {
+        app.load_director_script(script_p);
+    }
+    app.set_video_out_stage(cli.stream_stage);
+    app.set_video_out_fps(Some(target_fps));
+    if let Some(ref dev) = cli.vcam_dev {
+        app.start_video_out(crate::recorder::VideoOutKind::VirtualCam(dev.clone()));
+    } else if let Some(ref url) = cli.stream_url {
+        app.start_video_out(crate::recorder::VideoOutKind::NetworkStream(url.clone()));
+    }
+
+    let prof_lbl = settings::active_profile().unwrap_or_else(|| "default".into());
+    let cfg_dir = settings::config_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(unknown)".into());
+    eprintln!("[victr headless] Profile: {prof_lbl} ({cfg_dir})");
+    if !app.video_out_status_text().is_empty() {
+        eprintln!("[victr headless] {}", app.video_out_status_text());
+    }
+    if let Some(url) = app.phone_remote_url() {
+        eprintln!("[victr headless] Phone Remote -> {url}");
+    }
+    eprintln!("[victr headless] Running at {target_fps} fps (Ctrl+C to stop)...");
+
+    let frame_dur = Duration::from_secs_f64(1.0 / target_fps as f64);
+    let mut next_tick = Instant::now();
+    let crt_rect_px = [0.0, 0.0, cap_w as f32, cap_h as f32];
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(cap_w as f32, cap_h as f32));
+
+    while !HEADLESS_STOP.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(120) {
+            next_tick = now;
+        }
+        next_tick += frame_dur;
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        };
+        let mut frame_out = None;
+        let _ = egui_ctx.run_ui(raw_input, |ui| {
+            frame_out = Some(app.run_ui(ui));
+        });
+        let Some(out) = frame_out else { continue };
+        if out.close_cmd {
+            break;
+        }
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("victr_headless_encoder"),
+        });
+        gpu.render_crt_for_stage(
+            &device,
+            &queue,
+            &mut encoder,
+            &out.fi,
+            crt_rect_px,
+            out.capture_stage,
+        );
+        let (aq, ipx, wpx) = gpu.telemetry();
+        app.sync_gpu_telemetry(aq, ipx, wpx);
+        queue.submit(std::iter::once(encoder.finish()));
+
+        if out.record_frame {
+            if let Some((w, h, rgba)) = gpu.capture_crt_rgba8_async(
+                &device,
+                &queue,
+                1080,
+                out.capture_stage,
+            ) {
+                app.push_recorded_frame(w, h, rgba);
+            }
+        } else if !out.recording_active {
+            gpu.reset_async_capture();
+        }
+    }
+
+    eprintln!("[victr headless] Shutting down cleanly...");
+    drop(app);
+    Ok(())
 }

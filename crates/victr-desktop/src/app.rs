@@ -573,10 +573,12 @@ pub struct CrtApp {
     fs_since: std::time::Instant,
     last_pointer_move: std::time::Instant,
     // Live CRT-only video recorder, Virtual Cam / OBS stream out, Stage Cue-Sheet director & OSC
+    headless: bool,
     recorder: Option<crate::recorder::LiveRecorder>,
     rec_status: String,
     video_out: Option<crate::recorder::LiveVideoOut>,
     video_out_stage: victr_core::gpu::CaptureStage,
+    video_out_fps_override: Option<u32>,
     vcam_devices: Vec<(String, String)>,
     vcam_dev_input: String,
     stream_out_url: String,
@@ -760,6 +762,8 @@ impl CrtApp {
         zoom: Option<f32>,
         pattern: Option<usize>,
         mpv_src: Option<(String, f64)>,
+        headless: bool,
+        remote_port: Option<u16>,
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = Color32::from_rgb(35, 33, 30);
@@ -819,7 +823,7 @@ impl CrtApp {
             .unwrap_or_else(|| app_cfg.remote_theme.matching_bezel());
 
         let mut sim = Sim::new();
-        if screenshot.is_some() || !app_cfg.cold_power_on {
+        if screenshot.is_some() || headless || !app_cfg.cold_power_on {
             sim.warm = 1.0;
             sim.degauss_t = 10.0;
         } else {
@@ -827,17 +831,29 @@ impl CrtApp {
             sim.warm = 0.0;
             sim.degauss_t = 0.0;
         }
-        let audio = if screenshot.is_none() { Some(AudioEngine::start()) } else { None };
+        if headless {
+            s.sound = true;
+        }
+        let audio = if screenshot.is_some() {
+            None
+        } else if headless {
+            Some(AudioEngine::start_headless())
+        } else {
+            Some(AudioEngine::start())
+        };
         let screenshot_mode = screenshot.is_some();
         let cli_has_media = mpv_src.is_some() || pattern.is_some();
-        let show_splash = app_cfg.splash_screen && !screenshot_mode && !cli_has_media;
-        let phone_remote_init = if app_cfg.phone_remote_autostart && !screenshot_mode {
-            crate::phone_remote::PhoneRemoteServer::start(
+        let show_splash = app_cfg.splash_screen && !screenshot_mode && !headless && !cli_has_media;
+        let want_phone_remote =
+            (app_cfg.phone_remote_autostart || headless || remote_port.is_some()) && !screenshot_mode;
+        let phone_remote_init = if want_phone_remote {
+            crate::phone_remote::PhoneRemoteServer::start_on_port(
                 egui_ctx.clone(),
                 crate::phone_remote::PhoneRemoteSnapshot {
                     theme: app_cfg.remote_theme,
                     ..Default::default()
                 },
+                remote_port,
             )
             .ok()
         } else {
@@ -1036,7 +1052,11 @@ impl CrtApp {
             capture_custom_query: String::new(),
             panel_season_filter: None,
             audio,
-            inbox: if screenshot_mode { None } else { Some(crate::link::listen(egui_ctx.clone())) },
+            inbox: if screenshot_mode || headless || settings::active_profile().is_some() {
+                None
+            } else {
+                Some(crate::link::listen(egui_ctx.clone()))
+            },
             use_my_mpv: true,
             link_msg: String::new(),
             about_msg: String::new(),
@@ -1075,10 +1095,12 @@ impl CrtApp {
             shutdown_flushes: Vec::new(),
             fs_since: std::time::Instant::now(),
             last_pointer_move: std::time::Instant::now(),
+            headless,
             recorder: None,
             rec_status: String::new(),
             video_out: None,
             video_out_stage: victr_core::gpu::CaptureStage::FullCrt,
+            video_out_fps_override: None,
             vcam_devices: crate::recorder::list_v4l2_outputs(),
             vcam_dev_input: "/dev/video10".into(),
             stream_out_url: "udp://127.0.0.1:1234?pkt_size=1316".into(),
@@ -1396,6 +1418,24 @@ impl CrtApp {
         self.video_out_stage = stage;
     }
 
+    pub fn set_video_out_fps(&mut self, fps: Option<u32>) {
+        self.video_out_fps_override = fps.map(|f| f.clamp(15, 60));
+    }
+
+    pub fn set_startup_channel(&mut self, ch: u16) {
+        self.app_cfg.startup_dest = StartupDestination::Channel;
+        self.app_cfg.startup_channel = ch.max(1);
+        self.startup_dest_pending = true;
+    }
+
+    pub fn phone_remote_url(&self) -> Option<&str> {
+        self.phone_remote.as_ref().map(|s| s.url.as_str())
+    }
+
+    pub fn video_out_status_text(&self) -> &str {
+        &self.video_out_status
+    }
+
     pub fn start_video_out(&mut self, kind: crate::recorder::VideoOutKind) {
         self.video_out = None;
         let stage = self.video_out_stage;
@@ -1404,7 +1444,9 @@ impl CrtApp {
             self.hdr_status.crt_window_px[1].max(480),
             1080,
         );
-        let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
+        let fps = self
+            .video_out_fps_override
+            .unwrap_or_else(|| self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32);
         let lbl = kind.label();
         match crate::recorder::LiveVideoOut::start(kind, stage, w, h, fps, self.audio.as_ref()) {
             Ok(out) => {
@@ -12000,6 +12042,7 @@ impl CrtApp {
             .last_gamepad_activity
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(90));
         let want_inhibit = self.screenshot.is_none()
+            && !self.headless
             && self.sim.power_on
             && (video_active || retro_active || web_playing || capture_active || recent_gamepad);
         if let Some(new_tag) = self.updater.poll() {

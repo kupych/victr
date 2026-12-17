@@ -49,6 +49,28 @@ impl AudioEngine {
         AudioEngine { params, ring, status, rec_tap, stream_tap, sink_state, stop }
     }
 
+    /// Silent real-time 48 kHz audio engine for `--headless` broadcasting:
+    /// runs the analog DSP processor at real-time pace and feeds `stream_tap` / `rec_tap`
+    /// without opening any local desktop speaker sink (zero sound on the host PC!).
+    pub fn start_headless() -> AudioEngine {
+        let params = Arc::new(Mutex::new(AudioParams::default()));
+        let ring = AudioRing::new();
+        let status = Arc::new(Mutex::new("Headless stream audio (silent on host)".to_string()));
+        let rec_tap = Arc::new(Mutex::new(None));
+        let stream_tap = Arc::new(Mutex::new(None));
+        let sink_state = Arc::new(AtomicU8::new(SINK_READY));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p2, r2, t2, lt2, st2) = (
+            params.clone(),
+            ring.clone(),
+            rec_tap.clone(),
+            stream_tap.clone(),
+            stop.clone(),
+        );
+        std::thread::spawn(move || run_headless_output(p2, r2, t2, lt2, st2));
+        AudioEngine { params, ring, status, rec_tap, stream_tap, sink_state, stop }
+    }
+
     pub fn set_rec_tap(&self, file: std::fs::File) {
         *self.rec_tap.lock().unwrap() = Some(BufWriter::with_capacity(32768, file));
     }
@@ -183,6 +205,49 @@ fn shrink_pipe(child: &Child) {
 }
 #[cfg(not(target_os = "linux"))]
 fn shrink_pipe(_child: &Child) {}
+
+fn run_headless_output(
+    params: Arc<Mutex<AudioParams>>,
+    ring: Arc<AudioRing>,
+    rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+    stream_tap: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut proc = Processor::new();
+    let mut buf = vec![0i16; BLOCK * 2];
+    let mut bytes = vec![0u8; BLOCK * 4];
+    let block_dur = Duration::from_secs_f64(BLOCK as f64 / RATE as f64);
+    let mut next_tick = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if next_tick > now {
+            std::thread::sleep(next_tick - now);
+        } else if now.duration_since(next_tick) > Duration::from_millis(80) {
+            next_tick = now;
+        }
+        next_tick += block_dur;
+
+        let p = params.lock().unwrap().clone();
+        proc.process(&p, &ring, &mut buf);
+        for (k, s) in buf.iter().enumerate() {
+            let b = s.to_le_bytes();
+            bytes[2 * k] = b[0];
+            bytes[2 * k + 1] = b[1];
+        }
+        if let Ok(mut tap_guard) = rec_tap.try_lock() {
+            if let Some(ref mut w) = *tap_guard {
+                let _ = w.write_all(&bytes);
+            }
+        }
+        if let Ok(mut st_guard) = stream_tap.try_lock() {
+            if let Some(ref tx) = *st_guard {
+                if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(bytes.clone()) {
+                    *st_guard = None;
+                }
+            }
+        }
+    }
+}
 
 fn run_output(
     params: Arc<Mutex<AudioParams>>,
