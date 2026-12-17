@@ -1268,6 +1268,8 @@ pub enum BezelTheme {
     BroadcastPvm,
     /// 1998 translucent frosted Atomic Purple polycarbonate shell with internal glow.
     Translucent98,
+    /// 1980s DEC VT100/VT220 putty-beige & charcoal terminal cabinet badged "RI200".
+    VtRi200,
 }
 
 impl BezelTheme {
@@ -1277,6 +1279,7 @@ impl BezelTheme {
         BezelTheme::Silver2000s,
         BezelTheme::BroadcastPvm,
         BezelTheme::Translucent98,
+        BezelTheme::VtRi200,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1286,10 +1289,11 @@ impl BezelTheme {
             BezelTheme::Silver2000s => "2000s Silver",
             BezelTheme::BroadcastPvm => "Studio PVM",
             BezelTheme::Translucent98 => "Atomic '98",
+            BezelTheme::VtRi200 => "VT RI200",
         }
     }
 
-    /// Shader uniform ID passed in `U.i1.w` (`0` = bezel hidden, `1..=5` = themed bezel).
+    /// Shader uniform ID passed in `U.i1.w` (`0` = bezel hidden, `1..=6` = themed bezel).
     pub fn shader_id(self) -> i32 {
         match self {
             BezelTheme::Woodgrain70s => 1,
@@ -1297,6 +1301,7 @@ impl BezelTheme {
             BezelTheme::Silver2000s => 3,
             BezelTheme::BroadcastPvm => 4,
             BezelTheme::Translucent98 => 5,
+            BezelTheme::VtRi200 => 6,
         }
     }
 
@@ -1307,6 +1312,7 @@ impl BezelTheme {
             BezelTheme::Silver2000s => "silver_2000s",
             BezelTheme::BroadcastPvm => "studio_pvm",
             BezelTheme::Translucent98 => "atomic_98",
+            BezelTheme::VtRi200 => "vt_ri200",
         }
     }
 
@@ -1317,6 +1323,7 @@ impl BezelTheme {
             "silver_2000s" | "silver2000s" | "silver" | "wega" => Some(BezelTheme::Silver2000s),
             "studio_pvm" | "broadcast_pvm" | "broadcastpvm" | "pvm" => Some(BezelTheme::BroadcastPvm),
             "atomic_98" | "translucent_98" | "translucent98" | "atomic" => Some(BezelTheme::Translucent98),
+            "vt_ri200" | "ri200" | "vt100" | "vt200" | "vt" | "terminal" => Some(BezelTheme::VtRi200),
             _ => None,
         }
     }

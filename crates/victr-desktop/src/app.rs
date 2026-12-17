@@ -1209,6 +1209,8 @@ impl CrtApp {
 
         if apply_vt_preset {
             self.apply_preset(PresetSel::BuiltIn(settings::PRESET_TERMINAL));
+            self.s.show_bezel = true;
+            self.s.bezel_theme = BezelTheme::VtRi200;
         }
         let osc_port = if self.osc_server.is_some() {
             self.osc_port_input.trim().parse::<u16>().ok()

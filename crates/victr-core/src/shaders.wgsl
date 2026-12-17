@@ -1447,6 +1447,68 @@ fn sample_ruok_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
+// Resolution-independent 1980s DEC Eurostile-style analytical SDF wordmark for the "RI200" VT terminal bezel.
+fn sample_ri200_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+    let scale = 0.036;
+    if abs(p.x) > 0.24 || abs(p.y) > 0.036 {
+        return 0.0;
+    }
+    let q = p / scale;
+
+    // R
+    let qr = q + vec2<f32>(2.12, 0.0);
+    let dr_stem = sd_box2(qr + vec2<f32>(0.27, 0.0), vec2<f32>(0.11, 0.50));
+    let dr_bowl = max(
+        sd_rbox2(qr - vec2<f32>(0.02, -0.22), vec2<f32>(0.37, 0.28), 0.14),
+        -sd_rbox2(qr - vec2<f32>(0.01, -0.22), vec2<f32>(0.16, 0.11), 0.05),
+    );
+    let dr_leg = max(
+        sd_seg(qr, vec2<f32>(0.02, 0.03), vec2<f32>(0.33, 0.45)) - 0.105,
+        max(0.0 - qr.y, qr.y - 0.50),
+    );
+    let dr = max(min(min(dr_stem, dr_bowl), dr_leg), abs(qr.y) - 0.50);
+
+    // I (bold industrial stem with crisp horizontal micro-bars)
+    let qi = q + vec2<f32>(1.26, 0.0);
+    let di_stem = sd_box2(qi, vec2<f32>(0.11, 0.50));
+    let di_top = sd_box2(qi - vec2<f32>(0.0, -0.42), vec2<f32>(0.24, 0.08));
+    let di_bot = sd_box2(qi - vec2<f32>(0.0, 0.42), vec2<f32>(0.24, 0.08));
+    let di = min(di_stem, min(di_top, di_bot));
+
+    // 2 (crisp geometric DEC Eurostile '2')
+    let q2 = q + vec2<f32>(0.24, 0.0);
+    let d2_top_ring = max(
+        sd_rbox2(q2 - vec2<f32>(0.0, -0.22), vec2<f32>(0.38, 0.28), 0.16),
+        -sd_rbox2(q2 - vec2<f32>(0.0, -0.21), vec2<f32>(0.18, 0.12), 0.06),
+    );
+    // Open lower-left quadrant of top arch so it sweeps into the diagonal cleanly
+    let d2_arch = max(d2_top_ring, -sd_box2(q2 - vec2<f32>(-0.22, 0.04), vec2<f32>(0.26, 0.22)));
+    let d2_diag = max(
+        sd_seg(q2, vec2<f32>(0.24, -0.06), vec2<f32>(-0.27, 0.39)) - 0.102,
+        max(-0.12 - q2.y, q2.y - 0.48),
+    );
+    let d2_bot = sd_box2(q2 - vec2<f32>(0.0, 0.405), vec2<f32>(0.38, 0.095));
+    let d2 = max(min(min(d2_arch, d2_diag), d2_bot), max(abs(q2.y) - 0.50, abs(q2.x) - 0.39));
+
+    // 0 (first squircle zero)
+    let q0a = q - vec2<f32>(0.78, 0.0);
+    let d0a = max(
+        sd_rbox2(q0a, vec2<f32>(0.38, 0.50), 0.21),
+        -sd_rbox2(q0a, vec2<f32>(0.17, 0.31), 0.09),
+    );
+
+    // 0 (second squircle zero)
+    let q0b = q - vec2<f32>(1.78, 0.0);
+    let d0b = max(
+        sd_rbox2(q0b, vec2<f32>(0.38, 0.50), 0.21),
+        -sd_rbox2(q0b, vec2<f32>(0.17, 0.31), 0.09),
+    );
+
+    let d = min(min(min(dr, di), d2), min(d0a, d0b));
+    let aa = max(pxw / scale * 0.72, 0.012);
+    return 1.0 - smoothstep(-aa, aa, d);
+}
+
 // ---------------------------------------------------------------- 9. COMPOSITE (Linear HDR CRT)
 // t0 = eye, t1 = diffuse_q, t2 = halation_q
 // Outputs pure linear scene-referred HDR light (1.0 = nominal paper white; phosphors peak 3-5x+).
@@ -1521,6 +1583,11 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             cab_cy = 0.025;
             cab_r = 0.110;
             outer_bevel_w = 0.050;
+        } else if btheme == 6 {
+            // VT RI200: 1980s DEC VT100/VT220 sculpted beige industrial terminal shell
+            cab_cy = 0.032;
+            cab_r = 0.046;
+            outer_bevel_w = 0.046;
         }
 
         let cf = f - vec2<f32>(0.0, cab_cy);
@@ -1717,7 +1784,7 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let led_col = mix(vec3<f32>(0.38, 0.16, 0.02), vec3<f32>(0.22, 1.05, 0.44), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.011, led_d)) + 0.24 * exp(-led_d * 80.0));
             emissive += vec3<f32>(0.95, 0.58, 0.08) * tally * 0.22 * pwr_on;
-        } else {
+        } else if btheme == 5 {
             // 5. 1998 Translucent Frosted Atomic Purple Polycarbonate Shell
             let frost = 0.94 + 0.12 * vnoise(f * 65.0);
             let rim_gloss = smoothstep(-0.036, -0.005, cab_sdf) * (0.45 + 0.55 * lightOuter);
@@ -1758,6 +1825,86 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let led_d = length(f - vec2<f32>(1.24, 1.19));
             let led_col = mix(vec3<f32>(0.36, 0.04, 0.18), vec3<f32>(0.22, 1.18, 0.86), pwr_on);
             emissive += led_col * ((1.0 - smoothstep(0.004, 0.012, led_d)) + 0.34 * exp(-led_d * 65.0));
+        } else {
+            // 6. 1980s DEC VT100/VT220 Terminal Monitor Cabinet ("RI200" — Remote Interface 200)
+            // Signature two-tone DEC industrial design: warm putty-ivory textured ABS outer shell
+            // with a deep recessed matte-charcoal glare hood framing the 4:3 CRT tube.
+            let hood_mask = 1.0 - smoothstep(0.082, 0.092, d);
+            let hood_step = smoothstep(0.086, 0.093, d) * (1.0 - smoothstep(0.095, 0.104, d));
+            let stipple = 0.94 + 0.12 * hash12(floor(loc * 0.95));
+            let shoulder = smoothstep(-0.046, -0.006, cab_sdf) * (1.0 - smoothstep(-0.005, 0.0, cab_sdf));
+            let top_catch = shoulder * pow(clamp(lightOuter, 0.0, 1.0), 1.45);
+
+            // Warm 1980s DEC putty-beige ABS shell (slightly darker on bottom, warm catch-light on top)
+            var putty = vec3<f32>(0.155, 0.144, 0.122) * mix(0.68, 1.14, lightOuter) * stipple;
+            putty += vec3<f32>(0.032, 0.030, 0.025) * top_catch;
+
+            // Deep matte-charcoal inner CRT glare hood
+            let hood_shade = mix(0.56, 1.20 + 0.65 * lightBevel, bevel);
+            let charcoal = vec3<f32>(0.012, 0.013, 0.015) * hood_shade * stipple;
+
+            cab = mix(putty, charcoal, hood_mask);
+            // Crisp dark parting shadow lip where the beige shell steps down into the dark hood
+            cab *= 1.0 - 0.62 * hood_step;
+
+            // Subtle upper-shell cooling louver slots on top-left & top-right beige brow
+            let in_vents = step(0.62, abs(f.x)) * step(abs(f.x), 1.28) * step(-1.182, f.y) * step(f.y, -1.140);
+            let vent_slats = smoothstep(0.42, 0.72, sin(f.x * 135.0));
+            cab = mix(cab, vec3<f32>(0.022, 0.020, 0.017), in_vents * vent_slats * 0.80);
+
+            // Signature DEC-style dark charcoal lower chin faceplate strip
+            let strip_sdf = sd_rbox2(f - vec2<f32>(0.0, 1.192), vec2<f32>(1.36, 0.044), 0.014);
+            let strip_mask = 1.0 - smoothstep(-0.003, 0.003, strip_sdf);
+            let strip_rim = (1.0 - smoothstep(0.0, 0.006, abs(strip_sdf))) * (1.0 - strip_mask * 0.5);
+            let strip_col = vec3<f32>(0.014, 0.015, 0.018) * stipple * (0.85 + 0.25 * lightOuter);
+            cab = mix(cab, strip_col, strip_mask);
+            cab *= 1.0 - 0.45 * strip_rim;
+
+            // Iconic DEC-inspired burgundy/rust micro-tile emblem on far-left of chin strip
+            let tile_base = f - vec2<f32>(-1.14, 1.192);
+            let tile1 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base - vec2<f32>(-0.044, 0.0), vec2<f32>(0.016, 0.019)));
+            let tile2 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base, vec2<f32>(0.016, 0.019)));
+            let tile3 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base - vec2<f32>(0.044, 0.0), vec2<f32>(0.016, 0.019)));
+            let dec_tiles = clamp(tile1 + tile2 + tile3, 0.0, 1.0);
+            cab = mix(cab, vec3<f32>(0.185, 0.032, 0.028), dec_tiles);
+
+            // Crisp ivory-silver "RI200" analytical SDF badge right beside the emblem on the chin strip
+            let ri_mask = sample_ri200_wordmark(f - vec2<f32>(-0.84, 1.192), pxw);
+            let ri_ink = vec3<f32>(0.26, 0.25, 0.225) * (0.80 + 0.30 * lightOuter);
+            cab = mix(cab, ri_ink, ri_mask);
+
+            // Three subtle recessed tactile SET-UP / CONTRAST / HOLD control tabs on center-right chin
+            let tab_zone = step(0.18, f.x) * step(f.x, 0.68) * step(abs(f.y - 1.192), 0.016);
+            let tab_cells = smoothstep(0.10, 0.35, sin((f.x - 0.18) * 38.0));
+            cab = mix(cab, vec3<f32>(0.048, 0.047, 0.044), tab_zone * tab_cells * 0.85);
+
+            cab *= amb_gain;
+            // Keep the RI200 wordmark & burgundy emblem softly legible even in a pitch-black room!
+            let dim_read = 0.28 + 0.72 * clamp(amb * 2.0, 0.0, 1.0);
+            cab += vec3<f32>(0.032, 0.031, 0.027) * ri_mask * dim_read;
+            cab += vec3<f32>(0.022, 0.004, 0.0035) * dec_tiles * dim_read;
+
+            // Realistic CRT phosphor screen spill onto the recessed dark hood & warm beige putty frame
+            let bevel_refl = spill_tight * bevel * (0.045 + 0.16 * (0.45 + 0.55 * lightBevel));
+            let hood_spill = spill_wide * vec3<f32>(0.022, 0.023, 0.025) * hood_mask * exp(-d * 15.0);
+            let putty_spill = spill_wide * vec3<f32>(0.095, 0.088, 0.075) * (1.0 - hood_mask) * (1.0 - strip_mask) * exp(-d * 10.5);
+            let ri_spill = spill_wide * vec3<f32>(0.18, 0.175, 0.16) * ri_mask;
+            cab += bevel_refl + hood_spill + putty_spill + ri_spill;
+
+            // Classic VT100/VT220 4-LED status bar on lower-right chin strip (POWER, ON LINE, LOCAL, LOCK)
+            let led_p = length(f - vec2<f32>(1.02, 1.192));
+            let led_o = length(f - vec2<f32>(1.10, 1.192));
+            let led_l = length(f - vec2<f32>(1.18, 1.192));
+            let led_k = length(f - vec2<f32>(1.26, 1.192));
+
+            let col_pwr = mix(vec3<f32>(0.18, 0.02, 0.015), vec3<f32>(0.12, 1.05, 0.34), pwr_on);
+            let col_onl = mix(vec3<f32>(0.03, 0.03, 0.02), vec3<f32>(0.95, 0.68, 0.10), pwr_on);
+            let col_dim = vec3<f32>(0.045, 0.018, 0.014);
+
+            emissive += col_pwr * ((1.0 - smoothstep(0.0035, 0.0095, led_p)) + 0.24 * exp(-led_p * 85.0) * pwr_on);
+            emissive += col_onl * ((1.0 - smoothstep(0.0035, 0.0095, led_o)) + 0.22 * exp(-led_o * 85.0) * pwr_on);
+            emissive += col_dim * (1.0 - smoothstep(0.0035, 0.0095, led_l));
+            emissive += col_dim * (1.0 - smoothstep(0.0035, 0.0095, led_k));
         }
 
         let bz_lin = (cab + emissive) * U.glass1.y;
