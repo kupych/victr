@@ -38,11 +38,15 @@ pub enum CuneiformKind {
 pub struct BleedOverlay {
     pub started_at: Instant,
     pub duration_s: f32,
+    pub afterglow_s: f32,
     pub strength: f32,
     pub src_w: usize,
     pub src_h: usize,
     /// Pre-baked animation frames (cycled rapidly so Zalgo marks writhe & twitch live).
     pub frames: Vec<Vec<u8>>,
+    /// Dedicated blurred phosphor-persistence mask of the Sumerian cuneiform wedges (0..255).
+    /// Lingers softly on the CRT glass after the violent RF tear & hum surge end.
+    pub afterglow_mask: Option<Vec<u8>>,
 }
 
 impl BleedOverlay {
@@ -51,7 +55,7 @@ impl BleedOverlay {
         let seq = TRIGGER_COUNTER.fetch_add(1, Ordering::Relaxed);
         let time_salt = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| (d.subsec_nanos() ^ (d.as_secs() as u32)))
+            .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
             .unwrap_or(0x5A17_C0DE);
         let seed = hash_u32(seq.wrapping_mul(0x9E37_79B9) ^ time_salt);
 
@@ -63,44 +67,55 @@ impl BleedOverlay {
         ];
         let rotating_kind = all_kinds[(seq as usize) % all_kinds.len()];
 
-        let (src_w, src_h, frames) = match trimmed.to_ascii_lowercase().as_str() {
+        let (src_w, src_h, frames, afterglow_mask) = match trimmed.to_ascii_lowercase().as_str() {
             "" | "entity" | "zalgo" | "cuneiform" | "scream" | "face" => {
-                (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(rotating_kind, seed, 4))
+                let (f, glow) = gen_zalgo_cuneiform_bundle(rotating_kind, seed, 4);
+                (BLEED_W, BLEED_H, f, Some(glow))
             }
             "dingir" | "an" | "star" => {
-                (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(CuneiformKind::Dingir, seed, 4))
+                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Dingir, seed, 4);
+                (BLEED_W, BLEED_H, f, Some(glow))
             }
             "kur" | "eye" | "iris" | "abyss" => {
-                (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(CuneiformKind::Kur, seed, 4))
+                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Kur, seed, 4);
+                (BLEED_W, BLEED_H, f, Some(glow))
             }
             "namti" | "gil" | "life" => {
-                (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(CuneiformKind::Namti, seed, 4))
+                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Namti, seed, 4);
+                (BLEED_W, BLEED_H, f, Some(glow))
             }
             "tablet" | "slab" => {
-                (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(CuneiformKind::Tablet, seed, 4))
+                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Tablet, seed, 4);
+                (BLEED_W, BLEED_H, f, Some(glow))
             }
             _ => load_custom_image(trimmed)
-                .map(|(w, h, rgba)| (w, h, vec![rgba]))
+                .map(|(w, h, rgba)| (w, h, vec![rgba], None))
                 .unwrap_or_else(|| {
-                    (BLEED_W, BLEED_H, gen_zalgo_cuneiform_frames(rotating_kind, seed, 4))
+                    let (f, glow) = gen_zalgo_cuneiform_bundle(rotating_kind, seed, 4);
+                    (BLEED_W, BLEED_H, f, Some(glow))
                 }),
         };
+
+        let afterglow_s = if afterglow_mask.is_some() { 3.2 } else { 0.0 };
 
         Self {
             started_at: Instant::now(),
             duration_s: duration_s.clamp(0.05, 3.0),
+            afterglow_s,
             strength: strength.clamp(0.1, 1.0),
             src_w,
             src_h,
             frames,
+            afterglow_mask,
         }
     }
 
     pub fn is_finished(&self) -> bool {
-        self.started_at.elapsed().as_secs_f32() >= self.duration_s
+        self.started_at.elapsed().as_secs_f32() >= (self.duration_s + self.afterglow_s)
     }
 
-    /// Returns current flickering intensity envelope in `0.0..=1.0`.
+    /// Returns violent flash / sync-tear / hum-surge intensity envelope in `0.0..=1.0`.
+    /// Drops cleanly to `0.0` once `duration_s` elapses so tearing and loud hum stop on cue.
     pub fn envelope(&self) -> f32 {
         let t = self.started_at.elapsed().as_secs_f32();
         let u = (t / self.duration_s).clamp(0.0, 1.0);
@@ -112,12 +127,82 @@ impl BleedOverlay {
         (self.strength * release * flicker).clamp(0.0, 1.0)
     }
 
-    /// Composites the torn RF bleed frame directly onto `base` (pre-CRT RGBA buffer).
+    /// Long-persistence CRT phosphor afterglow envelope for the Sumerian cuneiform wedges.
+    /// Peaks cleanly as the RF flash subsides, then decays over ~3.2s like over-excited red phosphor.
+    pub fn afterglow_envelope(&self) -> f32 {
+        if self.afterglow_s <= 0.0 || self.afterglow_mask.is_none() {
+            return 0.0;
+        }
+        let t = self.started_at.elapsed().as_secs_f32();
+        let total = self.duration_s + self.afterglow_s;
+        if t >= total {
+            return 0.0;
+        }
+        // Starts decaying right as the violent flash begins its release tail so there is zero pop
+        let decay_start = self.duration_s * 0.72;
+        if t <= decay_start {
+            return self.strength * 0.65;
+        }
+        let dt = t - decay_start;
+        // Authentic two-component CRT phosphor persistence (fast bright ember + slow haunting tail)
+        let persist = 0.52 * (-dt / 0.48).exp() + 0.48 * (-dt / 1.55).exp();
+        // Smooth taper to exact zero at the end of `afterglow_s`
+        let tail_fade = ((total - t) / 0.35).clamp(0.0, 1.0);
+        (self.strength * persist * tail_fade).clamp(0.0, 1.0)
+    }
+
+    /// Composites the torn RF bleed frame (and/or lingering Sumerian phosphor afterglow) onto `base`.
     pub fn composite_onto(&self, base: &(usize, usize, Vec<u8>)) -> Arc<(usize, usize, Vec<u8>)> {
         let (bw, bh, ref bpix) = *base;
         let mut out = bpix.clone();
         let env = self.envelope();
-        if env <= 0.01 || bw == 0 || bh == 0 || self.frames.is_empty() {
+        let glow = self.afterglow_envelope();
+        if (env <= 0.01 && glow <= 0.004) || bw == 0 || bh == 0 || self.frames.is_empty() {
+            return Arc::new((bw, bh, out));
+        }
+
+        let same_size = bw == self.src_w && bh == self.src_h;
+
+        // Fast, clean post-flash phase: NO horizontal tearing, NO dark veil, NO snow —
+        // only the ghostly crimson Sumerian cuneiform symbol slowly fading from the CRT phosphor!
+        if env <= 0.01 {
+            if let Some(ref mask) = self.afterglow_mask {
+                // Color cools from bright crimson-rose -> deep ember-red -> dark maroon as phosphor fades
+                let heat = glow.powf(0.85);
+                let gr_gain = 195.0 * glow;
+                let gg_gain = 42.0 * heat * glow;
+                let gb_gain = 52.0 * heat * glow;
+
+                for y in 0..bh {
+                    let sy = if same_size {
+                        y
+                    } else {
+                        ((y * self.src_h) / bh).min(self.src_h - 1)
+                    };
+                    let row_off = y * bw;
+                    let srow_off = sy * self.src_w;
+                    for x in 0..bw {
+                        let sx = if same_size {
+                            x
+                        } else {
+                            ((x * self.src_w) / bw).min(self.src_w - 1)
+                        };
+                        let m = mask[srow_off + sx];
+                        if m == 0 {
+                            continue;
+                        }
+                        let mf = m as f32 / 255.0;
+                        let didx = (row_off + x) * 4;
+                        // Additive screen-like phosphor persistence right over the live terminal text
+                        let r = out[didx] as f32 + mf * gr_gain;
+                        let g = out[didx + 1] as f32 + mf * gg_gain;
+                        let b = out[didx + 2] as f32 + mf * gb_gain;
+                        out[didx] = r.clamp(0.0, 255.0) as u8;
+                        out[didx + 1] = g.clamp(0.0, 255.0) as u8;
+                        out[didx + 2] = b.clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
             return Arc::new((bw, bh, out));
         }
 
@@ -125,8 +210,6 @@ impl BleedOverlay {
         let frame_seed = (t * 60.0) as u32;
         let anim_idx = ((t * 24.0) as usize) % self.frames.len();
         let src_rgba = &self.frames[anim_idx];
-
-        let same_size = bw == self.src_w && bh == self.src_h;
 
         for y in 0..bh {
             let fy = y as f32 / bh as f32;
@@ -197,9 +280,21 @@ impl BleedOverlay {
 
                 let didx = (row_off + x) * 4;
                 let mix_a = sa.clamp(0.0, 0.96);
-                let r = br * (1.0 - mix_a) + sr * mix_a + grain + snow;
-                let g = bg * (1.0 - mix_a) + sg * mix_a + grain + snow;
-                let b = bb * (1.0 - mix_a) + sb * mix_a + grain + snow;
+                let mut r = br * (1.0 - mix_a) + sr * mix_a + grain + snow;
+                let mut g = bg * (1.0 - mix_a) + sg * mix_a + grain + snow;
+                let mut b = bb * (1.0 - mix_a) + sb * mix_a + grain + snow;
+                // Blend in the lingering cuneiform phosphor glow during the release tail for a seamless handoff!
+                if glow > 0.01 && env < 0.75 {
+                    if let Some(ref mask) = self.afterglow_mask {
+                        let m = mask[srow_off + sx] as f32 / 255.0;
+                        if m > 0.0 {
+                            let handoff = (1.0 - env / 0.75).clamp(0.0, 1.0) * glow;
+                            r += m * 195.0 * handoff;
+                            g += m * 42.0 * handoff;
+                            b += m * 52.0 * handoff;
+                        }
+                    }
+                }
                 out[didx] = r.clamp(0.0, 255.0) as u8;
                 out[didx + 1] = g.clamp(0.0, 255.0) as u8;
                 out[didx + 2] = b.clamp(0.0, 255.0) as u8;
@@ -417,8 +512,13 @@ const CURSED_WHISPERS: &[&str] = &[
 // Crisp 8x16 Terminal ASCII, Block-Element & Zalgo Diacritic Rasterizer
 // ============================================================================
 
-/// Generates `num_frames` writhing `800x600` RGBA frames of giant ASCII-block cuneiform + Zalgo.
-pub fn gen_zalgo_cuneiform_frames(kind: CuneiformKind, seed: u32, num_frames: usize) -> Vec<Vec<u8>> {
+/// Generates `num_frames` writhing `800x600` RGBA frames of giant ASCII-block cuneiform + Zalgo,
+/// plus a dedicated blurred CRT phosphor-persistence afterglow mask of the Sumerian symbol itself.
+pub fn gen_zalgo_cuneiform_bundle(
+    kind: CuneiformKind,
+    seed: u32,
+    num_frames: usize,
+) -> (Vec<Vec<u8>>, Vec<u8>) {
     let wedges = wedges_for_kind(kind);
     let aspect = BLEED_W as f32 / BLEED_H as f32;
 
@@ -449,12 +549,92 @@ pub fn gen_zalgo_cuneiform_frames(kind: CuneiformKind, seed: u32, num_frames: us
         is_body[i] = (q[0] + q[1] + q[2] + q[3]) >= 1.0;
     }
 
-    (0..num_frames)
+    let frames = (0..num_frames)
         .map(|fi| {
             let fseed = hash_u32(seed ^ (fi as u32).wrapping_mul(0x85EB_CA6B));
             render_zalgo_cuneiform_frame(kind, &cell_quads, &is_body, fseed)
         })
-        .collect()
+        .collect();
+
+    let afterglow_mask = build_cuneiform_afterglow_mask(&cell_quads);
+    (frames, afterglow_mask)
+}
+
+/// Builds a crisp-core + soft-phosphor-halo `800x600` mask of ONLY the Sumerian cuneiform blocks
+/// so the symbol lingers on the CRT glass like over-excited long-persistence red phosphor.
+fn build_cuneiform_afterglow_mask(cell_quads: &[[f32; 4]]) -> Vec<u8> {
+    let mut core = vec![0u8; BLEED_W * BLEED_H];
+    for row in 0..GRID_ROWS {
+        for col in 0..GRID_COLS {
+            let q = cell_quads[row * GRID_COLS + col];
+            if (q[0] + q[1] + q[2] + q[3]) <= 0.0 {
+                continue;
+            }
+            let bx = col * CELL_W;
+            let by = GRID_Y_OFF + row * CELL_H;
+            for qi in 0..4 {
+                if q[qi] <= 0.5 {
+                    continue;
+                }
+                let qx0 = if (qi & 1) == 0 { 0 } else { 4 };
+                let qy0 = if qi < 2 { 0 } else { 8 };
+                for dy in 0..8 {
+                    let y = by + qy0 + dy;
+                    if y >= BLEED_H {
+                        continue;
+                    }
+                    let scan_v: u8 = if (y & 1) == 0 { 230 } else { 188 };
+                    let roff = y * BLEED_W + bx + qx0;
+                    for dx in 0..4 {
+                        core[roff + dx] = scan_v;
+                    }
+                }
+            }
+        }
+    }
+
+    // Separable fast box-blur halo (horizontal + vertical, radius 6px) for real CRT phosphor bloom
+    let r = 6usize;
+    let span = (2 * r + 1) as u32;
+    let mut tmp = vec![0u8; BLEED_W * BLEED_H];
+    for y in 0..BLEED_H {
+        let roff = y * BLEED_W;
+        let mut acc: u32 = 0;
+        for x in 0..=r.min(BLEED_W - 1) {
+            acc += core[roff + x] as u32;
+        }
+        for x in 0..BLEED_W {
+            if x + r < BLEED_W && x > 0 {
+                acc += core[roff + x + r] as u32;
+            }
+            if x > r {
+                acc -= core[roff + x - r - 1] as u32;
+            }
+            tmp[roff + x] = (acc / span).min(255) as u8;
+        }
+    }
+
+    let mut halo = vec![0u8; BLEED_W * BLEED_H];
+    for x in 0..BLEED_W {
+        let mut acc: u32 = 0;
+        for y in 0..=r.min(BLEED_H - 1) {
+            acc += tmp[y * BLEED_W + x] as u32;
+        }
+        for y in 0..BLEED_H {
+            if y + r < BLEED_H && y > 0 {
+                acc += tmp[(y + r) * BLEED_W + x] as u32;
+            }
+            if y > r {
+                acc -= tmp[(y - r - 1) * BLEED_W + x] as u32;
+            }
+            let h = (acc / span).min(255) as u8;
+            let c = core[y * BLEED_W + x];
+            // Combine crisp block core with soft surrounding phosphor halation
+            halo[y * BLEED_W + x] = c.max(((h as u16 * 185) / 255) as u8);
+        }
+    }
+
+    halo
 }
 
 fn render_zalgo_cuneiform_frame(
@@ -1047,5 +1227,18 @@ mod tests {
                 "cuneiform/zalgo red highlights should bleed through for {kind}"
             );
         }
+
+        // Verify post-flash phosphor afterglow lingers cleanly after duration_s elapses
+        let mut b = BleedOverlay::from_source("dingir", 0.25, 0.9);
+        b.started_at = Instant::now() - std::time::Duration::from_millis(600);
+        assert_eq!(b.envelope(), 0.0, "violent tear/hum envelope must end after duration_s");
+        assert!(!b.is_finished(), "cuneiform phosphor afterglow should still be lingering");
+        assert!(b.afterglow_envelope() > 0.2, "afterglow envelope should be smoothly glowing");
+        let base = (BLEED_W, BLEED_H, vec![12u8; BLEED_W * BLEED_H * 4]);
+        let comp = b.composite_onto(&base);
+        assert!(
+            comp.2.chunks_exact(4).any(|px| px[0] > 70 && px[1] < 60),
+            "lingering crimson cuneiform afterglow should burn warmly onto the buffer"
+        );
     }
 }

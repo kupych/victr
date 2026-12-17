@@ -14331,15 +14331,18 @@ impl CrtApp {
                             self.bleed_overlay = None;
                         } else {
                             let env = bleed.envelope();
+                            let glow = bleed.afterglow_envelope();
                             if let Some((_, ref base_img)) = fi.image {
                                 let comp = bleed.composite_onto(base_img);
                                 self.image_counter += 1;
                                 fi.image = Some((self.image_counter, comp));
                             }
-                            // Boost 60-cycle hum & RF interference while bleeding (less harsh hiss, heavy hum/tear!)
+                            // Boost 60-cycle hum & RF interference only during the violent flash;
+                            // during the post-flash tail, gently feed the Red Anomaly phosphor bloom!
                             fi.u.noise = (fi.u.noise + env * 0.09).min(0.45);
                             fi.u.interf_amp = (fi.u.interf_amp + env * 0.68).min(1.0);
                             fi.u.hum = (fi.u.hum + env * 0.85).min(1.0);
+                            fi.u.anomaly_glow = (fi.u.anomaly_glow + glow * 0.65).min(2.0);
                         }
                     }
                     if let Some(t0) = self.seamless_fade_in_at {
