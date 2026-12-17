@@ -479,8 +479,6 @@ impl LiveVideoOut {
         cmd.args([
             "-loglevel",
             "error",
-            "-thread_queue_size",
-            "64",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -494,8 +492,6 @@ impl LiveVideoOut {
         ]);
         if let Some((rd_fd, _)) = &aud_pipe {
             cmd.args([
-                "-thread_queue_size",
-                "512",
                 "-f",
                 "s16le",
                 "-ar",
@@ -1347,5 +1343,54 @@ mod tests {
             let luma = rgba[mid] as u32 + rgba[mid + 1] as u32 + rgba[mid + 2] as u32;
             assert!(luma > 30, "stage {stage:?} center pixel unexpectedly black: {:?}", &rgba[mid..mid + 4]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_video_out_streams_mpegts_with_video_and_audio_to_udp() {
+        use std::net::UdpSocket;
+
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            return;
+        }
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+
+        let tap: Arc<Mutex<Option<SyncSender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+        let url = format!("udp://{addr}?pkt_size=1316");
+        let mut out = LiveVideoOut::start_with_tap(
+            VideoOutKind::NetworkStream(url),
+            CaptureStage::AnalogSignal,
+            640,
+            480,
+            30,
+            Some(tap.clone()),
+        )
+        .expect("LiveVideoOut should launch ffmpeg");
+        assert!(out.has_audio);
+
+        let frame = Arc::new(vec![128u8; 640 * 480 * 4]);
+        let pcm_chunk = vec![0u8; 1600 * 4]; // 1/30s of 48kHz stereo s16le
+        let mut received = Vec::new();
+        let mut pkt = [0u8; 2048];
+        for _ in 0..20 {
+            if let Some(ref atx) = *tap.lock().unwrap() {
+                let _ = atx.try_send(pcm_chunk.clone());
+            }
+            out.push_frame(640, 480, frame.clone());
+            while let Ok(n) = sock.recv(&mut pkt) {
+                received.extend_from_slice(&pkt[..n]);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(34));
+        }
+        let err = out.error_text();
+        drop(out);
+        assert!(err.is_empty(), "ffmpeg reported error: {err}");
+        assert!(
+            received.len() >= 188 && received[0] == 0x47,
+            "expected valid MPEG-TS UDP packets (sync byte 0x47), got {} bytes",
+            received.len()
+        );
     }
 }
