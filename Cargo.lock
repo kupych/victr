@@ -2929,12 +2929,14 @@ dependencies = [
 name = "victr-desktop"
 version = "0.5.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
  "chrono",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "image",
+ "libc",
  "pollster",
  "rfd",
  "serde",

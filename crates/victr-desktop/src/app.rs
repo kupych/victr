@@ -1,5 +1,6 @@
 use crate::audio::AudioEngine;
 use crate::capture::{self, CapturePlayer, WindowInfo};
+use crate::terminal::{TerminalPhosphor, TerminalPlayer};
 use crate::channels_file::{self, ChannelsFileManager};
 use crate::custom_provider::CustomProviderManager;
 use crate::folders::FoldersManager;
@@ -422,6 +423,9 @@ pub struct CrtApp {
     retro_last_osd_seq: u64,
     retro_last_sync_jolt_seq: u64,
     capture_player: Option<CapturePlayer>,
+    terminal_player: Option<TerminalPlayer>,
+    terminal_cmd_input: String,
+    terminal_error: String,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
     video_frame_no: u64,
@@ -624,6 +628,7 @@ impl Drop for CrtApp {
         self.web_player = None;
         self.retro_player = None;
         self.capture_player = None;
+        self.terminal_player = None;
         self.idle_inhibitor.release();
         for h in self.shutdown_flushes.drain(..) {
             let _ = h.join();
@@ -915,6 +920,9 @@ impl CrtApp {
             retro_last_osd_seq: 0,
             retro_last_sync_jolt_seq: 0,
             capture_player: None,
+            terminal_player: None,
+            terminal_cmd_input: "./vim-excise/gilgame.sh".to_string(),
+            terminal_error: String::new(),
             video_image: None,
             video_raw_composite: None,
             video_frame_no: 0,
@@ -1174,6 +1182,47 @@ impl CrtApp {
         self.hdr_status = status;
     }
 
+    pub fn start_terminal(&mut self, command: Option<&str>, apply_vt_preset: bool) {
+        self.stop_vcr_shuttle_silent();
+        self.player = None;
+        self.web_player = None;
+        self.retro_player = None;
+        self.capture_player = None;
+        self.terminal_player = None;
+        self.video_image = None;
+        self.video_raw_composite = None;
+        self.video_frame_no = 0;
+        self.current_channel = None;
+        self.guide.active = false;
+        let _ = self.splash.skip();
+        self.startup_dest_pending = false;
+
+        if apply_vt_preset {
+            self.apply_preset(PresetSel::BuiltIn(settings::PRESET_TERMINAL));
+        }
+        let osc_port = if self.osc_server.is_some() {
+            self.osc_port_input.trim().parse::<u16>().ok()
+        } else {
+            None
+        };
+        match TerminalPlayer::start(command, osc_port) {
+            Ok(tp) => {
+                let lbl = tp.command_label.clone();
+                self.video_name = format!("VT100 · {lbl}");
+                self.video_url = format!("pty://{lbl}");
+                self.s.pattern = Pattern::Video;
+                self.reset_trails = true;
+                self.terminal_error.clear();
+                self.terminal_player = Some(tp);
+                self.osd.show_action("CRT TERMINAL");
+            }
+            Err(e) => {
+                self.terminal_error = e;
+                self.osd.show_action("TERMINAL ERROR");
+            }
+        }
+    }
+
     pub fn start_osc_server(&mut self, port: u16) {
         self.osc_port_input = port.to_string();
         match crate::osc::OscServer::start(port) {
@@ -1255,6 +1304,7 @@ impl CrtApp {
                     self.web_player = None;
                     self.retro_player = None;
                     self.capture_player = None;
+                    self.terminal_player = None;
                     self.video_raw_composite = None;
                     self.s.pattern = pat;
                 }
@@ -7741,6 +7791,74 @@ impl CrtApp {
 
         ui.add_space(6.0);
 
+        // ---- Built-in High-Res DEC VT100+ Color CRT Terminal (PTY)
+        let term_hdr = if self.terminal_player.is_some() {
+            "DEC VT100+ CRT Terminal (LIVE)".to_string()
+        } else {
+            "DEC VT100+ CRT Terminal (PTY — Shell / Vim / gilgame.sh)".to_string()
+        };
+        egui::CollapsingHeader::new(RichText::new(term_hdr).strong())
+            .id_salt("tab_crt_terminal")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Run any interactive terminal program directly inside the CRT phosphor at crisp 96x28 RGB resolution with direct keyboard input (Alt+S opens Settings, F11 Fullscreen).")
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Command:").small());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.terminal_cmd_input)
+                            .hint_text("leave empty for default shell")
+                            .desired_width(210.0),
+                    );
+                });
+                let mut launch_term: Option<Option<String>> = None;
+                let mut stop_term = false;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Launch Command").clicked() {
+                        let c = self.terminal_cmd_input.trim().to_string();
+                        launch_term = Some(if c.is_empty() { None } else { Some(c) });
+                    }
+                    if ui.button("Launch Shell").clicked() {
+                        launch_term = Some(None);
+                    }
+                    if self.terminal_player.is_some() && ui.button("Stop Terminal").clicked() {
+                        stop_term = true;
+                    }
+                });
+                if let Some(tp) = &self.terminal_player {
+                    let cur_ph = tp.phosphor();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Phosphor:").small());
+                        for ph in TerminalPhosphor::ALL {
+                            if ui.selectable_label(cur_ph == ph, ph.label()).clicked() {
+                                tp.set_phosphor(ph);
+                            }
+                        }
+                    });
+                    let st = tp.shared.lock().unwrap().status.clone();
+                    ui.label(RichText::new(st).small().color(Color32::from_rgb(112, 236, 184)));
+                } else if !self.terminal_error.is_empty() {
+                    ui.label(RichText::new(&self.terminal_error).small().color(Color32::from_rgb(248, 122, 108)));
+                }
+                if stop_term {
+                    self.terminal_player = None;
+                    self.video_image = None;
+                    self.video_frame_no = 0;
+                }
+                if let Some(cmd_opt) = launch_term {
+                    if self.osc_server.is_none() {
+                        self.start_osc_server(9000);
+                    }
+                    self.start_terminal(cmd_opt.as_deref(), true);
+                }
+            });
+
+        ui.add_space(6.0);
+
         // ---- External Emulator Window / Monitor / USB Capture Card (AV 1)
         let cap_hdr = if self.capture_player.is_some() {
             "External Input / Capture (LIVE)".to_string()
@@ -7861,6 +7979,7 @@ impl CrtApp {
         self.web_player = None;
         self.retro_player = None;
         self.capture_player = None;
+        self.terminal_player = None;
         self.video_image = None;
         self.video_raw_composite = None;
         self.video_frame_no = 0;
@@ -8145,7 +8264,8 @@ impl CrtApp {
                     if (self.player.is_some()
                         || self.web_player.is_some()
                         || self.retro_player.is_some()
-                        || self.capture_player.is_some())
+                        || self.capture_player.is_some()
+                        || self.terminal_player.is_some())
                         && ui.button("Stop").clicked()
                     {
                         stop = true;
@@ -8157,6 +8277,7 @@ impl CrtApp {
                     self.web_player.take();
                     self.retro_player.take();
                     self.capture_player.take();
+                    self.terminal_player.take();
                     self.video_image = None;
                     self.video_frame_no = 0;
                 }
@@ -8335,7 +8456,8 @@ impl CrtApp {
         let has_active_stream = self.player.is_some()
             || self.web_player.is_some()
             || self.retro_player.is_some()
-            || self.capture_player.is_some();
+            || self.capture_player.is_some()
+            || self.terminal_player.is_some();
         self.s.pattern == Pattern::Video && has_active_stream && self.video_image.is_none()
     }
 
@@ -9857,6 +9979,31 @@ impl CrtApp {
                         }
                         ui.separator();
                     }
+                }
+
+                // ---- Active CRT Terminal badge
+                if let Some(tp) = &self.terminal_player {
+                    let st = tp.shared.lock().unwrap().status.clone();
+                    let cur_ph = tp.phosphor();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("VT100 · CRT Terminal").strong().color(Color32::from_rgb(138, 240, 178)));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Stop").clicked() {
+                                self.terminal_player = None;
+                            }
+                        });
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for ph in TerminalPhosphor::ALL {
+                            if ui.selectable_label(cur_ph == ph, ph.label()).clicked() {
+                                if let Some(tp2) = &self.terminal_player {
+                                    tp2.set_phosphor(ph);
+                                }
+                            }
+                        }
+                    });
+                    ui.label(RichText::new(st).weak().small());
+                    ui.separator();
                 }
 
                 // ---- Active External Capture badge (when mirroring Dolphin/PCSX2/etc.)
@@ -11889,24 +12036,40 @@ impl CrtApp {
             }
         }
 
-        // fullscreen: F11 toggles, Alt+F toggles borderless transparent Floating TV, Esc leaves
-        let f11 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11));
-        let alt_f = !ctx.text_edit_focused()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F));
-        let esc = (self.fullscreen
-            || self.floating_tv
-            || self.save_preset_open
+        let terminal_running = self
+            .terminal_player
+            .as_ref()
+            .is_some_and(|tp| tp.shared.lock().unwrap().running);
+        let modal_open = self.save_preset_open
             || self.welcome_open
             || self.phone_qr_open
             || self.remote_open
             || self.settings_open
-            || self.guide.active)
+            || self.guide.active;
+        let terminal_captures_keys = terminal_running && !modal_open && !ctx.text_edit_focused();
+
+        // fullscreen: F11 toggles, Alt+F toggles borderless transparent Floating TV, Esc leaves
+        // (when the CRT PTY terminal has focus and no modal is open, Esc/Ctrl+R/Ctrl+Q go straight to Vim/shell!)
+        let f11 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11));
+        let alt_f = !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::F));
+        let alt_s = terminal_captures_keys
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::S));
+        if alt_s {
+            self.settings_open = !self.settings_open;
+        }
+        let esc = (modal_open || (!terminal_captures_keys && (self.fullscreen || self.floating_tv)))
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let ctrl_1 = !ctx.text_edit_focused()
+            && !terminal_captures_keys
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1));
         let ctrl_r = !ctx.text_edit_focused()
+            && !terminal_captures_keys
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R));
-        let ctrl_q = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q));
+        let ctrl_q = (!terminal_captures_keys
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)))
+            || (terminal_captures_keys
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Q)));
         if ctrl_q {
             self.begin_quit();
         }
@@ -12037,7 +12200,8 @@ impl CrtApp {
         let capture_active = self
             .capture_player
             .as_ref()
-            .is_some_and(|cp| cp.shared.lock().unwrap().running);
+            .is_some_and(|cp| cp.shared.lock().unwrap().running)
+            || terminal_running;
         let recent_gamepad = self
             .last_gamepad_activity
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(90));
@@ -12139,9 +12303,48 @@ impl CrtApp {
                 rp.key_mask.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // TV remote & 90s Cable Guide keyboard controls (only suppressed while typing in a TextEdit)
+        // Forward keyboard directly into the active CRT PTY terminal (Vim, shell, gilgame.sh, etc.)
         let mut remote_consumed = false;
-        if !ctx.text_edit_focused() && !self.save_preset_open {
+        if terminal_captures_keys {
+            if let Some(tp) = &self.terminal_player {
+                let app_cur = tp.app_cursor_keys();
+                let mut to_send: Vec<u8> = Vec::new();
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        match ev {
+                            egui::Event::Text(text) => {
+                                if !i.modifiers.alt && !i.modifiers.ctrl {
+                                    for ch in text.chars() {
+                                        if !ch.is_control() {
+                                            let mut buf = [0u8; 4];
+                                            to_send.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                        }
+                                    }
+                                }
+                            }
+                            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                                if !modifiers.alt && *key != egui::Key::F11 {
+                                    if let Some(bytes) = crate::terminal::egui_key_to_pty_bytes(*key, *modifiers, app_cur) {
+                                        to_send.extend_from_slice(&bytes);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                if !to_send.is_empty() {
+                    tp.write_bytes(&to_send);
+                }
+            }
+            // Allow Alt+G to open Cable Guide even while terminal is active; block plain TV keys.
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::G)) {
+                self.toggle_guide();
+            }
+            remote_consumed = true;
+        }
+        // TV remote & 90s Cable Guide keyboard controls (only suppressed while typing in a TextEdit or CRT terminal)
+        if !remote_consumed && !ctx.text_edit_focused() && !self.save_preset_open {
             // Live `/` search typing inside the 90s Cable Guide (Grid or Episode/Game Picker)
             if self.guide.active && self.guide.search_active {
                 remote_consumed = true;
@@ -13080,6 +13283,22 @@ impl CrtApp {
             if let Some(msg) = osd_evt {
                 self.osd.show_action(&msg);
             }
+        } else if let Some(tp) = &self.terminal_player {
+            let (running, frame_no, frame) = {
+                let sh = tp.shared.lock().unwrap();
+                (sh.running, sh.frame_no, sh.frame.clone())
+            };
+            if frame_no != self.video_frame_no {
+                self.video_frame_no = frame_no;
+                if let Some(f) = frame {
+                    self.image_counter += 1;
+                    self.video_image = Some((self.image_counter, f));
+                }
+            }
+            if !running {
+                self.terminal_player = None;
+                self.osd.show_action("TERMINAL CLOSED");
+            }
         } else if let Some(cp) = &self.capture_player {
             let sh = cp.shared.lock().unwrap();
             if sh.frame_no != self.video_frame_no {
@@ -13825,7 +14044,8 @@ impl CrtApp {
                 let show_mpv_install_card = self.mpv_bootstrap.is_busy()
                     && self.web_player.is_none()
                     && self.retro_player.is_none()
-                    && self.capture_player.is_none();
+                    && self.capture_player.is_none()
+                    && self.terminal_player.is_none();
                 let mut fi = if new_field {
                     // Authentic 1990s Prevue Cable Guide & standby test card broadcast: always output
                     // 480i while open so text stays crisp even on 240p presets.

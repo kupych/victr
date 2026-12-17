@@ -495,7 +495,9 @@ impl Settings {
     }
 }
 
-pub const PRESETS: [&str; 11] = [
+pub const PRESET_TERMINAL: usize = 11;
+
+pub const PRESETS: [&str; 12] = [
     "Retro console on a home TV",
     "Studio broadcast monitor",
     "Arcade cabinet (burned in)",
@@ -507,6 +509,7 @@ pub const PRESETS: [&str; 11] = [
     "Slow-motion beam (high-speed camera)",
     "Broadcast TV",
     "Home VHS",
+    "DEC VT100 Color CRT",
 ];
 
 pub fn preset(index: usize) -> Settings {
@@ -658,6 +661,33 @@ pub fn preset(index: usize) -> Settings {
             s.extra_noise = 0.002;
             s.screen_inches = 20.0;
             s.apply_age(1500.0);
+        }
+        11 => {
+            // High-resolution DEC VT100-inspired color CRT computer monitor:
+            // crisp Component RGB (zero NTSC chroma blur), fine dot-trio shadow mask,
+            // zero overscan so all 96x28 columns stay inside the glass, and subtle phosphor glow.
+            s.input = Input::Component;
+            s.interlaced = true;
+            s.mask = Mask::ShadowMask;
+            s.pitch_mm = 0.28;
+            s.screen_inches = 14.0;
+            s.curvature = 0.032;
+            s.corner = 0.08;
+            s.pincushion = 0.0;
+            s.overscan = 0.0;
+            s.spot = 0.24;
+            s.spot_h = 0.55;
+            s.bloom = 0.22;
+            s.halation = 0.08;
+            s.persistence = 0.35;
+            s.color_temp = 6500.0;
+            s.phosphor = PhosphorSet::Ebu;
+            s.sharpness = 0.20;
+            s.extra_noise = 0.0;
+            s.apply_age(400.0);
+            s.ambient = 0.06;
+            s.abl = 0.08;
+            s.breathing = 0.02;
         }
         _ => {}
     }

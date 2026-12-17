@@ -29,6 +29,7 @@ mod remote_ui;
 mod retro;
 mod smart_query;
 mod sys_check;
+mod terminal;
 mod updater;
 mod web_channel;
 
@@ -52,6 +53,7 @@ struct CliArgs {
     render_output: Option<PathBuf>,
     live_script: Option<PathBuf>,
     osc_port: Option<u16>,
+    terminal_cmd: Option<String>,
     vcam_dev: Option<String>,
     stream_url: Option<String>,
     stream_stage: victr_core::gpu::CaptureStage,
@@ -79,6 +81,7 @@ fn parse_args() -> CliArgs {
     let mut render_output: Option<PathBuf> = None;
     let mut live_script: Option<PathBuf> = None;
     let mut osc_port: Option<u16> = None;
+    let mut terminal_cmd: Option<String> = None;
     let mut vcam_dev: Option<String> = None;
     let mut stream_url: Option<String> = None;
     let mut stream_stage = victr_core::gpu::CaptureStage::FullCrt;
@@ -136,6 +139,13 @@ fn parse_args() -> CliArgs {
             } else {
                 osc_port = Some(9000);
             }
+        } else if args[i] == "--terminal" || args[i] == "--term" {
+            if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                terminal_cmd = Some(args[i + 1].clone());
+                i += 1;
+            } else {
+                terminal_cmd = Some(String::new());
+            }
         } else if args[i] == "--vcam" && i + 1 < args.len() {
             vcam_dev = Some(args[i + 1].clone());
             i += 1;
@@ -188,6 +198,7 @@ fn parse_args() -> CliArgs {
         render_output,
         live_script,
         osc_port,
+        terminal_cmd,
         vcam_dev,
         stream_url,
         stream_stage,
@@ -342,6 +353,16 @@ impl Runtime {
         }
         if let Some(port) = cli.osc_port {
             app.start_osc_server(port);
+        } else if cli.terminal_cmd.is_some() {
+            // Auto-enable OSC on UDP :9000 so terminal programs like gilgame.sh can drive CRT chaos live!
+            app.start_osc_server(9000);
+        }
+        if let Some(ref term_cmd) = cli.terminal_cmd {
+            let apply_vt_preset = cli.preset.is_none();
+            app.start_terminal(
+                if term_cmd.is_empty() { None } else { Some(term_cmd.as_str()) },
+                apply_vt_preset,
+            );
         }
         if let Some(ref script_p) = cli.live_script {
             app.load_director_script(script_p);
@@ -924,7 +945,7 @@ fn main() {
     }
 
     // Launched from the mpv shortcut while the TV is already open: hand it over.
-    if cli.screenshot.is_none() && settings::active_profile().is_none() {
+    if cli.screenshot.is_none() && cli.terminal_cmd.is_none() && settings::active_profile().is_none() {
         if let Some((src, start)) = &cli.mpv_src {
             if link::forward_to_running(src, *start) {
                 return;
