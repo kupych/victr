@@ -1414,10 +1414,14 @@ impl ChannelsFileManager {
     /// any channels already present. Returns how many new channels were added.
     pub fn install_starter_pack(&mut self) -> Result<usize, String> {
         if self.cfg.type_profiles.is_empty() {
-            self.cfg.type_profiles.insert("series".into(), String::new());
-            self.cfg.type_profiles.insert("movies".into(), "Worn VHS rental".into());
-            self.cfg.type_profiles.insert("live".into(), String::new());
-            self.cfg.type_profiles.insert("web".into(), String::new());
+            self.cfg.type_profiles.insert("series".into(), "Broadcast TV".into());
+            self.cfg.type_profiles.insert("broadcast".into(), "Broadcast TV".into());
+            self.cfg.type_profiles.insert("movies".into(), "Home VHS".into());
+            self.cfg.type_profiles.insert("vhs".into(), "Home VHS".into());
+            self.cfg.type_profiles.insert("live".into(), "Broadcast TV".into());
+            self.cfg.type_profiles.insert("web".into(), "Broadcast TV".into());
+            self.cfg.type_profiles.insert("music".into(), "Broadcast TV".into());
+            self.cfg.type_profiles.insert("game".into(), "Retro console on a home TV".into());
         }
         let mut added = 0usize;
         for def in starter_channel_defs() {

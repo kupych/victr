@@ -495,7 +495,7 @@ impl Settings {
     }
 }
 
-pub const PRESETS: [&str; 9] = [
+pub const PRESETS: [&str; 11] = [
     "Retro console on a home TV",
     "Studio broadcast monitor",
     "Arcade cabinet (burned in)",
@@ -505,6 +505,8 @@ pub const PRESETS: [&str; 9] = [
     "No signal (snow)",
     "Late-90s aperture-grille TV",
     "Slow-motion beam (high-speed camera)",
+    "Broadcast TV",
+    "Home VHS",
 ];
 
 pub fn preset(index: usize) -> Settings {
@@ -622,6 +624,40 @@ pub fn preset(index: usize) -> Settings {
             s.decay_ms = 0.6;
             s.eye_ms = 0.0;
             s.pattern = Pattern::ColorBars;
+        }
+        9 => {
+            // Clean strong 1990s cable / local broadcast TV (zero snow, ghosting, or interference)
+            s.input = Input::Rf;
+            s.interlaced = true;
+            s.signal_db = 46.0;
+            s.ghost_amp = 0.0;
+            s.interference = 0.0;
+            s.hum = 0.0;
+            s.impulse = 0.0;
+            s.fine_tune = 0.0;
+            s.extra_noise = 0.001;
+            s.comb_filter = true;
+            s.screen_inches = 20.0;
+            s.mask = Mask::SlotMask;
+            s.pitch_mm = 0.58;
+            s.apply_age(1200.0);
+        }
+        10 => {
+            // Clean SP-speed Home VHS on a healthy VCR (authentic tape warmth, no worn tracking/dropouts)
+            s.input = Input::Composite;
+            s.interlaced = true;
+            s.vcr = true;
+            s.tape_speed = TapeSpeed::Sp;
+            s.tracking = 0.0;
+            s.tape_wear = 0.08;
+            s.dropouts = 0.02;
+            s.head_switch = 0.20;
+            s.timebase_jitter = 0.10;
+            s.chroma_delay = 1.5;
+            s.edge_enhance = 0.30;
+            s.extra_noise = 0.002;
+            s.screen_inches = 20.0;
+            s.apply_age(1500.0);
         }
         _ => {}
     }
