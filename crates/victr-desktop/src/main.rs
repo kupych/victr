@@ -190,6 +190,8 @@ struct Runtime {
     needs_reconfigure: bool,
     pre_float_size: Option<LogicalSize<f64>>,
     startup_floating_pending: bool,
+    last_frame_at: std::time::Instant,
+    streaming_active: bool,
 }
 
 struct Host {
@@ -364,6 +366,8 @@ impl Runtime {
             needs_reconfigure: false,
             pre_float_size: None,
             startup_floating_pending: cli.floating && !shot,
+            last_frame_at: std::time::Instant::now(),
+            streaming_active: cli.vcam_dev.is_some() || cli.stream_url.is_some(),
         })
     }
 
@@ -419,7 +423,11 @@ impl Runtime {
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
-                self.window.request_redraw();
+                if self.streaming_active {
+                    self.render_offscreen_for_stream(event_loop);
+                } else {
+                    self.window.request_redraw();
+                }
                 return;
             }
         };
@@ -616,6 +624,8 @@ impl Runtime {
         }
 
         // 3b. Clean live video recording / Real CRT / OBS stream capture (UI-free, double-buffered non-blocking)
+        self.last_frame_at = std::time::Instant::now();
+        self.streaming_active = out.recording_active;
         if out.record_frame {
             if let Some((w, h, rgba)) = self.gpu.capture_crt_rgba8_async(
                 &self.device,
@@ -653,6 +663,68 @@ impl Runtime {
 
         // Schedule exactly one next frame paced to the compositor's vblank
         self.window.request_redraw();
+    }
+
+    /// Keeps CRT simulation + live video/audio streaming running smoothly at ~60 Hz even when
+    /// Wayland/Hyprland suspends `wl_surface::frame` callbacks (e.g. another app is fullscreen
+    /// over ViCTR or ViCTR is parked on a background workspace streaming to a real CRT).
+    fn render_offscreen_for_stream(&mut self, event_loop: &ActiveEventLoop) {
+        self.last_frame_at = std::time::Instant::now();
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut frame_out = None;
+        let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+            frame_out = Some(self.app.run_ui(ui));
+        });
+        for (id, deltas) in full_output.textures_delta.set.drain() {
+            for delta in &deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, id, delta);
+            }
+        }
+        for id in full_output.textures_delta.free.drain() {
+            self.egui_renderer.free_texture(&id);
+        }
+        let Some(out) = frame_out else { return };
+        self.streaming_active = out.recording_active;
+        if out.close_cmd {
+            event_loop.exit();
+            return;
+        }
+        let ppp = full_output.pixels_per_point;
+        let crt_rect_px = [
+            (out.crt_rect.left() * ppp).round().max(0.0),
+            (out.crt_rect.top() * ppp).round().max(0.0),
+            (out.crt_rect.width() * ppp).round().max(4.0),
+            (out.crt_rect.height() * ppp).round().max(4.0),
+        ];
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("victr_offscreen_stream_encoder"),
+            });
+        self.gpu.render_crt(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &out.fi,
+            crt_rect_px,
+        );
+        let (aq, ipx, wpx) = self.gpu.telemetry();
+        self.app.sync_gpu_telemetry(aq, ipx, wpx);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        if out.record_frame {
+            if let Some((w, h, rgba)) = self.gpu.capture_crt_rgba8_async(
+                &self.device,
+                &self.queue,
+                1080,
+                out.capture_stage,
+            ) {
+                self.app.push_recorded_frame(w, h, rgba);
+            }
+        } else if !out.recording_active {
+            self.gpu.reset_async_capture();
+        }
     }
 }
 
@@ -732,6 +804,21 @@ impl ApplicationHandler for Host {
                 rt.render(event_loop);
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(rt) = &mut self.rt else { return };
+        if rt.streaming_active {
+            if rt.last_frame_at.elapsed() >= std::time::Duration::from_millis(28) {
+                rt.render_offscreen_for_stream(event_loop);
+                rt.window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                rt.last_frame_at + std::time::Duration::from_millis(16),
+            ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
