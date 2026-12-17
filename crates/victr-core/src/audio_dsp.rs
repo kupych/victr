@@ -128,6 +128,8 @@ pub struct AudioParams {
     pub whack_t: f32,
     pub splash_static: f32,
     pub bleed_hum: f32,
+    pub ping_seq: u32,
+    pub ping_kind: u8,
     pub test_tone: bool,
     // RF
     pub rf: bool,
@@ -168,6 +170,8 @@ impl Default for AudioParams {
             whack_t: 10.0,
             splash_static: 0.0,
             bleed_hum: 0.0,
+            ping_seq: 0,
+            ping_kind: 0,
             test_tone: false,
             rf: false,
             snr_db: 60.0,
@@ -278,6 +282,9 @@ pub struct Processor {
     dg_local: f32,
     cs_local: f32,
     whack_local: f32,
+    last_ping_seq: u32,
+    ping_local: f32,
+    ping_kind: u8,
     crackle: f32,
     spark_env_l: f32,
     spark_env_r: f32,
@@ -320,6 +327,9 @@ impl Processor {
             dg_local: 10.0,
             cs_local: 10.0,
             whack_local: 10.0,
+            last_ping_seq: 0,
+            ping_local: 10.0,
+            ping_kind: 0,
             crackle: 0.0,
             spark_env_l: 0.0,
             spark_env_r: 0.0,
@@ -388,6 +398,7 @@ impl Processor {
             self.last_degauss_t = p.degauss_t;
             self.last_cs_t = p.channel_switch_t;
             self.last_whack_t = p.whack_t;
+            self.last_ping_seq = p.ping_seq;
             if p.power_on && p.degauss_t >= 0.0 && p.degauss_t < 0.08 {
                 self.crackle = 0.85;
                 self.dg_local = p.degauss_t;
@@ -426,9 +437,15 @@ impl Processor {
             {
                 self.whack_local = p.whack_t;
             }
+            if p.ping_seq != self.last_ping_seq {
+                self.last_ping_seq = p.ping_seq;
+                self.ping_local = 0.0;
+                self.ping_kind = p.ping_kind;
+            }
             self.last_degauss_t = p.degauss_t;
             self.last_cs_t = p.channel_switch_t;
             self.last_whack_t = p.whack_t;
+            self.last_ping_seq = p.ping_seq;
         }
         let inv_rate = 1.0 / RATE;
 
@@ -591,6 +608,70 @@ impl Processor {
                 let burst = self.noise() * 0.30 * env;
                 l = l * (1.0 - 0.75 * env) + burst;
                 r = r * (1.0 - 0.75 * env) + burst;
+            }
+            // DEC VT100 terminal bell / live comms notification ping (routed through CRT speaker EQ)
+            if self.ping_local < 0.28 {
+                let pt = self.ping_local;
+                let ping_sig = match self.ping_kind {
+                    1 => {
+                        // Partner (LLOYDM) comms ping: warm crisp 2-tone VT100 chime (B5 -> E6)
+                        if pt < 0.050 {
+                            let env = (pt / 0.003).min(1.0) * (-pt / 0.026).exp();
+                            let w = (std::f32::consts::TAU * 987.77 * pt).sin()
+                                + 0.16 * (std::f32::consts::TAU * 1975.54 * pt).sin();
+                            w * 0.14 * env
+                        } else if pt >= 0.056 && pt < 0.145 {
+                            let lt = pt - 0.056;
+                            let env = (lt / 0.003).min(1.0) * (-lt / 0.034).exp();
+                            let w = (std::f32::consts::TAU * 1318.51 * lt).sin()
+                                + 0.14 * (std::f32::consts::TAU * 2637.02 * lt).sin();
+                            w * 0.145 * env
+                        } else {
+                            0.0
+                        }
+                    }
+                    3 => {
+                        // Host Audit / IDS alert: urgent descending two-tone piezo warning
+                        if pt < 0.065 {
+                            let env = (pt / 0.002).min(1.0) * (-pt / 0.045).exp();
+                            let raw = (std::f32::consts::TAU * 587.33 * pt).sin() * 1.9;
+                            raw.tanh() * 0.16 * env
+                        } else if pt >= 0.072 && pt < 0.165 {
+                            let lt = pt - 0.072;
+                            let env = (lt / 0.002).min(1.0) * (-lt / 0.055).exp();
+                            let raw = (std::f32::consts::TAU * 415.30 * lt).sin() * 2.1;
+                            raw.tanh() * 0.17 * env
+                        } else {
+                            0.0
+                        }
+                    }
+                    4 => {
+                        // BARROWE / tty0 eerie detuned vintage terminal/modem ping
+                        if pt < 0.25 {
+                            let env = (pt / 0.005).min(1.0) * (-pt / 0.095).exp();
+                            let w = 0.60 * (std::f32::consts::TAU * 622.25 * pt).sin()
+                                + 0.50 * (std::f32::consts::TAU * 629.50 * pt).sin()
+                                + 0.30 * (std::f32::consts::TAU * 311.13 * pt).sin();
+                            w * 0.16 * env
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => {
+                        // Classic DEC VT100 BEL (880 Hz soft bell)
+                        if pt < 0.085 {
+                            let env = (pt / 0.003).min(1.0) * (-pt / 0.028).exp();
+                            let w = (std::f32::consts::TAU * 880.0 * pt).sin()
+                                + 0.12 * (std::f32::consts::TAU * 1760.0 * pt).sin();
+                            w * 0.115 * env
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                l += ping_sig;
+                r += ping_sig;
+                self.ping_local = (self.ping_local + inv_rate).min(10.0);
             }
 
             // ---- TV amplifier and cabinet speaker

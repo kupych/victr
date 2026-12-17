@@ -427,6 +427,8 @@ pub struct CrtApp {
     terminal_cmd_input: String,
     terminal_error: String,
     bleed_overlay: Option<crate::bleed::BleedOverlay>,
+    osc_ping_seq: u32,
+    osc_ping_kind: u8,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
     video_frame_no: u64,
@@ -925,6 +927,8 @@ impl CrtApp {
             terminal_cmd_input: "./vim-excise/gilgame.sh".to_string(),
             terminal_error: String::new(),
             bleed_overlay: None,
+            osc_ping_seq: 0,
+            osc_ping_kind: 0,
             video_image: None,
             video_raw_composite: None,
             video_frame_no: 0,
@@ -1373,6 +1377,10 @@ impl CrtApp {
                 self.bleed_overlay = Some(crate::bleed::BleedOverlay::from_source(&source, duration, strength));
                 // Trigger a real CRT horizontal sync jolt + audio static pop so the bleed tears through!
                 self.sim.whack();
+            }
+            DirectorAction::Ping(kind) => {
+                self.osc_ping_seq = self.osc_ping_seq.wrapping_add(1);
+                self.osc_ping_kind = kind;
             }
             DirectorAction::Source(src) => {
                 let base = self
@@ -8574,6 +8582,8 @@ impl CrtApp {
         p.whack_t = self.sim.whack_t;
         p.splash_static = if self.splash.is_static() || tuning_static { 1.0 } else { 0.0 };
         p.bleed_hum = self.bleed_overlay.as_ref().map_or(0.0, |b| b.envelope());
+        p.ping_seq = self.osc_ping_seq;
+        p.ping_kind = self.osc_ping_kind;
         p.test_tone = s.test_tone
             && s.pattern == Pattern::ColorBars
             && !self.splash.is_active()

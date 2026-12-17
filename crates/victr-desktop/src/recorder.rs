@@ -1131,6 +1131,7 @@ pub fn render_show_offline(script_path: &Path, out_path: &Path) -> Result<(), St
                 }
                 DirectorAction::Chyron { .. } => {}
                 DirectorAction::Bleed { .. } => {}
+                DirectorAction::Ping(_) => {}
                 DirectorAction::Source(src) => {
                     let _ = load_source(
                         &src,
