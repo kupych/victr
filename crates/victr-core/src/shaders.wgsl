@@ -1920,11 +1920,29 @@ fn fs_real_crt_signal(in: VsOut) -> @location(0) vec4<f32> {
     let sz = max(U.crt_rect.zw, vec2<f32>(1.0));
     let uv = clamp(in.pos.xy / sz, vec2<f32>(0.0), vec2<f32>(1.0));
     let s0 = mix(ACT0, ACT1, uv.x);
-    let lf = mix(VACT0, VACT0 + VLINES, uv.y) + U.geom1.y;
-    let k = gl_mod(lf, NL);
-    let ki = clamp(i32(floor(k)), 0, NL_I - 1);
-    let hoff = textureLoad(t_lines, vec2<i32>(ki, 0), 0).x;
-    var c = textureSampleLevel(t0, s_repeat_x, vec2<f32>((s0 + hoff) / SW, (k + 0.5) / NL), 0.0).rgb;
+    // Subtract field interlace offset (`U.geom1.z`) so alternating 240-line fields align cleanly
+    // instead of bobbing up and down at 30 Hz, while still preserving vertical hold roll (`U.geom1.y`).
+    let lf = mix(VACT0, VACT0 + VLINES, uv.y) + U.geom1.y - U.geom1.z - 0.5;
+    let k0 = floor(lf);
+    let fy = lf - k0;
+    let l0 = gl_mod(k0, NL);
+    let l1 = gl_mod(k0 + 1.0, NL);
+    let h0 = textureLoad(t_lines, vec2<i32>(clamp(i32(l0), 0, NL_I - 1), 0), 0).x;
+    let h1 = textureLoad(t_lines, vec2<i32>(clamp(i32(l1), 0, NL_I - 1), 0), 0).x;
+    let ty0 = (l0 + 0.5) / NL;
+    let ty1 = (l1 + 0.5) / NL;
+    // Gentle 3-tap horizontal video-output low-pass removes harsh 4xfsc subcarrier aliasing
+    // while keeping RF snow, VHS tracking bars, ghosting, interference, and sync jitter intact.
+    let tap = 1.25 / SW;
+    let u0 = (s0 + h0) / SW;
+    let u1 = (s0 + h1) / SW;
+    let c0 = 0.25 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u0 - tap, ty0), 0.0).rgb
+           + 0.50 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u0,       ty0), 0.0).rgb
+           + 0.25 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u0 + tap, ty0), 0.0).rgb;
+    let c1 = 0.25 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u1 - tap, ty1), 0.0).rgb
+           + 0.50 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u1,       ty1), 0.0).rgb
+           + 0.25 * textureSampleLevel(t0, s_repeat_x, vec2<f32>(u1 + tap, ty1), 0.0).rgb;
+    var c = mix(c0, c1, fy);
     if U.scan2.w > 0.5 {
         let ov = textureSampleLevel(t_osd, s_linear, uv, 0.0);
         c = mix(c, ov.rgb, ov.a);

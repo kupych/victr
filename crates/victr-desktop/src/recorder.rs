@@ -316,12 +316,13 @@ impl VideoOutKind {
                 } else {
                     "mpegts"
                 };
-                // Real CRT 640x480 mode uses Main@3.1 H.264 (~4.5 Mbps) so even an original
-                // Raspberry Pi 1 (VideoCore IV hardware decoder) decodes 480p + RF snow smoothly!
-                let (bv, maxrate, bufsize) = if stage.is_real_crt() {
-                    ("4500k", "5500k", "2500k")
+                // Real CRT 640x480 mode uses Main@3.1 H.264 with `veryfast` (~6 Mbps) so even an
+                // original Raspberry Pi 1 (VideoCore IV hardware decoder) decodes 480p cleanly
+                // without macroblocking on RF snow / VHS grain!
+                let (preset, bv, maxrate, bufsize) = if stage.is_real_crt() {
+                    ("veryfast", "6000k", "7500k", "3000k")
                 } else {
-                    ("8000k", "10000k", "4000k")
+                    ("ultrafast", "8000k", "10000k", "4000k")
                 };
                 let mut args = vec![
                     "-map".into(),
@@ -345,7 +346,7 @@ impl VideoOutKind {
                     "-level".into(),
                     "3.1".into(),
                     "-preset".into(),
-                    "ultrafast".into(),
+                    preset.into(),
                     "-tune".into(),
                     "zerolatency".into(),
                     "-b:v".into(),
@@ -1287,7 +1288,8 @@ mod tests {
 
         // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + optional AAC audio.
         let pi_args = udp.ffmpeg_output_args_for(CaptureStage::AnalogSignal, true);
-        assert!(pi_args.contains(&"4500k".to_string()));
+        assert!(pi_args.contains(&"6000k".to_string()));
+        assert!(pi_args.contains(&"veryfast".to_string()));
         assert!(pi_args.contains(&"aac".to_string()));
         assert!(pi_args.contains(&"main".to_string()));
         assert_eq!(CaptureStage::AnalogSignal.capture_dims(1920, 1080, 1080), (640, 480));
