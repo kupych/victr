@@ -127,6 +127,7 @@ pub struct AudioParams {
     pub channel_switch_t: f32,
     pub whack_t: f32,
     pub splash_static: f32,
+    pub bleed_hum: f32,
     pub test_tone: bool,
     // RF
     pub rf: bool,
@@ -166,6 +167,7 @@ impl Default for AudioParams {
             channel_switch_t: 10.0,
             whack_t: 10.0,
             splash_static: 0.0,
+            bleed_hum: 0.0,
             test_tone: false,
             rf: false,
             snr_db: 60.0,
@@ -540,11 +542,7 @@ impl Processor {
                 } else {
                     0.0
                 };
-                // mains hum
-                let hum = p.hum
-                    * 0.05
-                    * ((std::f32::consts::TAU * 60.0 * t).sin() + 0.5 * (std::f32::consts::TAU * 120.0 * t).sin());
-                let common = hs + st + click * 0.35 + buzz + hum;
+                let common = hs + st + click * 0.35 + buzz;
                 l = m[0] + common;
                 r = m[1] + common;
                 // multipath: a delayed copy of the FM carrier distorts the demodulated sound
@@ -553,8 +551,29 @@ impl Processor {
                     r += p.ghost.abs() * 0.3 * (r * 3.0).sin() * 0.1;
                 }
             }
+            // AC mains / transformer 60-cycle hum (power supply & ground loop: audible on all inputs!)
+            if p.hum > 0.001 {
+                let h60 = (std::f32::consts::TAU * 60.0 * t).sin();
+                let h120 = (std::f32::consts::TAU * 120.0 * t).sin();
+                let h180 = (std::f32::consts::TAU * 180.0 * t).sin();
+                let hum_sig = p.hum.clamp(0.0, 1.0) * 0.105 * (0.55 * h60 + 0.70 * h120 + 0.32 * h180);
+                l += hum_sig;
+                r += hum_sig;
+            }
+            // Loud overdriven 60-cycle transformer surge during co-channel RF bleed / jumpscare
+            if p.bleed_hum > 0.005 {
+                let b_amt = p.bleed_hum.clamp(0.0, 1.0);
+                let raw = 0.85 * (std::f32::consts::TAU * 60.0 * t).sin()
+                    + 0.90 * (std::f32::consts::TAU * 120.0 * t).sin()
+                    + 0.55 * (std::f32::consts::TAU * 180.0 * t).sin()
+                    + 0.35 * (std::f32::consts::TAU * 240.0 * t).sin()
+                    + 0.18 * (std::f32::consts::TAU * 360.0 * t).sin();
+                let surge = (raw * 1.45).tanh() * 0.44 * b_amt + self.noise() * 0.055 * b_amt;
+                l += surge;
+                r += surge;
+            }
             if p.extra_noise > 0.0 {
-                let e = self.noise() * p.extra_noise * 0.3;
+                let e = self.noise() * p.extra_noise * 0.18;
                 l += e;
                 r += e;
             }

@@ -8573,6 +8573,7 @@ impl CrtApp {
         p.channel_switch_t = self.sim.channel_switch_t;
         p.whack_t = self.sim.whack_t;
         p.splash_static = if self.splash.is_static() || tuning_static { 1.0 } else { 0.0 };
+        p.bleed_hum = self.bleed_overlay.as_ref().map_or(0.0, |b| b.envelope());
         p.test_tone = s.test_tone
             && s.pattern == Pattern::ColorBars
             && !self.splash.is_active()
@@ -14325,10 +14326,10 @@ impl CrtApp {
                                 self.image_counter += 1;
                                 fi.image = Some((self.image_counter, comp));
                             }
-                            // Boost RF snow, interference & hum right on the electron beam while bleeding!
-                            fi.u.noise = (fi.u.noise + env * 0.22).min(0.6);
-                            fi.u.interf_amp = (fi.u.interf_amp + env * 0.72).min(1.0);
-                            fi.u.hum = (fi.u.hum + env * 0.55).min(1.0);
+                            // Boost 60-cycle hum & RF interference while bleeding (less harsh hiss, heavy hum/tear!)
+                            fi.u.noise = (fi.u.noise + env * 0.09).min(0.45);
+                            fi.u.interf_amp = (fi.u.interf_amp + env * 0.68).min(1.0);
+                            fi.u.hum = (fi.u.hum + env * 0.85).min(1.0);
                         }
                     }
                     if let Some(t0) = self.seamless_fade_in_at {

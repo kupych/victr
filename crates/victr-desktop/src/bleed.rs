@@ -72,24 +72,40 @@ impl BleedOverlay {
             let fy = y as f32 / bh as f32;
             let sy = ((fy * self.src_h as f32) as usize).min(self.src_h - 1);
 
-            // Authentic horizontal-hold tearing: sweeping shear wave + erratic per-line sync glitches
-            let h_hash = hash_u32((y as u32).wrapping_mul(2654435761) ^ frame_seed.wrapping_mul(374761393));
-            let line_glitch = if (h_hash & 0x1F) == 0 {
-                ((h_hash >> 8) & 0x3F) as i32 - 32
+            // Dramatic horizontal-hold sync tearing: jagged multi-band horizontal rips across
+            // BOTH the underlying terminal image AND the bleeding entity!
+            let band = (y / 9) as u32;
+            let b_hash = hash_u32(band.wrapping_mul(2654435761) ^ frame_seed.wrapping_mul(374761393));
+            let h_hash = hash_u32((y as u32).wrapping_mul(1597334677) ^ frame_seed.wrapping_mul(2246822519));
+            let band_rip = if (b_hash & 3) == 0 {
+                ((((b_hash >> 4) & 0x7F) as f32 - 64.0) * 1.45 * env) as i32
             } else {
                 0
             };
-            let shear = ((fy * 9.0 + t * 28.0).sin() * 14.0 * env
-                + (fy * 31.0 - t * 65.0).sin() * 5.0 * env) as i32
-                + line_glitch;
-            // Occasional horizontal snow streak bar across full scanline
-            let snow_band = ((fy * 5.5 - t * 14.0).sin() > 0.86) || ((h_hash & 0x3F) == 1);
+            let line_glitch = if (h_hash & 0x0F) == 0 {
+                ((((h_hash >> 8) & 0x3F) as f32 - 32.0) * 1.2 * env) as i32
+            } else {
+                0
+            };
+            // Sweeping diagonal H-hold unlock tear across the whole frame
+            let diag_tear = ((fy * 11.0 + t * 38.0).sin() * 26.0 * env
+                + (fy * 37.0 - t * 82.0).sin() * 9.0 * env) as i32;
+            let base_tear = diag_tear + band_rip + line_glitch;
+            let ent_tear = (diag_tear / 2) + (band_rip * 2 / 3) + line_glitch;
+            // Subtle dark/bright horizontal sync-loss streak bars
+            let snow_band = ((fy * 6.0 - t * 18.0).sin() > 0.90) || ((h_hash & 0x3F) == 1);
 
             let row_off = y * bw;
             let srow_off = sy * self.src_w;
 
             for x in 0..bw {
-                let mut sx = ((x as i32 + shear) * self.src_w as i32) / bw as i32;
+                let bx = (x as i32 + base_tear).rem_euclid(bw as i32) as usize;
+                let bidx = (row_off + bx) * 4;
+                let br = bpix[bidx] as f32;
+                let bg = bpix[bidx + 1] as f32;
+                let bb = bpix[bidx + 2] as f32;
+
+                let mut sx = ((x as i32 + ent_tear) * self.src_w as i32) / bw as i32;
                 sx = sx.rem_euclid(self.src_w as i32);
                 let sidx = (srow_off + sx as usize) * 4;
                 let sr = self.src_rgba[sidx] as f32;
@@ -102,15 +118,10 @@ impl BleedOverlay {
                         ^ (y as u32).wrapping_mul(19349663)
                         ^ frame_seed.wrapping_mul(83492791),
                 );
-                let grain = (((p_hash & 0xFF) as f32 / 255.0) - 0.5) * 95.0 * env;
-                let snow = if snow_band && (p_hash & 3) == 0 { 165.0 * env } else { 0.0 };
+                let grain = (((p_hash & 0xFF) as f32 / 255.0) - 0.5) * 65.0 * env;
+                let snow = if snow_band && (p_hash & 3) == 0 { 130.0 * env } else { 0.0 };
 
                 let didx = (row_off + x) * 4;
-                let br = out[didx] as f32;
-                let bg = out[didx + 1] as f32;
-                let bb = out[didx + 2] as f32;
-
-                // Co-channel RF mix: ghost image cuts darkly through bright areas & burns through dark areas
                 let mix_a = sa.clamp(0.0, 0.94);
                 let r = br * (1.0 - mix_a) + sr * mix_a + grain + snow;
                 let g = bg * (1.0 - mix_a) + sg * mix_a + grain + snow;
