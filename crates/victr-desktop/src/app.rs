@@ -1204,6 +1204,8 @@ impl CrtApp {
         self.video_frame_no = 0;
         self.current_channel = None;
         self.guide.active = false;
+        self.settings_open = false;
+        self.welcome_open = false;
         let _ = self.splash.skip();
         self.startup_dest_pending = false;
 
@@ -12374,7 +12376,11 @@ impl CrtApp {
             remote_consumed = true;
         }
         // TV remote & 90s Cable Guide keyboard controls (only suppressed while typing in a TextEdit or CRT terminal)
-        if !remote_consumed && !ctx.text_edit_focused() && !self.save_preset_open {
+        if !remote_consumed
+            && (!terminal_running || self.guide.active)
+            && !ctx.text_edit_focused()
+            && !self.save_preset_open
+        {
             // Live `/` search typing inside the 90s Cable Guide (Grid or Episode/Game Picker)
             if self.guide.active && self.guide.search_active {
                 remote_consumed = true;
