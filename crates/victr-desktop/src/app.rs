@@ -1650,7 +1650,7 @@ impl CrtApp {
                     ui.label(RichText::new(&self.video_out_status).small().weak());
                 }
                 ui.label(
-                    RichText::new("OBS / RPi TV Out: stream to udp://<pi-ip>:1234?pkt_size=1316 → receive with udp://@:1234 (omxplayer / mpv / VLC / OBS)")
+                    RichText::new("Low-latency mpv: mpv --profile=low-latency --cache=no --hwdec=no --vd-lavc-threads=1 --audio-buffer=0.05 --demuxer-lavf-probesize=32768 --demuxer-lavf-analyzeduration=0.05 udp://@:1234")
                         .small()
                         .monospace()
                         .weak(),

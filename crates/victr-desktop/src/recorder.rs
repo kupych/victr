@@ -318,11 +318,12 @@ impl VideoOutKind {
                 };
                 // Real CRT 640x480 mode uses Main@3.1 H.264 with `veryfast` (~6 Mbps) so even an
                 // original Raspberry Pi 1 (VideoCore IV hardware decoder) decodes 480p cleanly
-                // without macroblocking on RF snow / VHS grain!
+                // without macroblocking on RF snow / VHS grain, while a tight VBV buffer +
+                // slice-threaded zerolatency settings keep end-to-end UDP lag minimal.
                 let (preset, bv, maxrate, bufsize) = if stage.is_real_crt() {
-                    ("veryfast", "6000k", "7500k", "3000k")
+                    ("veryfast", "6000k", "7500k", "600k")
                 } else {
-                    ("ultrafast", "8000k", "10000k", "4000k")
+                    ("ultrafast", "8000k", "10000k", "1000k")
                 };
                 let mut args = vec![
                     "-map".into(),
@@ -357,8 +358,39 @@ impl VideoOutKind {
                     bufsize.into(),
                     "-g".into(),
                     "30".into(),
+                    "-keyint_min".into(),
+                    "30".into(),
+                    "-sc_threshold".into(),
+                    "0".into(),
+                    "-x264-params".into(),
+                    "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0".into(),
                     "-pix_fmt".into(),
                     "yuv420p".into(),
+                    "-flush_packets".into(),
+                    "1".into(),
+                    "-muxdelay".into(),
+                    "0".into(),
+                    "-muxpreload".into(),
+                    "0".into(),
+                    "-max_interleave_delta".into(),
+                    "1000".into(),
+                ]);
+                if fmt == "mpegts" {
+                    // Positive TS offset prevents AAC's -1024 sample priming frame from wrapping
+                    // 33-bit unsigned MPEG-TS PTS (95443.7s -> 0s), which otherwise forces mpv to
+                    // reset playback on connect. Frequent PAT/PMT + PCR lets receivers lock fast.
+                    args.extend([
+                        "-output_ts_offset".into(),
+                        "0.05".into(),
+                        "-mpegts_flags".into(),
+                        "+resend_headers".into(),
+                        "-pcr_period".into(),
+                        "20".into(),
+                        "-pat_period".into(),
+                        "0.1".into(),
+                    ]);
+                }
+                args.extend([
                     "-f".into(),
                     fmt.into(),
                     url.trim().to_string(),
@@ -415,6 +447,13 @@ fn make_inheritable_audio_pipe() -> Option<(std::ffi::c_int, std::fs::File)> {
             close(fds[1]);
         }
         return None;
+    }
+    // Shrink Linux pipe buffer to 4096 B (~21 ms at 48 kHz stereo s16) so the OS pipe
+    // can never accumulate a 64 KiB (~341 ms) audio backlog ahead of FFmpeg's s16le reader.
+    #[cfg(target_os = "linux")]
+    {
+        const F_SETPIPE_SZ: c_int = 1031;
+        unsafe { fcntl(fds[1], F_SETPIPE_SZ, 4096 as c_int) };
     }
     let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
     Some((fds[0], writer))
@@ -480,6 +519,14 @@ impl LiveVideoOut {
         cmd.args([
             "-loglevel",
             "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -493,6 +540,16 @@ impl LiveVideoOut {
         ]);
         if let Some((rd_fd, _)) = &aud_pipe {
             cmd.args([
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-avioflags",
+                "direct",
                 "-f",
                 "s16le",
                 "-ar",
@@ -529,7 +586,8 @@ impl LiveVideoOut {
         let mut child = child_res.map_err(|e| format!("Couldn't start ffmpeg video output: {e}"))?;
 
         let audio_join = if let (Some(mut aw), Some(tap)) = (aud_writer, stream_tap.as_ref()) {
-            let (atx, arx) = sync_channel::<Vec<u8>>(64);
+            // Keep at most ~42 ms (8 x 5.33 ms blocks) queued so audio never builds stale lag.
+            let (atx, arx) = sync_channel::<Vec<u8>>(8);
             *tap.lock().unwrap() = Some(atx);
             Some(std::thread::spawn(move || {
                 while let Ok(chunk) = arx.recv() {
@@ -545,7 +603,8 @@ impl LiveVideoOut {
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
         let last_error = Arc::new(Mutex::new(String::new()));
         let err_bg = last_error.clone();
-        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(4);
+        // Single-frame in-flight channel keeps video queue latency <= 1 frame (16.7 ms @ 60 fps).
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(1);
         let join = std::thread::spawn(move || {
             while let Ok(frame) = rx.recv() {
                 if stdin.write_all(&frame).is_err() {
@@ -600,7 +659,7 @@ impl LiveVideoOut {
         if target_total <= self.frames_sent {
             return;
         }
-        let repeats = (target_total - self.frames_sent).min(4);
+        let repeats = (target_total - self.frames_sent).min(2);
         if let Some(ref tx) = self.tx {
             for _ in 0..repeats {
                 if tx.try_send(rgba.clone()).is_ok() {
@@ -1285,13 +1344,19 @@ mod tests {
         let rtmp = VideoOutKind::NetworkStream("rtmp://localhost/live/victr".into());
         let rargs = rtmp.ffmpeg_output_args();
         assert!(rargs.contains(&"flv".to_string()));
+        assert!(!rargs.contains(&"-mpegts_flags".to_string()));
 
-        // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + optional AAC audio.
+        // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + low-latency MPEG-TS + optional AAC audio.
         let pi_args = udp.ffmpeg_output_args_for(CaptureStage::AnalogSignal, true);
         assert!(pi_args.contains(&"6000k".to_string()));
+        assert!(pi_args.contains(&"600k".to_string()));
         assert!(pi_args.contains(&"veryfast".to_string()));
         assert!(pi_args.contains(&"aac".to_string()));
         assert!(pi_args.contains(&"main".to_string()));
+        assert!(pi_args.contains(&"-flush_packets".to_string()));
+        assert!(pi_args.contains(&"-muxdelay".to_string()));
+        assert!(pi_args.contains(&"-output_ts_offset".to_string()));
+        assert!(pi_args.contains(&"+resend_headers".to_string()));
         assert_eq!(CaptureStage::AnalogSignal.capture_dims(1920, 1080, 1080), (640, 480));
         assert_eq!(CaptureStage::CleanBroadcast.capture_dims(1920, 1080, 1080), (640, 480));
 
