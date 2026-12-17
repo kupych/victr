@@ -357,6 +357,49 @@ pub fn compute_live_capture_dims(raw_w: u32, raw_h: u32, max_h: u32) -> (u32, u3
     }
 }
 
+/// Which pipeline stage live capture / streaming taps:
+/// - `FullCrt`: full CRT tube + scanlines + shadow mask + bezel (for OBS / recording / flatscreens).
+/// - `AnalogSignal`: post-tuner/demodulator `640×480` 4:3 signal — keeps RF snow, VHS tracking,
+///   interference, ghosting, sync jitter, vertical roll, and TV OSD, while bypassing the CRT tube
+///   shader so a real CRT provides real scanlines, curvature, and glass.
+/// - `CleanBroadcast`: pre-RF `640×480` 4:3 broadcast source + station bug + TV OSD (bypasses both
+///   RF noise and CRT tube shader).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CaptureStage {
+    #[default]
+    FullCrt,
+    AnalogSignal,
+    CleanBroadcast,
+}
+
+impl CaptureStage {
+    pub const ALL: [CaptureStage; 3] = [
+        CaptureStage::FullCrt,
+        CaptureStage::AnalogSignal,
+        CaptureStage::CleanBroadcast,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureStage::FullCrt => "Full CRT (shader + bezel)",
+            CaptureStage::AnalogSignal => "Real CRT: RF/VHS Signal (no tube)",
+            CaptureStage::CleanBroadcast => "Real CRT: Clean 4:3 (bypass all)",
+        }
+    }
+
+    pub fn is_real_crt(self) -> bool {
+        !matches!(self, CaptureStage::FullCrt)
+    }
+
+    pub fn capture_dims(self, crt_w: u32, crt_h: u32, max_h: u32) -> (u32, u32) {
+        if self.is_real_crt() {
+            (640, 480)
+        } else {
+            compute_live_capture_dims(crt_w, crt_h, max_h)
+        }
+    }
+}
+
 pub struct Gpu {
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
@@ -383,6 +426,10 @@ pub struct Gpu {
     p_present_format: wgpu::TextureFormat,
     #[allow(dead_code)]
     p_present_sdr_rgba8: wgpu::RenderPipeline,
+    #[allow(dead_code)]
+    p_clean_tv_out: wgpu::RenderPipeline,
+    #[allow(dead_code)]
+    p_real_crt_signal: wgpu::RenderPipeline,
 
     dummy_view: wgpu::TextureView,
     lines_tex: wgpu::Texture,
@@ -911,6 +958,20 @@ impl Gpu {
             "fs_present",
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let p_clean_tv_out = make_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "fs_clean_tv_out",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let p_real_crt_signal = make_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            "fs_real_crt_signal",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
 
         let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy_1x1"),
@@ -994,6 +1055,8 @@ impl Gpu {
             p_present,
             p_present_format,
             p_present_sdr_rgba8,
+            p_clean_tv_out,
+            p_real_crt_signal,
             dummy_view,
             lines_tex,
             osd_tex,
@@ -1946,10 +2009,11 @@ impl Gpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         max_h: u32,
+        stage: CaptureStage,
     ) -> Option<(u32, u32, Vec<u8>)> {
         use std::sync::atomic::Ordering;
 
-        let (w, h) = compute_live_capture_dims(self.crt_window_px[0], self.crt_window_px[1], max_h);
+        let (w, h) = stage.capture_dims(self.crt_window_px[0], self.crt_window_px[1], max_h);
 
         // 1. Non-blocking poll to harvest any completed slot from the previous frame.
         let _ = device.poll(wgpu::PollType::Poll);
@@ -2020,10 +2084,22 @@ impl Gpu {
                 label: Some("crt_rec_async_encoder"),
             });
             self.sync_rec_slot_rect(queue, w, h);
-            let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
-            let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
             let target = self.rec_target.as_ref().unwrap();
-            self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+            match stage {
+                CaptureStage::FullCrt => {
+                    let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
+                    let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                    self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+                }
+                CaptureStage::AnalogSignal => {
+                    let bg = self.make_tex_bg(device, &self.drive.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                    self.run_pass(&mut encoder, &target.view, &self.p_real_crt_signal, &bg, 6);
+                }
+                CaptureStage::CleanBroadcast => {
+                    let bg = self.make_tex_bg(device, &self.img_view, &self.badge_view, &self.dummy_view, &self.dummy_view);
+                    self.run_pass(&mut encoder, &target.view, &self.p_clean_tv_out, &bg, 6);
+                }
+            }
             let slot = self.rec_async_slots[idx].as_mut().unwrap();
             encoder.copy_texture_to_buffer(
                 target._tex.as_image_copy(),

@@ -50,6 +50,7 @@ struct CliArgs {
     osc_port: Option<u16>,
     vcam_dev: Option<String>,
     stream_url: Option<String>,
+    stream_stage: victr_core::gpu::CaptureStage,
     preset: Option<usize>,
     zoom: Option<f32>,
     pattern: Option<usize>,
@@ -71,6 +72,7 @@ fn parse_args() -> CliArgs {
     let mut osc_port: Option<u16> = None;
     let mut vcam_dev: Option<String> = None;
     let mut stream_url: Option<String> = None;
+    let mut stream_stage = victr_core::gpu::CaptureStage::FullCrt;
     let mut preset: Option<usize> = None;
     let mut zoom: Option<f32> = None;
     let mut pattern: Option<usize> = None;
@@ -116,6 +118,10 @@ fn parse_args() -> CliArgs {
         } else if args[i] == "--stream" && i + 1 < args.len() {
             stream_url = Some(args[i + 1].clone());
             i += 1;
+        } else if args[i] == "--stream-signal" {
+            stream_stage = victr_core::gpu::CaptureStage::AnalogSignal;
+        } else if args[i] == "--stream-clean" {
+            stream_stage = victr_core::gpu::CaptureStage::CleanBroadcast;
         } else if args[i] == "--preset" && i + 1 < args.len() {
             preset = args[i + 1].parse().ok();
             i += 1;
@@ -156,6 +162,7 @@ fn parse_args() -> CliArgs {
         osc_port,
         vcam_dev,
         stream_url,
+        stream_stage,
         preset,
         zoom,
         pattern,
@@ -298,6 +305,7 @@ impl Runtime {
         if let Some(ref script_p) = cli.live_script {
             app.load_director_script(script_p);
         }
+        app.set_video_out_stage(cli.stream_stage);
         if let Some(ref dev) = cli.vcam_dev {
             app.start_video_out(crate::recorder::VideoOutKind::VirtualCam(dev.clone()));
         } else if let Some(ref url) = cli.stream_url {
@@ -607,9 +615,14 @@ impl Runtime {
             self.egui_renderer.free_texture(&id);
         }
 
-        // 3b. Clean CRT-only live video recording capture (UI-free, double-buffered non-blocking 1080p cap)
+        // 3b. Clean live video recording / Real CRT / OBS stream capture (UI-free, double-buffered non-blocking)
         if out.record_frame {
-            if let Some((w, h, rgba)) = self.gpu.capture_crt_rgba8_async(&self.device, &self.queue, 1080) {
+            if let Some((w, h, rgba)) = self.gpu.capture_crt_rgba8_async(
+                &self.device,
+                &self.queue,
+                1080,
+                out.capture_stage,
+            ) {
                 self.app.push_recorded_frame(w, h, rgba);
             }
         } else if !out.recording_active {

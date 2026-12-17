@@ -7,6 +7,7 @@ pub use victr_core::audio_dsp::*;
 use std::io::{BufWriter, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ pub struct AudioEngine {
     pub ring: Arc<AudioRing>,
     pub status: Arc<Mutex<String>>,
     pub rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+    pub stream_tap: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 }
@@ -31,18 +33,20 @@ impl AudioEngine {
         let ring = AudioRing::new();
         let status = Arc::new(Mutex::new("Looking for a sound output…".to_string()));
         let rec_tap = Arc::new(Mutex::new(None));
+        let stream_tap = Arc::new(Mutex::new(None));
         let sink_state = Arc::new(AtomicU8::new(SINK_PROBING));
         let stop = Arc::new(AtomicBool::new(false));
-        let (p2, r2, s2, t2, ss2, st2) = (
+        let (p2, r2, s2, t2, lt2, ss2, st2) = (
             params.clone(),
             ring.clone(),
             status.clone(),
             rec_tap.clone(),
+            stream_tap.clone(),
             sink_state.clone(),
             stop.clone(),
         );
-        std::thread::spawn(move || run_output(p2, r2, s2, t2, ss2, st2));
-        AudioEngine { params, ring, status, rec_tap, sink_state, stop }
+        std::thread::spawn(move || run_output(p2, r2, s2, t2, lt2, ss2, st2));
+        AudioEngine { params, ring, status, rec_tap, stream_tap, sink_state, stop }
     }
 
     pub fn set_rec_tap(&self, file: std::fs::File) {
@@ -78,15 +82,16 @@ impl AudioEngine {
         }
         self.sink_state.store(SINK_PROBING, Ordering::SeqCst);
         *self.status.lock().unwrap() = "Looking for a sound output…".to_string();
-        let (p2, r2, s2, t2, ss2, st2) = (
+        let (p2, r2, s2, t2, lt2, ss2, st2) = (
             self.params.clone(),
             self.ring.clone(),
             self.status.clone(),
             self.rec_tap.clone(),
+            self.stream_tap.clone(),
             self.sink_state.clone(),
             self.stop.clone(),
         );
-        std::thread::spawn(move || run_output(p2, r2, s2, t2, ss2, st2));
+        std::thread::spawn(move || run_output(p2, r2, s2, t2, lt2, ss2, st2));
     }
 }
 
@@ -184,6 +189,7 @@ fn run_output(
     ring: Arc<AudioRing>,
     status: Arc<Mutex<String>>,
     rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+    stream_tap: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
     sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 ) {
@@ -233,6 +239,13 @@ fn run_output(
             if let Ok(mut tap_guard) = rec_tap.try_lock() {
                 if let Some(ref mut w) = *tap_guard {
                     let _ = w.write_all(&bytes);
+                }
+            }
+            if let Ok(mut st_guard) = stream_tap.try_lock() {
+                if let Some(ref tx) = *st_guard {
+                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(bytes.clone()) {
+                        *st_guard = None;
+                    }
                 }
             }
             if stdin.write_all(&bytes).is_err() {

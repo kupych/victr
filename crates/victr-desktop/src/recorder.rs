@@ -22,7 +22,7 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use victr_core::badge;
-use victr_core::gpu::{FrameInput, Gpu};
+use victr_core::gpu::{CaptureStage, FrameInput, Gpu};
 use victr_core::osd::TvOsd;
 use victr_core::settings::{self, Input, Pattern, Settings};
 use victr_core::sim::Sim;
@@ -295,7 +295,12 @@ impl VideoOutKind {
         }
     }
 
+    #[cfg(test)]
     pub fn ffmpeg_output_args(&self) -> Vec<String> {
+        self.ffmpeg_output_args_for(CaptureStage::FullCrt, false)
+    }
+
+    pub fn ffmpeg_output_args_for(&self, stage: CaptureStage, with_audio: bool) -> Vec<String> {
         match self {
             VideoOutKind::VirtualCam(dev) => vec![
                 "-vf".into(),
@@ -311,19 +316,44 @@ impl VideoOutKind {
                 } else {
                     "mpegts"
                 };
-                vec![
+                // Real CRT 640x480 mode uses Main@3.1 H.264 (~4.5 Mbps) so even an original
+                // Raspberry Pi 1 (VideoCore IV hardware decoder) decodes 480p + RF snow smoothly!
+                let (bv, maxrate, bufsize) = if stage.is_real_crt() {
+                    ("4500k", "5500k", "2500k")
+                } else {
+                    ("8000k", "10000k", "4000k")
+                };
+                let mut args = vec![
+                    "-map".into(),
+                    "0:v:0".into(),
+                ];
+                if with_audio {
+                    args.extend([
+                        "-map".into(),
+                        "1:a:0".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        "-b:a".into(),
+                        "128k".into(),
+                    ]);
+                }
+                args.extend([
                     "-c:v".into(),
                     "libx264".into(),
+                    "-profile:v".into(),
+                    "main".into(),
+                    "-level".into(),
+                    "3.1".into(),
                     "-preset".into(),
                     "ultrafast".into(),
                     "-tune".into(),
                     "zerolatency".into(),
                     "-b:v".into(),
-                    "8000k".into(),
+                    bv.into(),
                     "-maxrate".into(),
-                    "10000k".into(),
+                    maxrate.into(),
                     "-bufsize".into(),
-                    "4000k".into(),
+                    bufsize.into(),
                     "-g".into(),
                     "30".into(),
                     "-pix_fmt".into(),
@@ -331,7 +361,8 @@ impl VideoOutKind {
                     "-f".into(),
                     fmt.into(),
                     url.trim().to_string(),
-                ]
+                ]);
+                args
             }
         }
     }
@@ -360,20 +391,71 @@ pub fn list_v4l2_outputs() -> Vec<(String, String)> {
     found.into_iter().map(|(_, dev, lbl)| (dev, lbl)).collect()
 }
 
+#[cfg(unix)]
+fn make_inheritable_audio_pipe() -> Option<(std::ffi::c_int, std::fs::File)> {
+    use std::ffi::c_int;
+    use std::os::unix::io::FromRawFd;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    unsafe extern "C" {
+        fn pipe(fds: *mut c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+    let mut fds = [0 as c_int; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // Keep read end inheritable by ffmpeg (`-i pipe:{rd}`), but mark write end close-on-exec
+    // so ffmpeg closes cleanly when the parent finishes writing audio.
+    if unsafe { fcntl(fds[1], F_SETFD, FD_CLOEXEC) } != 0 {
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        return None;
+    }
+    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    Some((fds[0], writer))
+}
+
 pub struct LiveVideoOut {
     pub kind: VideoOutKind,
+    pub stage: CaptureStage,
+    pub has_audio: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
     pub started_at: Instant,
     pub frames_sent: u64,
     pub last_error: Arc<Mutex<String>>,
+    stream_tap: Option<Arc<Mutex<Option<SyncSender<Vec<u8>>>>>>,
     tx: Option<SyncSender<Arc<Vec<u8>>>>,
     join: Option<std::thread::JoinHandle<()>>,
+    audio_join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LiveVideoOut {
-    pub fn start(kind: VideoOutKind, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+    pub fn start(
+        kind: VideoOutKind,
+        stage: CaptureStage,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio: Option<&AudioEngine>,
+    ) -> Result<Self, String> {
+        let tap_arc = audio.map(|a| a.stream_tap.clone());
+        Self::start_with_tap(kind, stage, width, height, fps, tap_arc)
+    }
+
+    fn start_with_tap(
+        kind: VideoOutKind,
+        stage: CaptureStage,
+        width: u32,
+        height: u32,
+        fps: u32,
+        stream_tap: Option<Arc<Mutex<Option<SyncSender<Vec<u8>>>>>>,
+    ) -> Result<Self, String> {
         let w = (width & !1).max(4);
         let h = (height & !1).max(4);
         let fps = fps.clamp(15, 60);
@@ -386,10 +468,19 @@ impl LiveVideoOut {
             }
         }
 
+        let want_audio = matches!(kind, VideoOutKind::NetworkStream(_)) && stream_tap.is_some();
+        #[cfg(unix)]
+        let aud_pipe = if want_audio { make_inheritable_audio_pipe() } else { None };
+        #[cfg(not(unix))]
+        let aud_pipe: Option<(i32, std::fs::File)> = None;
+        let has_audio = aud_pipe.is_some();
+
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
             "-loglevel",
             "error",
+            "-thread_queue_size",
+            "64",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -401,15 +492,58 @@ impl LiveVideoOut {
             "-i",
             "pipe:0",
         ]);
-        for a in kind.ffmpeg_output_args() {
+        if let Some((rd_fd, _)) = &aud_pipe {
+            cmd.args([
+                "-thread_queue_size",
+                "512",
+                "-f",
+                "s16le",
+                "-ar",
+                &AUDIO_RATE.to_string(),
+                "-ac",
+                "2",
+                "-i",
+                &format!("pipe:{rd_fd}"),
+            ]);
+        }
+        for a in kind.ffmpeg_output_args_for(stage, has_audio) {
             cmd.arg(a);
         }
-        let mut child = cmd
+        let child_res = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Couldn't start ffmpeg video output: {e}"))?;
+            .spawn();
+
+        // Always close the parent's copy of the audio read fd after spawn (or on error).
+        #[cfg(unix)]
+        let aud_writer = if let Some((rd_fd, writer)) = aud_pipe {
+            unsafe extern "C" {
+                fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            unsafe { close(rd_fd) };
+            Some(writer)
+        } else {
+            None
+        };
+        #[cfg(not(unix))]
+        let aud_writer: Option<std::fs::File> = None;
+
+        let mut child = child_res.map_err(|e| format!("Couldn't start ffmpeg video output: {e}"))?;
+
+        let audio_join = if let (Some(mut aw), Some(tap)) = (aud_writer, stream_tap.as_ref()) {
+            let (atx, arx) = sync_channel::<Vec<u8>>(64);
+            *tap.lock().unwrap() = Some(atx);
+            Some(std::thread::spawn(move || {
+                while let Ok(chunk) = arx.recv() {
+                    if aw.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
         let last_error = Arc::new(Mutex::new(String::new()));
@@ -433,14 +567,18 @@ impl LiveVideoOut {
 
         Ok(Self {
             kind,
+            stage,
+            has_audio,
             width: w,
             height: h,
             fps,
             started_at: Instant::now(),
             frames_sent: 0,
             last_error,
+            stream_tap,
             tx: Some(tx),
             join: Some(join),
+            audio_join,
         })
     }
 
@@ -450,9 +588,10 @@ impl LiveVideoOut {
     }
 
     pub fn push_frame(&mut self, w: u32, h: u32, rgba: Arc<Vec<u8>>) {
-        // If the window/CRT resized, seamlessly restart the ffmpeg output pipe at the new size!
+        // If the window/CRT resized (FullCrt mode), seamlessly restart the ffmpeg pipe at the new size!
         if w != self.width || h != self.height {
-            if let Ok(restarted) = Self::start(self.kind.clone(), w, h, self.fps) {
+            let tap = self.stream_tap.clone();
+            if let Ok(restarted) = Self::start_with_tap(self.kind.clone(), self.stage, w, h, self.fps, tap) {
                 let prev_frames = self.frames_sent;
                 *self = restarted;
                 self.frames_sent = prev_frames;
@@ -460,12 +599,18 @@ impl LiveVideoOut {
                 return;
             }
         }
-        if !self.needs_frame_now() {
+        let target_total = ((self.started_at.elapsed().as_secs_f64() * self.fps as f64).round() as u64).max(1);
+        if target_total <= self.frames_sent {
             return;
         }
+        let repeats = (target_total - self.frames_sent).min(4);
         if let Some(ref tx) = self.tx {
-            if tx.try_send(rgba).is_ok() {
-                self.frames_sent += 1;
+            for _ in 0..repeats {
+                if tx.try_send(rgba.clone()).is_ok() {
+                    self.frames_sent += 1;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -477,9 +622,15 @@ impl LiveVideoOut {
 
 impl Drop for LiveVideoOut {
     fn drop(&mut self) {
+        if let Some(ref tap) = self.stream_tap {
+            tap.lock().unwrap().take();
+        }
         self.tx.take();
         if let Some(j) = self.join.take() {
             let _ = j.join();
+        }
+        if let Some(aj) = self.audio_join.take() {
+            let _ = aj.join();
         }
     }
 }
@@ -1138,7 +1289,63 @@ mod tests {
         let rargs = rtmp.ffmpeg_output_args();
         assert!(rargs.contains(&"flv".to_string()));
 
+        // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + optional AAC audio.
+        let pi_args = udp.ffmpeg_output_args_for(CaptureStage::AnalogSignal, true);
+        assert!(pi_args.contains(&"4500k".to_string()));
+        assert!(pi_args.contains(&"aac".to_string()));
+        assert!(pi_args.contains(&"main".to_string()));
+        assert_eq!(CaptureStage::AnalogSignal.capture_dims(1920, 1080, 1080), (640, 480));
+        assert_eq!(CaptureStage::CleanBroadcast.capture_dims(1920, 1080, 1080), (640, 480));
+
         // V4L2 discovery must succeed cleanly without panicking
         let _ = list_v4l2_outputs();
+    }
+
+    #[test]
+    fn headless_real_crt_signal_and_clean_stages_render_640x480() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .ok() else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("victr_test_real_crt"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            memory_hints: Default::default(),
+            experimental_features: Default::default(),
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let mut gpu = Gpu::new_headless(&device, &queue, &adapter, 640, 480);
+        let mut sim = Sim::new();
+        let mut s = settings::preset(0);
+        s.pattern = Pattern::ColorBars;
+        sim.advance(1.0 / 60.0);
+        let fi = sim.field(&s, [0.0, 0.0, 1.0], 1.0 / 60.0);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        gpu.render_crt(&device, &queue, &mut enc, &fi, [0.0, 0.0, 640.0, 480.0]);
+        queue.submit(std::iter::once(enc.finish()));
+
+        for stage in [CaptureStage::AnalogSignal, CaptureStage::CleanBroadcast] {
+            gpu.reset_async_capture();
+            let _ = gpu.capture_crt_rgba8_async(&device, &queue, 1080, stage);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let (w, h, rgba) = gpu
+                .capture_crt_rgba8_async(&device, &queue, 1080, stage)
+                .expect("async capture should yield completed 640x480 frame");
+            assert_eq!((w, h), (640, 480));
+            assert_eq!(rgba.len(), 640 * 480 * 4);
+            // Color bars must produce bright non-black pixels in the center row.
+            let mid = (240 * 640 + 320) * 4;
+            let luma = rgba[mid] as u32 + rgba[mid + 1] as u32 + rgba[mid + 2] as u32;
+            assert!(luma > 30, "stage {stage:?} center pixel unexpectedly black: {:?}", &rgba[mid..mid + 4]);
+        }
     }
 }

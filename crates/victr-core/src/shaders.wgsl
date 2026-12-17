@@ -1881,3 +1881,53 @@ fn fs_present(in: VsOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(col, out_a);
 }
+
+// ---------------------------------------------------------------- 11. REAL CRT OUTPUTS (Bypass Tube)
+// Clean 4:3 broadcast source + station bug + green TV OSD (no RF noise, no scanlines/mask/bezel).
+// t0 = img_view, t1 = badge_view, t_osd = OSD overlay.
+@fragment
+fn fs_clean_tv_out(in: VsOut) -> @location(0) vec4<f32> {
+    let sz = max(U.crt_rect.zw, vec2<f32>(1.0));
+    let uv = clamp(in.pos.xy / sz, vec2<f32>(0.0), vec2<f32>(1.0));
+    let pat = U.u0.y;
+    var c: vec3<f32>;
+    if pat == 0u { c = pat_bars(uv); }
+    else if pat == 1u { c = pat_crosshatch(uv, sz); }
+    else if pat == 2u { c = pat_chart(uv); }
+    else if pat == 3u { c = pat_demo(uv, sz, U.p0.x); }
+    else if pat == 4u { c = pat_motion(uv, U.p0.x); }
+    else if pat == 5u { c = pat_ramp(uv); }
+    else if pat == 6u { c = U.flat_reset.rgb; }
+    else { c = pat_image(uv); }
+    if U.glass2.w > 0.5 {
+        let bug = textureSampleLevel(t1, s_linear, uv, 0.0);
+        c = c * (1.0 - bug.a) + bug.rgb;
+    }
+    if U.scan2.w > 0.5 {
+        let ov = textureSampleLevel(t_osd, s_linear, uv, 0.0);
+        c = mix(c, ov.rgb, ov.a);
+    }
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// Post-tuner / pre-tube analog signal output for feeding a real CRT over composite/RF:
+// preserves ALL RF snow, VHS tracking & shuttle bars, ghosting, interference, sync jitter,
+// vertical hold roll, NTSC composite artifacts, and green TV OSD — while stripping fake
+// scanlines, shadow mask, screen curvature, bezel, and phosphor glass bloom!
+// t0 = drive (SW x NL), t_lines = line jitter table, t_osd = OSD overlay.
+@fragment
+fn fs_real_crt_signal(in: VsOut) -> @location(0) vec4<f32> {
+    let sz = max(U.crt_rect.zw, vec2<f32>(1.0));
+    let uv = clamp(in.pos.xy / sz, vec2<f32>(0.0), vec2<f32>(1.0));
+    let s0 = mix(ACT0, ACT1, uv.x);
+    let lf = mix(VACT0, VACT0 + VLINES, uv.y) + U.geom1.y;
+    let k = gl_mod(lf, NL);
+    let ki = clamp(i32(floor(k)), 0, NL_I - 1);
+    let hoff = textureLoad(t_lines, vec2<i32>(ki, 0), 0).x;
+    var c = textureSampleLevel(t0, s_repeat_x, vec2<f32>((s0 + hoff) / SW, (k + 0.5) / NL), 0.0).rgb;
+    if U.scan2.w > 0.5 {
+        let ov = textureSampleLevel(t_osd, s_linear, uv, 0.0);
+        c = mix(c, ov.rgb, ov.a);
+    }
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}

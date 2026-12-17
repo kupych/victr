@@ -42,6 +42,7 @@ pub struct FrameOutput {
     pub take_screenshot: Option<PathBuf>,
     pub record_frame: bool,
     pub recording_active: bool,
+    pub capture_stage: victr_core::gpu::CaptureStage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -575,6 +576,7 @@ pub struct CrtApp {
     recorder: Option<crate::recorder::LiveRecorder>,
     rec_status: String,
     video_out: Option<crate::recorder::LiveVideoOut>,
+    video_out_stage: victr_core::gpu::CaptureStage,
     vcam_devices: Vec<(String, String)>,
     vcam_dev_input: String,
     stream_out_url: String,
@@ -1076,6 +1078,7 @@ impl CrtApp {
             recorder: None,
             rec_status: String::new(),
             video_out: None,
+            video_out_stage: victr_core::gpu::CaptureStage::FullCrt,
             vcam_devices: crate::recorder::list_v4l2_outputs(),
             vcam_dev_input: "/dev/video10".into(),
             stream_out_url: "udp://127.0.0.1:1234?pkt_size=1316".into(),
@@ -1389,21 +1392,33 @@ impl CrtApp {
         }
     }
 
+    pub fn set_video_out_stage(&mut self, stage: victr_core::gpu::CaptureStage) {
+        self.video_out_stage = stage;
+    }
+
     pub fn start_video_out(&mut self, kind: crate::recorder::VideoOutKind) {
         self.video_out = None;
-        let (w, h) = victr_core::gpu::compute_live_capture_dims(
+        let stage = self.video_out_stage;
+        let (w, h) = stage.capture_dims(
             self.hdr_status.crt_window_px[0].max(640),
             self.hdr_status.crt_window_px[1].max(480),
             1080,
         );
         let fps = self.scan_clock.monitor_hz.unwrap_or(60.0).round().clamp(30.0, 60.0) as u32;
         let lbl = kind.label();
-        match crate::recorder::LiveVideoOut::start(kind, w, h, fps) {
+        match crate::recorder::LiveVideoOut::start(kind, stage, w, h, fps, self.audio.as_ref()) {
             Ok(out) => {
-                if self.s.rolling_scan {
+                if self.s.rolling_scan && !stage.is_real_crt() {
                     self.reset_trails = true;
                 }
-                self.video_out_status = format!("Live out active -> {lbl} ({}x{} @ {}fps)", out.width, out.height, out.fps);
+                let aud = if out.has_audio { " + audio" } else { "" };
+                self.video_out_status = format!(
+                    "Live out active -> {lbl} ({}x{} @ {}fps{aud}, {})",
+                    out.width,
+                    out.height,
+                    out.fps,
+                    out.stage.label()
+                );
                 self.video_out = Some(out);
                 self.osd.show_action("VIDEO OUT LIVE");
             }
@@ -1484,8 +1499,29 @@ impl CrtApp {
 
                 ui.add_space(4.0);
                 ui.separator();
-                // Live Video Output: OBS Virtual Camera (v4l2loopback) & Low-Latency OBS Network Stream
-                ui.label(RichText::new("Live Video Output (OBS / Virtual Camera)").strong().small());
+                // Live Video Output: OBS Virtual Camera (v4l2loopback), OBS Stream & Real CRT TV Out
+                ui.label(RichText::new("Live Video Output (OBS / Virtual Camera / Real CRT)").strong().small());
+                let prev_stage = self.video_out_stage;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Output Mode:").small());
+                    egui::ComboBox::from_id_salt("video_out_stage_combo")
+                        .selected_text(self.video_out_stage.label())
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for st in victr_core::gpu::CaptureStage::ALL {
+                                ui.selectable_value(&mut self.video_out_stage, st, st.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "Full CRT: full tube + scanlines for OBS. Real CRT RF/VHS Signal: 640×480 with RF snow, tracking, interference, sync jitter & TV OSD, bypassing scanlines/mask/bezel. Real CRT Clean: pure 640×480 + TV OSD.",
+                        );
+                });
+                if self.video_out_stage != prev_stage {
+                    if let Some(kind) = self.video_out.as_ref().map(|v| v.kind.clone()) {
+                        self.start_video_out(kind);
+                    }
+                }
                 let active_vcam = self
                     .video_out
                     .as_ref()
@@ -1554,9 +1590,10 @@ impl CrtApp {
                     if !err.is_empty() {
                         ui.label(RichText::new(format!("Output error: {err}")).small().color(Color32::from_rgb(248, 122, 108)));
                     } else {
+                        let aud = if vout.has_audio { " + audio" } else { "" };
                         ui.label(
                             RichText::new(format!(
-                                "● LIVE {} · {}x{} · {} frames",
+                                "● LIVE {} · {}x{}{aud} · {} frames",
                                 vout.kind.label(),
                                 vout.width,
                                 vout.height,
@@ -1571,7 +1608,7 @@ impl CrtApp {
                     ui.label(RichText::new(&self.video_out_status).small().weak());
                 }
                 ui.label(
-                    RichText::new("OBS Media Source (zero setup): uncheck Local File → udp://127.0.0.1:1234?fifo_size=500000&overrun_nonfatal=1")
+                    RichText::new("OBS / RPi TV Out: stream to udp://<pi-ip>:1234?pkt_size=1316 → receive with udp://@:1234 (omxplayer / mpv / VLC / OBS)")
                         .small()
                         .monospace()
                         .weak(),
@@ -14433,6 +14470,13 @@ impl CrtApp {
             record_frame: self.recorder.as_ref().is_some_and(|r| r.needs_frame_now())
                 || self.video_out.as_ref().is_some_and(|v| v.needs_frame_now()),
             recording_active: self.recorder.is_some() || self.video_out.is_some(),
+            capture_stage: if self.recorder.is_some() {
+                victr_core::gpu::CaptureStage::FullCrt
+            } else {
+                self.video_out
+                    .as_ref()
+                    .map_or(victr_core::gpu::CaptureStage::FullCrt, |v| v.stage)
+            },
         }
     }
 }
