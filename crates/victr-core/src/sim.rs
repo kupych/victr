@@ -850,6 +850,7 @@ impl Sim {
             emission,
             cutoff,
             imax,
+            anomaly_glow: s.anomaly_glow,
             mask: s.mask.id(),
             pitch: s.pitch_mm * mm,
             bm: s.black_matrix,

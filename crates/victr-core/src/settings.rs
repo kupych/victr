@@ -264,6 +264,7 @@ pub struct Settings {
     pub hum: f32,
     pub impulse: f32,
     pub extra_noise: f32,
+    pub anomaly_glow: f32,
 
     // ---- VCR
     pub vcr: bool,
@@ -379,6 +380,7 @@ impl Default for Settings {
             hum: 0.0,
             impulse: 0.0,
             extra_noise: 0.004,
+            anomaly_glow: 0.0,
 
             vcr: false,
             tape_speed: TapeSpeed::Sp,

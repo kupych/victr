@@ -677,7 +677,36 @@ fn fs_decode(in: VsOut) -> @location(0) vec4<f32> {
         let sn = sin(U.dec1.x);
         iq = vec2<f32>(cs * iq.x - sn * iq.y, sn * iq.x + cs * iq.y);
     }
-    let rgb = yiq2rgb(vec3<f32>(yv, iq.x, iq.y));
+    var rgb = yiq2rgb(vec3<f32>(yv, iq.x, iq.y));
+    // Color-keyed Red Anomaly Resonance (driven by `/victr/anomaly_glow` in U.imax.w; 0.0 for normal TV)
+    let anom = U.imax.w;
+    if anom > 0.001 {
+        let dom_r = rgb.r - max(rgb.g, rgb.b);
+        let redness = smoothstep(0.16, 0.50, dom_r);
+        if redness > 0.001 {
+            let t = U.p0.x;
+            let cluster = floor(l / 7.0) * 13.0 + floor(n / 48.0) * 31.0;
+            let h1 = fract(sin(cluster * 12.9898 + floor(t * 17.0) * 78.233) * 43758.5453);
+            let h2 = fract(sin(cluster * 39.346 + floor(t * 7.0) * 11.135) * 24634.6345);
+            let surge = select(0.0, 0.95, h1 > 0.84) + select(0.0, 0.45, h2 > 0.62);
+            let pulse = 0.5 + 0.5 * sin(t * 11.0 + l * 0.17 + cluster);
+            // Subtle horizontal micro-twitch exclusively on crimson corruption veins
+            let twitch = sin(l * 0.85 + t * 53.0) * redness * anom * (1.2 + surge * 2.2);
+            if inp == 3 && abs(twitch) > 0.15 {
+                let vt = textureLoad(t0, vec2<i32>(wrap_i(i32(n + twitch), SW_I), li), 0);
+                let yt = (vt.x - 0.075) / 0.925;
+                let iqt = vec2<f32>(vt.y, vt.z) / 0.925 * U.dec0.w * (1.0 - U.dec1.z);
+                let rgbt = yiq2rgb(vec3<f32>(yt, iqt.x, iqt.y));
+                let rt_red = smoothstep(0.12, 0.45, rgbt.r - max(rgbt.g, rgbt.b));
+                rgb = mix(rgb, rgbt, rt_red * 0.85);
+            }
+            // Overdrive the Red electron gun -> genuine CRT spot bloom, crimson halation & phosphor trail
+            let boost = redness * anom * (0.45 + 0.55 * pulse + surge);
+            rgb.r *= 1.0 + boost * 1.45;
+            rgb.g += boost * surge * 0.18;
+            rgb.b += boost * surge * 0.12;
+        }
+    }
     let drive = rgb * U.dec0.y + vec3<f32>(U.dec0.z);
     return vec4<f32>(drive, 1.0);
 }

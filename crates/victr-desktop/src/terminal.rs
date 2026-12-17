@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 
 pub const TERM_COLS: usize = 96;
-pub const TERM_ROWS: usize = 28;
+pub const TERM_ROWS: usize = 35;
 pub const CELL_W: usize = 8;
 pub const CELL_H: usize = 16;
 pub const PAD_X: usize = 16;
-pub const PAD_Y: usize = 16;
-pub const FB_W: usize = TERM_COLS * CELL_W + PAD_X * 2; // 800
-pub const FB_H: usize = TERM_ROWS * CELL_H + PAD_Y * 2; // 480
+pub const PAD_Y: usize = 20;
+pub const FB_W: usize = TERM_COLS * CELL_W + PAD_X * 2; // 800 (exact 4:3)
+pub const FB_H: usize = TERM_ROWS * CELL_H + PAD_Y * 2; // 600 (exact 4:3)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TerminalPhosphor {
