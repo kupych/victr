@@ -582,6 +582,7 @@ pub enum DirectorAction {
     Chyron { artist: String, title: String, sub: String, duration: f32 },
     Bleed { source: String, duration: f32, strength: f32 },
     Ping(u8),
+    Tick(u8),
     Source(ShowSource),
     NesReset,
     NesPower,
@@ -738,6 +739,15 @@ pub fn dispatch_live_osc(
                 _ => 2,
             };
             return Some(DirectorAction::Ping(kind));
+        }
+        "tick" | "boop" | "pip" => {
+            let kind = match msg.args.first().and_then(|a| a.as_str()).unwrap_or("comms").to_ascii_lowercase().as_str() {
+                "comms" | "partner" | "mara" | "lloydm" | "chat" => 1,
+                "ids" | "alert" | "warn" | "error" => 3,
+                "barrowe" | "ghost" | "tty0" | "eerie" => 4,
+                _ => 2,
+            };
+            return Some(DirectorAction::Tick(kind));
         }
         "nes/pad" => {
             let names: Vec<String> = msg

@@ -429,6 +429,8 @@ pub struct CrtApp {
     bleed_overlay: Option<crate::bleed::BleedOverlay>,
     osc_ping_seq: u32,
     osc_ping_kind: u8,
+    osc_tick_seq: u32,
+    osc_tick_kind: u8,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
     video_frame_no: u64,
@@ -929,6 +931,8 @@ impl CrtApp {
             bleed_overlay: None,
             osc_ping_seq: 0,
             osc_ping_kind: 0,
+            osc_tick_seq: 0,
+            osc_tick_kind: 0,
             video_image: None,
             video_raw_composite: None,
             video_frame_no: 0,
@@ -1381,6 +1385,10 @@ impl CrtApp {
             DirectorAction::Ping(kind) => {
                 self.osc_ping_seq = self.osc_ping_seq.wrapping_add(1);
                 self.osc_ping_kind = kind;
+            }
+            DirectorAction::Tick(kind) => {
+                self.osc_tick_seq = self.osc_tick_seq.wrapping_add(1);
+                self.osc_tick_kind = kind;
             }
             DirectorAction::Source(src) => {
                 let base = self
@@ -8584,6 +8592,8 @@ impl CrtApp {
         p.bleed_hum = self.bleed_overlay.as_ref().map_or(0.0, |b| b.envelope());
         p.ping_seq = self.osc_ping_seq;
         p.ping_kind = self.osc_ping_kind;
+        p.tick_seq = self.osc_tick_seq;
+        p.tick_kind = self.osc_tick_kind;
         p.test_tone = s.test_tone
             && s.pattern == Pattern::ColorBars
             && !self.splash.is_active()

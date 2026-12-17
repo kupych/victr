@@ -130,6 +130,8 @@ pub struct AudioParams {
     pub bleed_hum: f32,
     pub ping_seq: u32,
     pub ping_kind: u8,
+    pub tick_seq: u32,
+    pub tick_kind: u8,
     pub test_tone: bool,
     // RF
     pub rf: bool,
@@ -172,6 +174,8 @@ impl Default for AudioParams {
             bleed_hum: 0.0,
             ping_seq: 0,
             ping_kind: 0,
+            tick_seq: 0,
+            tick_kind: 0,
             test_tone: false,
             rf: false,
             snr_db: 60.0,
@@ -285,6 +289,10 @@ pub struct Processor {
     last_ping_seq: u32,
     ping_local: f32,
     ping_kind: u8,
+    last_tick_seq: u32,
+    tick_local: f32,
+    tick_kind: u8,
+    tick_pitch: f32,
     crackle: f32,
     spark_env_l: f32,
     spark_env_r: f32,
@@ -330,6 +338,10 @@ impl Processor {
             last_ping_seq: 0,
             ping_local: 10.0,
             ping_kind: 0,
+            last_tick_seq: 0,
+            tick_local: 10.0,
+            tick_kind: 0,
+            tick_pitch: 1.0,
             crackle: 0.0,
             spark_env_l: 0.0,
             spark_env_r: 0.0,
@@ -399,6 +411,7 @@ impl Processor {
             self.last_cs_t = p.channel_switch_t;
             self.last_whack_t = p.whack_t;
             self.last_ping_seq = p.ping_seq;
+            self.last_tick_seq = p.tick_seq;
             if p.power_on && p.degauss_t >= 0.0 && p.degauss_t < 0.08 {
                 self.crackle = 0.85;
                 self.dg_local = p.degauss_t;
@@ -442,10 +455,20 @@ impl Processor {
                 self.ping_local = 0.0;
                 self.ping_kind = p.ping_kind;
             }
+            if p.tick_seq != self.last_tick_seq {
+                self.last_tick_seq = p.tick_seq;
+                self.tick_local = 0.0;
+                self.tick_kind = p.tick_kind;
+                // Subtle organic +-4.5% pitch micro-variation per character
+                let h = p.tick_seq.wrapping_mul(2654435761) ^ 0x9E37_79B9;
+                let u = ((h >> 16) & 0xFF) as f32 / 255.0;
+                self.tick_pitch = 0.955 + 0.090 * u;
+            }
             self.last_degauss_t = p.degauss_t;
             self.last_cs_t = p.channel_switch_t;
             self.last_whack_t = p.whack_t;
             self.last_ping_seq = p.ping_seq;
+            self.last_tick_seq = p.tick_seq;
         }
         let inv_rate = 1.0 / RATE;
 
@@ -672,6 +695,42 @@ impl Processor {
                 l += ping_sig;
                 r += ping_sig;
                 self.ping_local = (self.ping_local + inv_rate).min(10.0);
+            }
+            // Soft per-character serial TTY typing "boop" (separate channel so EOM bells never cut off)
+            if self.tick_local < 0.032 {
+                let tt = self.tick_local;
+                let pm = self.tick_pitch;
+                let tick_sig = match self.tick_kind {
+                    1 => {
+                        // LLOYDM: warm, soft VT100 vocal pip (~640 Hz, 18ms)
+                        let env = (tt / 0.0022).min(1.0) * (-tt / 0.0068).exp();
+                        let w = (std::f32::consts::TAU * 640.0 * pm * tt).sin()
+                            + 0.14 * (std::f32::consts::TAU * 1280.0 * pm * tt).sin();
+                        w * 0.052 * env
+                    }
+                    3 => {
+                        // IDS: taut telemetry pip (~440 Hz, 16ms)
+                        let env = (tt / 0.0018).min(1.0) * (-tt / 0.0062).exp();
+                        let raw = (std::f32::consts::TAU * 440.0 * pm * tt).sin() * 1.6;
+                        raw.tanh() * 0.055 * env
+                    }
+                    4 => {
+                        // BARROWE (tty0): low, hollow, unsettling CRT pip (~295 Hz + sub, 24ms)
+                        let env = (tt / 0.0030).min(1.0) * (-tt / 0.0095).exp();
+                        let w = 0.72 * (std::f32::consts::TAU * 295.0 * pm * tt).sin()
+                            + 0.35 * (std::f32::consts::TAU * 147.5 * pm * tt).sin()
+                            + 0.22 * (std::f32::consts::TAU * 304.0 * tt).sin();
+                        w * 0.068 * env
+                    }
+                    _ => {
+                        // SYS: crisp 1200-baud teletype pip (~960 Hz, 12ms)
+                        let env = (tt / 0.0015).min(1.0) * (-tt / 0.0045).exp();
+                        (std::f32::consts::TAU * 960.0 * pm * tt).sin() * 0.042 * env
+                    }
+                };
+                l += tick_sig;
+                r += tick_sig;
+                self.tick_local = (self.tick_local + inv_rate).min(10.0);
             }
 
             // ---- TV amplifier and cabinet speaker
