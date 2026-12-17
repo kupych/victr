@@ -7,6 +7,7 @@ pub use victr_core::{gpu, guide, osd, provider, settings, shaders, sim, splash, 
 mod about;
 mod app;
 mod audio;
+mod bleed;
 mod capture;
 mod channels_file;
 mod custom_provider;

@@ -426,6 +426,7 @@ pub struct CrtApp {
     terminal_player: Option<TerminalPlayer>,
     terminal_cmd_input: String,
     terminal_error: String,
+    bleed_overlay: Option<crate::bleed::BleedOverlay>,
     video_image: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
     video_raw_composite: Option<(u64, Arc<victr_core::gpu::RawCompositeField>)>,
     video_frame_no: u64,
@@ -923,6 +924,7 @@ impl CrtApp {
             terminal_player: None,
             terminal_cmd_input: "./vim-excise/gilgame.sh".to_string(),
             terminal_error: String::new(),
+            bleed_overlay: None,
             video_image: None,
             video_raw_composite: None,
             video_frame_no: 0,
@@ -1366,6 +1368,11 @@ impl CrtApp {
                     elapsed: 0.0,
                     duration,
                 });
+            }
+            DirectorAction::Bleed { source, duration, strength } => {
+                self.bleed_overlay = Some(crate::bleed::BleedOverlay::from_source(&source, duration, strength));
+                // Trigger a real CRT horizontal sync jolt + audio static pop so the bleed tears through!
+                self.sim.whack();
             }
             DirectorAction::Source(src) => {
                 let base = self
@@ -14306,6 +14313,22 @@ impl CrtApp {
                         } else {
                             fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
                             fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                        }
+                    }
+                    if let Some(ref bleed) = self.bleed_overlay {
+                        if bleed.is_finished() {
+                            self.bleed_overlay = None;
+                        } else {
+                            let env = bleed.envelope();
+                            if let Some((_, ref base_img)) = fi.image {
+                                let comp = bleed.composite_onto(base_img);
+                                self.image_counter += 1;
+                                fi.image = Some((self.image_counter, comp));
+                            }
+                            // Boost RF snow, interference & hum right on the electron beam while bleeding!
+                            fi.u.noise = (fi.u.noise + env * 0.22).min(0.6);
+                            fi.u.interf_amp = (fi.u.interf_amp + env * 0.72).min(1.0);
+                            fi.u.hum = (fi.u.hum + env * 0.55).min(1.0);
                         }
                     }
                     if let Some(t0) = self.seamless_fade_in_at {
