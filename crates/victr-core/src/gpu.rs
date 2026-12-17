@@ -1952,11 +1952,21 @@ impl Gpu {
     /// GPU readback buffers for smooth 60 fps recording and headless offline rendering.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_crt_rgba8(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(u32, u32, Vec<u8>), String> {
-        let raw_w = self.crt_window_px[0].max(4);
         let raw_h = self.crt_window_px[1].max(4);
-        // Round down to even dimensions for H.264 yuv420p compatibility
-        let w = (raw_w & !1).max(4);
-        let h = (raw_h & !1).max(4);
+        self.capture_crt_rgba8_for_stage(device, queue, raw_h, CaptureStage::FullCrt)
+    }
+
+    /// Immediate synchronous GPU readback for a specific `CaptureStage` (used by `--headless`
+    /// broadcasting so there is zero 1-frame async readback delay when no display swapchain exists).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_crt_rgba8_for_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_h: u32,
+        stage: CaptureStage,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (w, h) = stage.capture_dims(self.crt_window_px[0].max(4), self.crt_window_px[1].max(4), max_h);
         self.sync_rec_slot_rect(queue, w, h);
 
         let need_alloc = self
@@ -1984,9 +1994,21 @@ impl Gpu {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("crt_rec_encoder"),
         });
-        let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
-        let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
-        self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+        match stage {
+            CaptureStage::FullCrt => {
+                let crt_view = self.view.as_ref().map(|v| &v.crt_out.view).unwrap_or(&self.dummy_view);
+                let bg = self.make_tex_bg(device, crt_view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(&mut encoder, &target.view, &self.p_present_sdr_rgba8, &bg, 6);
+            }
+            CaptureStage::AnalogSignal => {
+                let bg = self.make_tex_bg(device, &self.drive.view, &self.dummy_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(&mut encoder, &target.view, &self.p_real_crt_signal, &bg, 6);
+            }
+            CaptureStage::CleanBroadcast => {
+                let bg = self.make_tex_bg(device, &self.img_view, &self.badge_view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(&mut encoder, &target.view, &self.p_clean_tv_out, &bg, 6);
+            }
+        }
         encoder.copy_texture_to_buffer(
             target._tex.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

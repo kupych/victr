@@ -176,7 +176,7 @@ impl PhoneRemoteServer {
                             });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(25));
+                            std::thread::sleep(Duration::from_millis(2));
                         }
                         Err(_) => {
                             std::thread::sleep(Duration::from_millis(80));
@@ -319,6 +319,26 @@ fn parse_remote_action(code: &str) -> Option<RemoteAction> {
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for part in query.split('&') {
         if let Some((k, v)) = part.split_once('=') {
@@ -339,27 +359,75 @@ fn handle_http_connection(
     tx: &mpsc::Sender<RemoteAction>,
     egui_ctx: &egui::Context,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let mut buf = [0u8; 4096];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req.lines();
-    let Some(first_line) = lines.next() else { return };
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let raw_target = parts.next().unwrap_or("/");
-    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    // Keep-alive loop: mobile browsers reuse a single warm TCP socket across taps
+    // when they send `Connection: keep-alive`, eliminating per-tap Wi-Fi TCP handshakes.
+    let mut handled = 0u32;
+    loop {
+        let timeout = if handled == 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(15)
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
 
-    // Split HTTP headers & body
-    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    let hdr_key = req
-        .lines()
-        .find_map(|l| {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = match stream.read(&mut tmp) {
+                Ok(n) if n > 0 => n,
+                _ => return,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                    content_len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0)
+                        .min(4096);
+                }
+            }
+            if let Some(hend) = header_end {
+                if buf.len() >= hend + content_len {
+                    break;
+                }
+            }
+            if buf.len() >= 8192 {
+                break;
+            }
+        }
+        handled += 1;
+
+        let req = String::from_utf8_lossy(&buf);
+        let mut lines = req.lines();
+        let Some(first_line) = lines.next() else { return };
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET");
+        let raw_target = parts.next().unwrap_or("/");
+        let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+        let body = header_end
+            .map(|hend| {
+                let end = (hend + content_len).min(buf.len());
+                String::from_utf8_lossy(&buf[hend..end]).into_owned()
+            })
+            .unwrap_or_default();
+        let hdr_str = header_end.map(|h| &req[..h]).unwrap_or(&req);
+        let hdr_key = hdr_str.lines().find_map(|l| {
             let (k, v) = l.split_once(':')?;
             if k.trim().eq_ignore_ascii_case("x-victr-key") {
                 Some(v.trim())
@@ -367,66 +435,85 @@ fn handle_http_connection(
                 None
             }
         });
-    let supplied_key = query_param(query, "k").or(hdr_key).unwrap_or("");
+        let keep_alive = hdr_str.lines().any(|l| {
+            let Some((k, v)) = l.split_once(':') else { return false };
+            k.trim().eq_ignore_ascii_case("connection")
+                && v.to_ascii_lowercase().contains("keep-alive")
+        });
+        let supplied_key = query_param(query, "k").or(hdr_key).unwrap_or("");
 
-    if method == "OPTIONS" {
-        write_http(&mut stream, "204 No Content", "text/plain", b"");
-        return;
-    }
+        if method == "OPTIONS" {
+            write_http(&mut stream, "204 No Content", "text/plain", b"", keep_alive);
+            if !keep_alive || handled >= 200 { return; }
+            continue;
+        }
 
-    match path {
-        "/" | "/index.html" => {
-            if let Ok(mut g) = last_client_at.lock() {
-                *g = Some(Instant::now());
-            }
-            egui_ctx.request_repaint();
-            write_http(&mut stream, "200 OK", "text/html; charset=utf-8", PHONE_REMOTE_HTML.as_bytes());
-        }
-        "/api/state" => {
-            if supplied_key != token {
-                write_http(&mut stream, "403 Forbidden", "application/json", b"{\"error\":\"invalid_key\"}");
-                return;
-            }
-            if let Ok(mut g) = last_client_at.lock() {
-                *g = Some(Instant::now());
-            }
-            let json = state
-                .lock()
-                .map(|s| s.to_json())
-                .unwrap_or_else(|_| "{}".into());
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", json.as_bytes());
-        }
-        "/api/act" => {
-            if supplied_key != token {
-                write_http(&mut stream, "403 Forbidden", "application/json", b"{\"error\":\"invalid_key\"}");
-                return;
-            }
-            let act_str = query_param(query, "a").unwrap_or_else(|| body.trim());
-            let Some(act) = parse_remote_action(act_str) else {
-                write_http(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"unknown_action\"}");
-                return;
-            };
-            if tx.send(act).is_ok() {
-                client_requests.fetch_add(1, Ordering::Relaxed);
+        match path {
+            "/" | "/index.html" => {
                 if let Ok(mut g) = last_client_at.lock() {
                     *g = Some(Instant::now());
                 }
                 egui_ctx.request_repaint();
+                write_http(&mut stream, "200 OK", "text/html; charset=utf-8", PHONE_REMOTE_HTML.as_bytes(), keep_alive);
             }
-            write_http(&mut stream, "200 OK", "application/json; charset=utf-8", b"{\"ok\":true}");
+            "/api/state" => {
+                if supplied_key != token {
+                    write_http(&mut stream, "403 Forbidden", "application/json", b"{\"error\":\"invalid_key\"}", false);
+                    return;
+                }
+                if let Ok(mut g) = last_client_at.lock() {
+                    *g = Some(Instant::now());
+                }
+                let json = state
+                    .lock()
+                    .map(|s| s.to_json())
+                    .unwrap_or_else(|_| "{}".into());
+                write_http(&mut stream, "200 OK", "application/json; charset=utf-8", json.as_bytes(), keep_alive);
+            }
+            "/api/act" => {
+                if supplied_key != token {
+                    write_http(&mut stream, "403 Forbidden", "application/json", b"{\"error\":\"invalid_key\"}", false);
+                    return;
+                }
+                let act_raw = query_param(query, "a")
+                    .map(percent_decode)
+                    .unwrap_or_else(|| body.trim().to_string());
+                let Some(act) = parse_remote_action(&act_raw) else {
+                    write_http(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"unknown_action\"}", keep_alive);
+                    if !keep_alive || handled >= 200 { return; }
+                    continue;
+                };
+                if tx.send(act).is_ok() {
+                    client_requests.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut g) = last_client_at.lock() {
+                        *g = Some(Instant::now());
+                    }
+                    egui_ctx.request_repaint();
+                }
+                write_http(&mut stream, "200 OK", "application/json; charset=utf-8", b"{\"ok\":true}", keep_alive);
+            }
+            "/favicon.ico" => {
+                write_http(&mut stream, "204 No Content", "image/x-icon", b"", keep_alive);
+            }
+            _ => {
+                write_http(&mut stream, "404 Not Found", "text/plain", b"Not Found", false);
+                return;
+            }
         }
-        "/favicon.ico" => {
-            write_http(&mut stream, "204 No Content", "image/x-icon", b"");
-        }
-        _ => {
-            write_http(&mut stream, "404 Not Found", "text/plain", b"Not Found");
+        if !keep_alive || handled >= 200 {
+            return;
         }
     }
 }
 
-fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+fn write_http(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8], keep_alive: bool) {
+    let conn = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=200"
+    } else {
+        "Connection: close"
+    };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{conn}\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -1216,11 +1303,10 @@ async function pollState() {
 async function sendAct(act) {
   flashLed();
   try {
-    const r = await fetch("/api/act?k=" + encodeURIComponent(key), {
-      method: "POST",
-      headers: { "Content-Type": "text/plain" },
-      body: act
-    });
+    const r = await fetch(
+      "/api/act?k=" + encodeURIComponent(key) + "&a=" + encodeURIComponent(act),
+      { method: "POST", cache: "no-store" }
+    );
     if (r.ok) setTimeout(pollState, 60);
     else if (r.status === 403) { lcd.textContent = "Re-scan QR"; lcd.classList.add("err"); }
   } catch {
@@ -1230,8 +1316,18 @@ async function sendAct(act) {
 }
 
 document.querySelectorAll("[data-act]").forEach((el) => {
-  el.addEventListener("pointerdown", () => triggerHapticDown(el.dataset.act), { passive: true });
-  el.addEventListener("click", () => {
+  let sentOnDown = false;
+  el.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    sentOnDown = true;
+    triggerHapticDown(el.dataset.act);
+    sendAct(el.dataset.act);
+  });
+  el.addEventListener("click", (e) => {
+    if (sentOnDown) {
+      sentOnDown = false;
+      return;
+    }
     triggerHapticClick();
     sendAct(el.dataset.act);
   });
@@ -1347,8 +1443,12 @@ mod tests {
             "POST /api/act?k={token} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nch+"
         ));
         assert!(act.starts_with("HTTP/1.1 200 OK"));
-        assert_eq!(srv.drain_actions(), vec![RemoteAction::ChDelta(1)]);
+        let act2 = http_req(&format!(
+            "POST /api/act?k={token}&a=vol%2B HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(act2.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(srv.drain_actions(), vec![RemoteAction::ChDelta(1), RemoteAction::VolDelta(0.05)]);
         assert!(srv.recent_client_connected());
-        assert_eq!(srv.total_commands(), 1);
+        assert_eq!(srv.total_commands(), 2);
     }
 }

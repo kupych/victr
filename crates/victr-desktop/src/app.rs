@@ -1650,7 +1650,7 @@ impl CrtApp {
                     ui.label(RichText::new(&self.video_out_status).small().weak());
                 }
                 ui.label(
-                    RichText::new("Low-latency mpv: mpv --profile=low-latency --cache=no --hwdec=no --vd-lavc-threads=1 --audio-buffer=0.05 --demuxer-lavf-probesize=32768 --demuxer-lavf-analyzeduration=0.05 udp://@:1234")
+                    RichText::new("Low-latency mpv: mpv --no-config --profile=low-latency --cache=no --demuxer-readahead-secs=0 --demuxer-thread=no --hwdec=no --vd-lavc-threads=1 --audio-buffer=0.05 --demuxer-lavf-probesize=200000 --demuxer-lavf-analyzeduration=0.3 'udp://@:1234?fifo_size=1024&overrun_nonfatal=1'")
                         .small()
                         .monospace()
                         .weak(),

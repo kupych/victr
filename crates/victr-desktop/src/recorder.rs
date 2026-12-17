@@ -330,13 +330,21 @@ impl VideoOutKind {
                     "0:v:0".into(),
                 ];
                 if with_audio {
+                    // Use native broadcast MP2 (192k) on MPEG-TS: ~28 ms lower latency than AAC,
+                    // zero priming-frame negative PTS, and negligible CPU on Raspberry Pi 1.
+                    // Keep AAC (128k) for RTMP/FLV where MP2 isn't standard.
+                    let (acodec, abitrate) = if fmt == "mpegts" {
+                        ("mp2", "192k")
+                    } else {
+                        ("aac", "128k")
+                    };
                     args.extend([
                         "-map".into(),
                         "1:a:0".into(),
                         "-c:a".into(),
-                        "aac".into(),
+                        acodec.into(),
                         "-b:a".into(),
-                        "128k".into(),
+                        abitrate.into(),
                     ]);
                 }
                 args.extend([
@@ -357,13 +365,13 @@ impl VideoOutKind {
                     "-bufsize".into(),
                     bufsize.into(),
                     "-g".into(),
-                    "30".into(),
+                    "15".into(),
                     "-keyint_min".into(),
-                    "30".into(),
+                    "15".into(),
                     "-sc_threshold".into(),
                     "0".into(),
                     "-x264-params".into(),
-                    "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0".into(),
+                    "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1:annexb=1".into(),
                     "-pix_fmt".into(),
                     "yuv420p".into(),
                     "-flush_packets".into(),
@@ -1342,16 +1350,17 @@ mod tests {
         assert!(uargs.contains(&"zerolatency".to_string()));
 
         let rtmp = VideoOutKind::NetworkStream("rtmp://localhost/live/victr".into());
-        let rargs = rtmp.ffmpeg_output_args();
+        let rargs = rtmp.ffmpeg_output_args_for(CaptureStage::FullCrt, true);
         assert!(rargs.contains(&"flv".to_string()));
+        assert!(rargs.contains(&"aac".to_string()));
         assert!(!rargs.contains(&"-mpegts_flags".to_string()));
 
-        // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + low-latency MPEG-TS + optional AAC audio.
+        // Real CRT signal/clean modes lock to 640x480 with Main@3.1 + low-latency MPEG-TS + MP2 broadcast audio.
         let pi_args = udp.ffmpeg_output_args_for(CaptureStage::AnalogSignal, true);
         assert!(pi_args.contains(&"6000k".to_string()));
         assert!(pi_args.contains(&"600k".to_string()));
         assert!(pi_args.contains(&"veryfast".to_string()));
-        assert!(pi_args.contains(&"aac".to_string()));
+        assert!(pi_args.contains(&"mp2".to_string()));
         assert!(pi_args.contains(&"main".to_string()));
         assert!(pi_args.contains(&"-flush_packets".to_string()));
         assert!(pi_args.contains(&"-muxdelay".to_string()));

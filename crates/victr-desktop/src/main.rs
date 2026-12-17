@@ -850,9 +850,8 @@ impl ApplicationHandler for Host {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(rt) = &mut self.rt else { return };
         if rt.streaming_active {
-            if rt.last_frame_at.elapsed() >= std::time::Duration::from_millis(28) {
+            if rt.last_frame_at.elapsed() >= std::time::Duration::from_millis(20) {
                 rt.render_offscreen_for_stream(event_loop);
-                rt.window.request_redraw();
             }
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 rt.last_frame_at + std::time::Duration::from_millis(16),
@@ -1094,7 +1093,7 @@ fn run_headless(cli: CliArgs) -> Result<(), String> {
         queue.submit(std::iter::once(encoder.finish()));
 
         if out.record_frame {
-            if let Some((w, h, rgba)) = gpu.capture_crt_rgba8_async(
+            if let Ok((w, h, rgba)) = gpu.capture_crt_rgba8_for_stage(
                 &device,
                 &queue,
                 1080,
