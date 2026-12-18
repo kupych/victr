@@ -411,6 +411,7 @@ pub fn write_param_f32(key: &str, v: f32, s: &mut Settings, view: &mut ViewContr
             s.mask = match v.round() as i32 {
                 0 => Mask::ApertureGrille,
                 1 => Mask::SlotMask,
+                3 => Mask::None,
                 _ => Mask::ShadowMask,
             };
         }
@@ -512,6 +513,7 @@ pub fn write_param_str(key: &str, val: &str, s: &mut Settings) -> bool {
                 "aperture" | "aperture_grille" | "grille" | "trinitron" => Some(Mask::ApertureGrille),
                 "slot" | "slot_mask" => Some(Mask::SlotMask),
                 "shadow" | "shadow_mask" | "dot" => Some(Mask::ShadowMask),
+                "none" | "maskless" | "off" | "vt" => Some(Mask::None),
                 _ => None,
             } {
                 s.mask = m;

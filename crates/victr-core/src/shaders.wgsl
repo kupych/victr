@@ -862,6 +862,10 @@ fn maskCoverage(f: vec2<f32>, tube_y: f32, w: f32, flat_k: f32) -> MaskOut {
     let P = U.tube0.z;
     let bm = U.tube0.w;
     let mask_id = U.i1.z;
+    if mask_id == 3 {
+        // Maskless continuous-phosphor CRT (monochrome / Penetron / field-sequential VT terminal)
+        return MaskOut(vec3<f32>(1.0), vec3<f32>(1.0));
+    }
     if mask_id == 0 || mask_id == 1 {
         let u = f.x / P;
         let duty = (1.0 - bm) / 3.0;

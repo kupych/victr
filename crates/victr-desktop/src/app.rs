@@ -14811,7 +14811,7 @@ fn hms(t: f64) -> String {
 /// physical display pixels at 1× zoom.
 pub fn pixel_perfect_screen_inches(pitch_mm: f32, mask: Mask, view_h_px: f32, view_half_1x: f32) -> f32 {
     let target_px_per_pitch = match mask {
-        Mask::ApertureGrille | Mask::SlotMask => 3.0,
+        Mask::ApertureGrille | Mask::SlotMask | Mask::None => 3.0,
         Mask::ShadowMask => 3.0 * 3.0f32.sqrt(),
     };
     let inches = (pitch_mm * view_h_px) / (15.24 * view_half_1x.max(1e-3) * target_px_per_pitch);

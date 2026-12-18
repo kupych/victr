@@ -132,15 +132,17 @@ pub enum Mask {
     ApertureGrille,
     SlotMask,
     ShadowMask,
+    None,
 }
 
 impl Mask {
-    pub const ALL: [Mask; 3] = [Mask::ShadowMask, Mask::SlotMask, Mask::ApertureGrille];
+    pub const ALL: [Mask; 4] = [Mask::ShadowMask, Mask::SlotMask, Mask::ApertureGrille, Mask::None];
     pub fn label(self) -> &'static str {
         match self {
             Mask::ApertureGrille => "Aperture grille (stripes)",
             Mask::SlotMask => "Slot mask",
             Mask::ShadowMask => "Shadow mask (dot triads)",
+            Mask::None => "None (maskless / VT)",
         }
     }
     pub fn id(self) -> i32 {
@@ -148,6 +150,7 @@ impl Mask {
             Mask::ApertureGrille => 0,
             Mask::SlotMask => 1,
             Mask::ShadowMask => 2,
+            Mask::None => 3,
         }
     }
     pub fn as_key(self) -> &'static str {
@@ -155,6 +158,7 @@ impl Mask {
             Mask::ApertureGrille => "aperture_grille",
             Mask::SlotMask => "slot_mask",
             Mask::ShadowMask => "shadow_mask",
+            Mask::None => "none",
         }
     }
     pub fn from_key(s: &str) -> Option<Self> {
@@ -162,6 +166,7 @@ impl Mask {
             "aperture_grille" => Some(Mask::ApertureGrille),
             "slot_mask" => Some(Mask::SlotMask),
             "shadow_mask" => Some(Mask::ShadowMask),
+            "none" | "maskless" | "off" | "vt" => Some(Mask::None),
             _ => None,
         }
     }
@@ -665,12 +670,12 @@ pub fn preset(index: usize) -> Settings {
             s.apply_age(1500.0);
         }
         11 => {
-            // High-resolution DEC VT100-inspired color CRT computer monitor:
-            // crisp Component RGB (zero NTSC chroma blur), fine dot-trio shadow mask,
-            // zero overscan so all 96x28 columns stay inside the glass, and subtle phosphor glow.
+            // High-resolution DEC VT100/RI200-inspired maskless color CRT computer terminal:
+            // crisp Component RGB, maskless continuous phosphor (keeping horizontal scanlines,
+            // beam bloom, and persistence without dot-trio moire on 1:1 text), zero overscan.
             s.input = Input::Component;
             s.interlaced = true;
-            s.mask = Mask::ShadowMask;
+            s.mask = Mask::None;
             s.pitch_mm = 0.28;
             s.screen_inches = 14.0;
             s.curvature = 0.032;
