@@ -1275,7 +1275,7 @@ pub enum BezelTheme {
     BroadcastPvm,
     /// 1998 translucent frosted Atomic Purple polycarbonate shell with internal glow.
     Translucent98,
-    /// 1980s DEC VT100/VT220 putty-beige & charcoal terminal cabinet badged "RI200c".
+    /// 1980s DEC VT100/VT220 putty-beige & charcoal terminal cabinet badged "Sitron RI200c".
     VtRi200,
 }
 
@@ -1296,7 +1296,7 @@ impl BezelTheme {
             BezelTheme::Silver2000s => "2000s Silver",
             BezelTheme::BroadcastPvm => "Studio PVM",
             BezelTheme::Translucent98 => "Atomic '98",
-            BezelTheme::VtRi200 => "VT RI200c",
+            BezelTheme::VtRi200 => "Sitron RI200c",
         }
     }
 
@@ -1330,7 +1330,7 @@ impl BezelTheme {
             "silver_2000s" | "silver2000s" | "silver" | "wega" => Some(BezelTheme::Silver2000s),
             "studio_pvm" | "broadcast_pvm" | "broadcastpvm" | "pvm" => Some(BezelTheme::BroadcastPvm),
             "atomic_98" | "translucent_98" | "translucent98" | "atomic" => Some(BezelTheme::Translucent98),
-            "vt_ri200c" | "ri200c" | "vt_ri200" | "ri200" | "vt100" | "vt200" | "vt" | "terminal" => Some(BezelTheme::VtRi200),
+            "sitron_ri200c" | "sitron" | "vt_ri200c" | "ri200c" | "vt_ri200" | "ri200" | "vt100" | "vt200" | "vt" | "terminal" => Some(BezelTheme::VtRi200),
             _ => None,
         }
     }

@@ -1472,6 +1472,106 @@ fn sample_ruok_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
+// Resolution-independent 1980s "SITRON" hardware brand emblem (half-circle lemon slice with radiating wedges)
+// and geometric Eurostile wordmark for the Sitron RI200c bezel chin strip.
+// Returns vec3(lemon_stroke_mask, lemon_fill_mask, sitron_wordmark_mask).
+fn sample_sitron_brand(f: vec2<f32>, pxw: f32) -> vec3<f32> {
+    // 1. Half-circle lemon slice emblem (flat top chord at y = 1.1765, curved belly down to 1.2075)
+    var lem_stroke = 0.0;
+    var lem_fill = 0.0;
+    let r_lem = 0.031;
+    let p_lem = f - vec2<f32>(-1.265, 1.1765);
+    if abs(p_lem.x) <= r_lem * 1.18 && p_lem.y >= -r_lem * 0.20 && p_lem.y <= r_lem * 1.18 {
+        let u = p_lem / r_lem;
+        let aa_l = max(pxw / r_lem * 0.72, 0.015);
+        let d_disc = max(length(u) - 0.96, -u.y);
+        lem_fill = 1.0 - smoothstep(-aa_l, aa_l, d_disc);
+        let d_arc = max(abs(length(u) - 0.90) - 0.10, -u.y);
+        let d_top = sd_seg(u, vec2<f32>(-0.90, 0.09), vec2<f32>(0.90, 0.09)) - 0.09;
+        let d_sp0 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(0.0, 0.88)) - 0.070;
+        let d_sp1 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(-0.59, 0.68)) - 0.068;
+        let d_sp2 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(0.59, 0.68)) - 0.068;
+        let d_lem = max(
+            min(min(d_arc, d_top), min(d_sp0, min(d_sp1, d_sp2))),
+            max(length(u) - 1.0, -u.y),
+        );
+        lem_stroke = 1.0 - smoothstep(-aa_l, aa_l, d_lem);
+    }
+
+    // 2. Crisp geometric "SITRON" wordmark beside the lemon emblem
+    var text_m = 0.0;
+    let scale = 0.027;
+    let p_txt = f - vec2<f32>(-1.125, 1.192);
+    if abs(p_txt.x) <= 0.10 && abs(p_txt.y) <= 0.024 {
+        let q = p_txt / scale;
+
+        // S (symmetric geometric Eurostile S)
+        let qs = q - vec2<f32>(-2.38, 0.0);
+        let ds_top_ring = max(
+            sd_rbox2(qs - vec2<f32>(0.0, -0.205), vec2<f32>(0.36, 0.295), 0.15),
+            -sd_rbox2(qs - vec2<f32>(0.0, -0.205), vec2<f32>(0.16, 0.115), 0.05),
+        );
+        let ds_top = max(ds_top_ring, -sd_box2(qs - vec2<f32>(0.24, -0.205), vec2<f32>(0.20, 0.115)));
+        let qsb = -qs;
+        let ds_bot_ring = max(
+            sd_rbox2(qsb - vec2<f32>(0.0, -0.205), vec2<f32>(0.36, 0.295), 0.15),
+            -sd_rbox2(qsb - vec2<f32>(0.0, -0.205), vec2<f32>(0.16, 0.115), 0.05),
+        );
+        let ds_bot = max(ds_bot_ring, -sd_box2(qsb - vec2<f32>(0.24, -0.205), vec2<f32>(0.20, 0.115)));
+        let ds = min(ds_top, ds_bot);
+
+        // I
+        let qi = q - vec2<f32>(-1.58, 0.0);
+        let di = min(
+            sd_box2(qi, vec2<f32>(0.105, 0.50)),
+            min(
+                sd_box2(qi - vec2<f32>(0.0, -0.42), vec2<f32>(0.21, 0.08)),
+                sd_box2(qi - vec2<f32>(0.0, 0.42), vec2<f32>(0.21, 0.08)),
+            ),
+        );
+
+        // T
+        let qt = q - vec2<f32>(-0.82, 0.0);
+        let dt = min(
+            sd_box2(qt, vec2<f32>(0.105, 0.50)),
+            sd_box2(qt - vec2<f32>(0.0, -0.41), vec2<f32>(0.38, 0.09)),
+        );
+
+        // R
+        let qr = q - vec2<f32>(0.16, 0.0);
+        let dr_stem = sd_box2(qr + vec2<f32>(0.27, 0.0), vec2<f32>(0.11, 0.50));
+        let dr_bowl = max(
+            sd_rbox2(qr - vec2<f32>(0.02, -0.22), vec2<f32>(0.37, 0.28), 0.14),
+            -sd_rbox2(qr - vec2<f32>(0.01, -0.22), vec2<f32>(0.16, 0.11), 0.05),
+        );
+        let dr_leg = max(
+            sd_seg(qr, vec2<f32>(0.02, 0.03), vec2<f32>(0.33, 0.45)) - 0.105,
+            max(0.0 - qr.y, qr.y - 0.50),
+        );
+        let dr = max(min(min(dr_stem, dr_bowl), dr_leg), abs(qr.y) - 0.50);
+
+        // O
+        let qo = q - vec2<f32>(1.16, 0.0);
+        let do_ = max(
+            sd_rbox2(qo, vec2<f32>(0.38, 0.50), 0.21),
+            -sd_rbox2(qo, vec2<f32>(0.17, 0.31), 0.09),
+        );
+
+        // N
+        let qn = q - vec2<f32>(2.16, 0.0);
+        let dn_l = sd_box2(qn + vec2<f32>(0.27, 0.0), vec2<f32>(0.105, 0.50));
+        let dn_r = sd_box2(qn - vec2<f32>(0.27, 0.0), vec2<f32>(0.105, 0.50));
+        let dn_diag = sd_seg(qn, vec2<f32>(-0.24, -0.41), vec2<f32>(0.24, 0.41)) - 0.098;
+        let dn = max(min(min(dn_l, dn_r), dn_diag), max(abs(qn.y) - 0.50, abs(qn.x) - 0.375));
+
+        let d = min(min(min(ds, di), dt), min(min(dr, do_), dn));
+        let aa_t = max(pxw / scale * 0.72, 0.012);
+        text_m = 1.0 - smoothstep(-aa_t, aa_t, d);
+    }
+
+    return vec3<f32>(lem_stroke, lem_fill, text_m);
+}
+
 // Resolution-independent 1980s DEC Eurostile-style analytical SDF wordmark for the "RI200c" VT terminal bezel.
 // Returns vec4(ri200_mask, c_sticker_mask, c_sticker_shadow, c_italic_mask) so the lowercase italic 'c'
 // can be rendered like an aftermarket/color-revision enamel decal pasted onto the original RI200 nameplate.
@@ -1908,13 +2008,20 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             cab = mix(cab, strip_col, strip_mask);
             cab *= 1.0 - 0.45 * strip_rim;
 
-            // Iconic DEC-inspired burgundy/rust micro-tile emblem on far-left of chin strip
-            let tile_base = f - vec2<f32>(-1.14, 1.192);
-            let tile1 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base - vec2<f32>(-0.044, 0.0), vec2<f32>(0.016, 0.019)));
-            let tile2 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base, vec2<f32>(0.016, 0.019)));
-            let tile3 = 1.0 - smoothstep(-0.002, 0.002, sd_box2(tile_base - vec2<f32>(0.044, 0.0), vec2<f32>(0.016, 0.019)));
-            let dec_tiles = clamp(tile1 + tile2 + tile3, 0.0, 1.0);
-            cab = mix(cab, vec3<f32>(0.185, 0.032, 0.028), dec_tiles);
+            // Sitron hardware brand mark: 1980s geometric half-circle lemon slice + "SITRON" wordmark + divider
+            let sitron = sample_sitron_brand(f, pxw);
+            let lem_stroke = sitron.x;
+            let lem_fill = sitron.y;
+            let sitron_txt = sitron.z;
+            let lem_pulp = vec3<f32>(0.095, 0.075, 0.014) * (0.80 + 0.30 * lightOuter);
+            let lem_ink = vec3<f32>(0.42, 0.34, 0.045) * (0.82 + 0.34 * lightOuter);
+            cab = mix(cab, lem_pulp, lem_fill * 0.65);
+            cab = mix(cab, lem_ink, lem_stroke);
+            let sitron_ink = vec3<f32>(0.25, 0.242, 0.215) * (0.80 + 0.30 * lightOuter);
+            cab = mix(cab, sitron_ink, sitron_txt);
+            // Subtle brushed vertical divider between "SITRON" brand and "RI200c" model badge
+            let div_m = 1.0 - smoothstep(-0.0018, 0.0018, sd_box2(f - vec2<f32>(-0.993, 1.192), vec2<f32>(0.0020, 0.017)));
+            cab = mix(cab, vec3<f32>(0.095, 0.092, 0.085), div_m * 0.85);
 
             // Crisp ivory-silver "RI200" silk-screen + pasted-on burgundy enamel italic "c" badge
             let ri_wm = sample_ri200_wordmark(f - vec2<f32>(-0.84, 1.192), pxw);
@@ -1941,19 +2048,21 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             cab = mix(cab, vec3<f32>(0.048, 0.047, 0.044), tab_zone * tab_cells * 0.85);
 
             cab *= amb_gain;
-            // Keep the RI200c wordmark & burgundy emblem softly legible even in a pitch-black room!
+            // Keep the Sitron lemon logo & RI200c wordmark softly legible even in a pitch-black room!
             let dim_read = 0.28 + 0.72 * clamp(amb * 2.0, 0.0, 1.0);
-            cab += vec3<f32>(0.032, 0.031, 0.027) * ri_mask * dim_read;
+            cab += vec3<f32>(0.032, 0.031, 0.027) * (ri_mask + sitron_txt * 0.92) * dim_read;
+            cab += vec3<f32>(0.048, 0.039, 0.006) * lem_stroke * dim_read;
+            cab += vec3<f32>(0.010, 0.008, 0.002) * lem_fill * (1.0 - lem_stroke) * dim_read;
             cab += vec3<f32>(0.026, 0.005, 0.004) * c_tag * (1.0 - c_mask) * dim_read;
             cab += vec3<f32>(0.042, 0.040, 0.035) * c_mask * dim_read;
-            cab += vec3<f32>(0.022, 0.004, 0.0035) * dec_tiles * dim_read;
 
             // Realistic CRT phosphor screen spill onto the recessed dark hood & warm beige putty frame
             let bevel_refl = spill_tight * bevel * (0.045 + 0.16 * (0.45 + 0.55 * lightBevel));
             let hood_spill = spill_wide * vec3<f32>(0.022, 0.023, 0.025) * hood_mask * exp(-d * 15.0);
             let putty_spill = spill_wide * vec3<f32>(0.095, 0.088, 0.075) * (1.0 - hood_mask) * (1.0 - strip_mask) * exp(-d * 10.5);
             let ri_spill = spill_wide * (
-                vec3<f32>(0.18, 0.175, 0.16) * (ri_mask + c_mask * 1.15)
+                vec3<f32>(0.18, 0.175, 0.16) * (ri_mask + sitron_txt * 0.90 + c_mask * 1.15)
+                + vec3<f32>(0.22, 0.185, 0.045) * lem_stroke
                 + vec3<f32>(0.09, 0.035, 0.03) * c_tag * (1.0 - c_mask)
             );
             cab += bevel_refl + hood_spill + putty_spill + ri_spill;
