@@ -14342,6 +14342,7 @@ impl CrtApp {
                         } else {
                             fi.image = if self.s.pattern == Pattern::Video { self.video_image.clone() } else { self.image.clone() };
                             fi.badge = if self.s.pattern == Pattern::Video { self.current_active_badge() } else { None };
+                            fi.force_43_fill = self.terminal_player.is_some();
                         }
                     }
                     if let Some(ref bleed) = self.bleed_overlay {

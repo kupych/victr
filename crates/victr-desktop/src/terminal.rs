@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 
-pub const TERM_COLS: usize = 96;
-pub const TERM_ROWS: usize = 35;
+pub const TERM_COLS: usize = 92;
+pub const TERM_ROWS: usize = 29;
 pub const CELL_W: usize = 8;
 pub const CELL_H: usize = 16;
-pub const PAD_X: usize = 16;
-pub const PAD_Y: usize = 20;
-pub const FB_W: usize = TERM_COLS * CELL_W + PAD_X * 2; // 800 (exact 4:3)
-pub const FB_H: usize = TERM_ROWS * CELL_H + PAD_Y * 2; // 600 (exact 4:3)
+pub const PAD_X: usize = 8;
+pub const PAD_Y: usize = 8;
+pub const FB_W: usize = TERM_COLS * CELL_W + PAD_X * 2 + 1; // 753 (exact 1:1 with CRT ACT1-ACT0)
+pub const FB_H: usize = TERM_ROWS * CELL_H + PAD_Y * 2;     // 480 (exact 1:1 with 480 CRT scanlines)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TerminalPhosphor {
@@ -843,6 +843,18 @@ impl GlyphRasterizer {
     fn rasterize_char(&self, ch: char) -> Vec<u8> {
         let mut mask = vec![0u8; CELL_W * CELL_H];
         if ch == ' ' {
+            return mask;
+        }
+        // Pixel-perfect 8x16 hardware character-ROM bitmap for all printable ASCII (0x20..=0x7E)
+        if let Some(rows) = crate::terminal_font::lookup_ascii_8x16(ch) {
+            for (y, &bits) in rows.iter().enumerate() {
+                let roff = y * CELL_W;
+                for x in 0..8 {
+                    if ((bits >> (7 - x)) & 1) != 0 {
+                        mask[roff + x] = 255;
+                    }
+                }
+            }
             return mask;
         }
         // Pixel-exact geometric glyphs for box drawing, shades, blocks, and GiL UI arrows

@@ -793,7 +793,7 @@ impl Sim {
             pattern: s.pattern.id(),
             flat: s.flat_color,
             src_w: if interlaced {
-                if s.input == Input::Component { 800 } else { 640 }
+                if s.input == Input::Component { 753 } else { 640 }
             } else {
                 320
             },
@@ -913,6 +913,7 @@ impl Sim {
             badge: None,
             quality: crate::settings::QualityMode::Auto,
             crop_43: false,
+            force_43_fill: false,
             clear_burn: false,
             burn_now: false,
             reset_trails: false,

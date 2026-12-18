@@ -31,6 +31,7 @@ mod retro;
 mod smart_query;
 mod sys_check;
 mod terminal;
+mod terminal_font;
 mod updater;
 mod web_channel;
 

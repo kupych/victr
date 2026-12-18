@@ -42,6 +42,8 @@ pub struct FrameInput {
     pub quality: crate::settings::QualityMode,
     /// When true, center-crops widescreen input images/videos to fill the 4:3 CRT raster.
     pub crop_43: bool,
+    /// When true, maps anamorphic CRT sources (e.g. 753x480 pixel-locked VT terminal) full-frame 4:3.
+    pub force_43_fill: bool,
     pub clear_burn: bool,
     pub burn_now: bool,
     pub reset_trails: bool,
@@ -1372,7 +1374,13 @@ impl Gpu {
         let burn_rate_eff = if fi.burn_now { 0.35 } else { u.burn_rate };
         let p = &u.phos;
 
-        let eff_aspect = if fi.crop_43 { -self.img_aspect.abs() } else { self.img_aspect.abs() };
+        let eff_aspect = if fi.force_43_fill {
+            4.0 / 3.0
+        } else if fi.crop_43 {
+            -self.img_aspect.abs()
+        } else {
+            self.img_aspect.abs()
+        };
         let transparent_shader_mode = if !self.want_transparent {
             0.0
         } else {
