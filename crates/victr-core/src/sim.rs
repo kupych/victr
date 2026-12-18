@@ -778,14 +778,25 @@ impl Sim {
 
         let fs = Settings::samples_per_us();
         let gs = |mhz: f32| 0.1325 * fs / mhz.max(0.05);
-        let (luma_bw, i_bw, q_bw) = if s.vcr { (speed_bw, 0.42, 0.42) } else { (4.2, 1.3, 0.6) };
+        let (luma_bw, i_bw, q_bw) = if s.vcr {
+            (speed_bw, 0.42, 0.42)
+        } else if s.input == Input::Component {
+            // Wideband RGB / Component computer monitor: bypass narrow NTSC 4.2/1.3/0.6 MHz blur
+            (12.0, 12.0, 12.0)
+        } else {
+            (4.2, 1.3, 0.6)
+        };
 
         let u = Uniforms {
             time: t,
             frame: (self.fields & 0xffff_ffff) as u32,
             pattern: s.pattern.id(),
             flat: s.flat_color,
-            src_w: if interlaced { 640 } else { 320 },
+            src_w: if interlaced {
+                if s.input == Input::Component { 800 } else { 640 }
+            } else {
+                320
+            },
             src_h: if interlaced { 480 } else { 240 },
             field,
             interlaced: interlaced as i32,

@@ -873,8 +873,9 @@ impl GlyphRasterizer {
                 let px = bb.min.x as i32 + gx as i32;
                 let py = bb.min.y as i32 + gy as i32;
                 if px >= 0 && px < CELL_W as i32 && py >= 0 && py < CELL_H as i32 {
-                    // Slight gamma boost so thin stems glow cleanly on CRT scanlines
-                    let a = (cov.clamp(0.0, 1.0).powf(0.78) * 255.0).round() as u8;
+                    // Crisp VT character-ROM contrast curve: trims soft AA fringe haze while keeping strokes solid
+                    let c = ((cov - 0.14) / 0.72).clamp(0.0, 1.0);
+                    let a = (c * c * (3.0 - 2.0 * c) * 255.0).round() as u8;
                     let idx = py as usize * CELL_W + px as usize;
                     mask[idx] = mask[idx].max(a);
                 }
