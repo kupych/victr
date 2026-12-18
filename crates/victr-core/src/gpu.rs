@@ -326,6 +326,7 @@ struct ViewTargets {
     e_cur: usize,
     sc: Target,
     tail: [Target; 2],
+    tail_cur: usize,
     eye: [Target; 2],
     q: [Target; 3],
     crt_out: Target,
@@ -1262,6 +1263,7 @@ impl Gpu {
             e_cur: 0,
             sc: make_target(device, "sc", w, h, fmt),
             tail: [make_target(device, "tail0", w, h, fmt), make_target(device, "tail1", w, h, fmt)],
+            tail_cur: 0,
             eye: [make_target(device, "eye0", w, h, fmt), make_target(device, "eye1", w, h, fmt)],
             q: [
                 make_target(device, "q0", qw, qh, fmt),
@@ -1725,17 +1727,21 @@ impl Gpu {
             }
             self.view.as_mut().unwrap().e_cur = e_next;
 
+            // 7. multi-frame phosphor afterglow accumulator (runs on every 60 Hz CRT field
+            //    for BOTH per-field mode AND rolling-beam mode so long-persistence VT/P39 tails
+            //    decay smoothly across arbitrary frames!)
+            let (e_cur, t_old, t_nxt) = {
+                let v = self.view.as_ref().unwrap();
+                (v.e_cur, v.tail_cur, 1 - v.tail_cur)
+            };
+            {
+                let v = self.view.as_ref().unwrap();
+                let bg = self.make_tex_bg(device, &v.e[e_cur].view, &v.tail[t_old].view, &self.dummy_view, &self.dummy_view);
+                self.run_pass(encoder, &v.tail[t_nxt].view, &self.p_tail, &bg, 0);
+            }
+            self.view.as_mut().unwrap().tail_cur = t_nxt;
+
             if u.scan == 0 {
-                // 7. phosphor afterglow (per-field mode)
-                let (e_cur, cur, nxt) = {
-                    let v = self.view.as_ref().unwrap();
-                    (v.e_cur, v.cur, 1 - v.cur)
-                };
-                {
-                    let v = self.view.as_ref().unwrap();
-                    let bg = self.make_tex_bg(device, &v.e[e_cur].view, &v.tail[cur].view, &self.dummy_view, &self.dummy_view);
-                    self.run_pass(encoder, &v.tail[nxt].view, &self.p_tail, &bg, 0);
-                }
                 self.eye_and_glass(device, encoder, false, skip_blur);
             }
         }
@@ -1745,14 +1751,14 @@ impl Gpu {
         }
 
         if u.scan != 0 {
-            // 7b. rolling scan
+            // 7b. rolling scan (combines fast rolling beam strike with multi-frame slow phosphor tail `t2`)
             {
                 let v = self.view.as_ref().unwrap();
                 let bg = self.make_tex_bg(
                     device,
                     &v.e[v.e_cur].view,
                     &v.e[1 - v.e_cur].view,
-                    &self.dummy_view,
+                    &v.tail[1 - v.tail_cur].view,
                     &self.dummy_view,
                 );
                 self.run_pass(encoder, &v.sc.view, &self.p_scan, &bg, 0);
@@ -1782,7 +1788,7 @@ impl Gpu {
             let cur = v.cur;
             let nxt = 1 - cur;
             let e_view = if use_scan { &v.sc.view } else { &v.e[v.e_cur].view };
-            let t_view = if use_scan { &v.sc.view } else { &v.tail[nxt].view };
+            let t_view = if use_scan { &v.sc.view } else { &v.tail[v.tail_cur].view };
 
             // eye integration
             let bg = self.make_tex_bg(device, e_view, t_view, &v.eye[cur].view, &self.dummy_view);

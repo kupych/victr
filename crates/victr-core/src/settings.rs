@@ -686,7 +686,8 @@ pub fn preset(index: usize) -> Settings {
             s.spot_h = 0.55;
             s.bloom = 0.22;
             s.halation = 0.08;
-            s.persistence = 0.35;
+            s.persistence = 0.56;
+            s.persistence_ms = 90.0;
             s.color_temp = 6500.0;
             s.phosphor = PhosphorSet::Ebu;
             s.sharpness = 0.20;

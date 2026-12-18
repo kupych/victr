@@ -1050,17 +1050,18 @@ fn fs_beam(in: VsOut) -> @location(0) vec4<f32> {
 
 // ---------------------------------------------------------------- 7. TAIL / SCAN / EYE
 // fs_tail: t0 = e, t1 = prev_tail
+// Unscaled exponential multi-frame phosphor charge (`tail_steady == e`), shared by both
+// per-field (`fs_eye`) and rolling-beam (`fs_scan`) persistence paths.
 @fragment
 fn fs_tail(in: VsOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(in.pos.xy);
     let e = textureLoad(t0, p, 0).rgb;
     let t = textureLoad(t1, p, 0).rgb * (1.0 - U.flat_reset.w);
     let dec = U.pers0.rgb;
-    let fr = U.pers1.rgb;
-    return vec4<f32>(t * dec + fr * e * (vec3<f32>(1.0) - dec), 1.0);
+    return vec4<f32>(t * dec + e * (vec3<f32>(1.0) - dec), 1.0);
 }
 
-// fs_scan: t0 = cur_e, t1 = prev_e
+// fs_scan: t0 = cur_e, t1 = prev_e, t2 = prev_tail (multi-frame slow phosphor accumulator)
 fn term0(a: f32, w: f32, tau: f32) -> f32 {
     if a <= w { return 1.0 - exp(-a / tau); }
     return exp(-(a - w) / tau) - exp(-a / tau);
@@ -1075,23 +1076,34 @@ fn fs_scan(in: VsOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(in.pos.xy);
     let c = textureLoad(t0, p, 0);
     let pe = textureLoad(t1, p, 0).rgb;
+    let prev_tail = textureLoad(t2, p, 0).rgb * (1.0 - U.flat_reset.w);
+    let dec = U.pers0.rgb;
     let tp = c.a;
     let phase = U.scan0.w;
     var a0: f32;
     var E0: vec3<f32>;
-    if tp <= phase { a0 = phase - tp; E0 = c.rgb; }
-    else { a0 = 1.0 + phase - tp; E0 = pe; }
+    var hist: vec3<f32>;
+    if tp <= phase {
+        a0 = phase - tp;
+        E0 = c.rgb;
+        hist = prev_tail;
+    } else {
+        a0 = 1.0 + phase - tp;
+        E0 = pe;
+        // Reconstruct prior fields (n-2, n-3, ...) seamlessly across the rolling beam front
+        hist = max((prev_tail - pe * (vec3<f32>(1.0) - dec)) / max(dec, vec3<f32>(0.02)), vec3<f32>(0.0));
+    }
     let a1 = a0 + 1.0;
     let w = clamp(U.scan1.w, 1e-5, 1.0);
     let tf = max(U.scan0.rgb, vec3<f32>(1e-6));
     let ts = max(U.scan1.rgb, vec3<f32>(1e-6));
     let fr = U.pers1.rgb;
     let r_fast = E0.r * term0(a0, w, tf.r) + pe.r * term1(a1, w, tf.r);
-    let r_slow = E0.r * term0(a0, w, ts.r) + pe.r * term1(a1, w, ts.r);
+    let r_slow = E0.r * term0(a0, w, ts.r) + hist.r * term1(a1, w, ts.r);
     let g_fast = E0.g * term0(a0, w, tf.g) + pe.g * term1(a1, w, tf.g);
-    let g_slow = E0.g * term0(a0, w, ts.g) + pe.g * term1(a1, w, ts.g);
+    let g_slow = E0.g * term0(a0, w, ts.g) + hist.g * term1(a1, w, ts.g);
     let b_fast = E0.b * term0(a0, w, tf.b) + pe.b * term1(a1, w, tf.b);
-    let b_slow = E0.b * term0(a0, w, ts.b) + pe.b * term1(a1, w, ts.b);
+    let b_slow = E0.b * term0(a0, w, ts.b) + hist.b * term1(a1, w, ts.b);
     let o = vec3<f32>(
         mix(r_fast, r_slow, fr.r),
         mix(g_fast, g_slow, fr.g),
@@ -1109,7 +1121,7 @@ fn fs_eye(in: VsOut) -> @location(0) vec4<f32> {
     let prev = textureLoad(t2, p, 0).rgb;
     let use_tail = U.pers1.w;
     let fr = U.pers1.rgb * use_tail;
-    let L = (vec3<f32>(1.0) - fr) * e + use_tail * t;
+    let L = (vec3<f32>(1.0) - fr) * e + fr * t;
     return vec4<f32>(mix(prev, L, U.scan2.y), 1.0);
 }
 
