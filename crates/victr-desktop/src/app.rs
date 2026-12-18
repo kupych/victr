@@ -14373,7 +14373,11 @@ impl CrtApp {
                         }
                     }
                 }
-                fi.osd = self.osd.render();
+                fi.osd = if self.terminal_player.is_some() {
+                    None
+                } else {
+                    self.osd.render()
+                };
                 fi.quality = self.app_cfg.quality_mode;
                 if new_field {
                     fi.clear_burn = std::mem::take(&mut self.clear_burn);
