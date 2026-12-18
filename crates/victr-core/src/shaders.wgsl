@@ -1476,21 +1476,24 @@ fn sample_ruok_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
 // and geometric Eurostile wordmark for the Sitron RI200c bezel chin strip.
 // Returns vec3(lemon_stroke_mask, lemon_fill_mask, sitron_wordmark_mask).
 fn sample_sitron_brand(f: vec2<f32>, pxw: f32) -> vec3<f32> {
-    // 1. Half-circle lemon slice emblem (flat top chord at y = 1.1765, curved belly down to 1.2075)
+    // 1. 45-degree tilted half-circle lemon slice emblem "(\SITRON" (flat cut facing up-right toward SITRON)
     var lem_stroke = 0.0;
     var lem_fill = 0.0;
-    let r_lem = 0.031;
-    let p_lem = f - vec2<f32>(-1.265, 1.1765);
-    if abs(p_lem.x) <= r_lem * 1.18 && p_lem.y >= -r_lem * 0.20 && p_lem.y <= r_lem * 1.18 {
-        let u = p_lem / r_lem;
+    let r_lem = 0.0225;
+    let p_lem = f - vec2<f32>(-1.236, 1.1887);
+    if abs(p_lem.x) <= r_lem * 1.18 && abs(p_lem.y) <= r_lem * 1.18 {
+        let u0 = p_lem / r_lem;
+        // Rotate 45 deg clockwise: local +x runs down-right along flat cut '\', local +y runs down-left into curved belly '('
+        let k45 = 0.70710678;
+        let u = vec2<f32>((u0.x + u0.y) * k45, (-u0.x + u0.y) * k45);
         let aa_l = max(pxw / r_lem * 0.72, 0.015);
         let d_disc = max(length(u) - 0.96, -u.y);
         lem_fill = 1.0 - smoothstep(-aa_l, aa_l, d_disc);
-        let d_arc = max(abs(length(u) - 0.90) - 0.10, -u.y);
-        let d_top = sd_seg(u, vec2<f32>(-0.90, 0.09), vec2<f32>(0.90, 0.09)) - 0.09;
-        let d_sp0 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(0.0, 0.88)) - 0.070;
-        let d_sp1 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(-0.59, 0.68)) - 0.068;
-        let d_sp2 = sd_seg(u, vec2<f32>(0.0, 0.09), vec2<f32>(0.59, 0.68)) - 0.068;
+        let d_arc = max(abs(length(u) - 0.895) - 0.105, -u.y);
+        let d_top = sd_seg(u, vec2<f32>(-0.90, 0.095), vec2<f32>(0.90, 0.095)) - 0.095;
+        let d_sp0 = sd_seg(u, vec2<f32>(0.0, 0.095), vec2<f32>(0.0, 0.88)) - 0.068;
+        let d_sp1 = sd_seg(u, vec2<f32>(0.0, 0.095), vec2<f32>(-0.59, 0.68)) - 0.066;
+        let d_sp2 = sd_seg(u, vec2<f32>(0.0, 0.095), vec2<f32>(0.59, 0.68)) - 0.066;
         let d_lem = max(
             min(min(d_arc, d_top), min(d_sp0, min(d_sp1, d_sp2))),
             max(length(u) - 1.0, -u.y),
