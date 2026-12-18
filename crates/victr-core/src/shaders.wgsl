@@ -1472,11 +1472,13 @@ fn sample_ruok_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
-// Resolution-independent 1980s DEC Eurostile-style analytical SDF wordmark for the "RI200" VT terminal bezel.
-fn sample_ri200_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
+// Resolution-independent 1980s DEC Eurostile-style analytical SDF wordmark for the "RI200c" VT terminal bezel.
+// Returns vec4(ri200_mask, c_sticker_mask, c_sticker_shadow, c_italic_mask) so the lowercase italic 'c'
+// can be rendered like an aftermarket/color-revision enamel decal pasted onto the original RI200 nameplate.
+fn sample_ri200_wordmark(p: vec2<f32>, pxw: f32) -> vec4<f32> {
     let scale = 0.036;
-    if abs(p.x) > 0.24 || abs(p.y) > 0.036 {
-        return 0.0;
+    if abs(p.x) > 0.24 || abs(p.y) > 0.040 {
+        return vec4<f32>(0.0);
     }
     let q = p / scale;
 
@@ -1529,9 +1531,30 @@ fn sample_ri200_wordmark(p: vec2<f32>, pxw: f32) -> f32 {
         -sd_rbox2(q0b, vec2<f32>(0.17, 0.31), 0.09),
     );
 
+    // Pasted-on color-model revision decal: subtly tilted (~-2.4 deg) enamel tag with italic lowercase 'c'
+    let qb0 = q - vec2<f32>(2.86, 0.03);
+    let ca = 0.99912;
+    let sa = -0.042;
+    let qb = vec2<f32>(qb0.x * ca - qb0.y * sa, qb0.x * sa + qb0.y * ca);
+    let d_tag = sd_rbox2(qb, vec2<f32>(0.48, 0.56), 0.11);
+    let d_tag_sh = sd_rbox2(qb - vec2<f32>(0.055, 0.065), vec2<f32>(0.48, 0.56), 0.11);
+
+    // Italic lowercase 'c' (baseline-aligned to RI200, sheared ~18 deg right-leaning)
+    let qc0 = qb - vec2<f32>(0.0, 0.06);
+    let qc = vec2<f32>(qc0.x + qc0.y * 0.32, qc0.y);
+    let dc_ring = max(
+        sd_rbox2(qc, vec2<f32>(0.29, 0.36), 0.19),
+        -sd_rbox2(qc, vec2<f32>(0.13, 0.20), 0.09),
+    );
+    let dc = max(dc_ring, -sd_box2(qc - vec2<f32>(0.24, 0.0), vec2<f32>(0.22, 0.14)));
+
     let d = min(min(min(dr, di), d2), min(d0a, d0b));
     let aa = max(pxw / scale * 0.72, 0.012);
-    return 1.0 - smoothstep(-aa, aa, d);
+    let ri_m = 1.0 - smoothstep(-aa, aa, d);
+    let tag_m = 1.0 - smoothstep(-aa, aa, d_tag);
+    let sh_m = 1.0 - smoothstep(-aa * 2.2, aa * 2.2, d_tag_sh);
+    let c_m = (1.0 - smoothstep(-aa, aa, dc)) * tag_m;
+    return vec4<f32>(ri_m, tag_m, sh_m, c_m);
 }
 
 // ---------------------------------------------------------------- 9. COMPOSITE (Linear HDR CRT)
@@ -1893,10 +1916,24 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             let dec_tiles = clamp(tile1 + tile2 + tile3, 0.0, 1.0);
             cab = mix(cab, vec3<f32>(0.185, 0.032, 0.028), dec_tiles);
 
-            // Crisp ivory-silver "RI200" analytical SDF badge right beside the emblem on the chin strip
-            let ri_mask = sample_ri200_wordmark(f - vec2<f32>(-0.84, 1.192), pxw);
+            // Crisp ivory-silver "RI200" silk-screen + pasted-on burgundy enamel italic "c" badge
+            let ri_wm = sample_ri200_wordmark(f - vec2<f32>(-0.84, 1.192), pxw);
+            let ri_mask = ri_wm.x;
+            let c_tag = ri_wm.y;
+            let c_sh = ri_wm.z;
+            let c_mask = ri_wm.w;
             let ri_ink = vec3<f32>(0.26, 0.25, 0.225) * (0.80 + 0.30 * lightOuter);
             cab = mix(cab, ri_ink, ri_mask);
+            // Subtle drop shadow under the stuck-on color-revision decal
+            cab *= 1.0 - 0.55 * c_sh * (1.0 - c_tag);
+            // Glossy burgundy enamel decal body with subtle top-edge sheen
+            let c_tag_sheen = 1.0 - smoothstep(1.174, 1.208, f.y);
+            let c_tag_col = vec3<f32>(0.225, 0.036, 0.030) * (0.78 + 0.36 * lightOuter)
+                + vec3<f32>(0.038, 0.012, 0.010) * c_tag_sheen;
+            cab = mix(cab, c_tag_col, c_tag);
+            // Crisp glossy warm-ivory italic lowercase 'c' stamped on the decal
+            let c_ink = vec3<f32>(0.33, 0.315, 0.285) * (0.82 + 0.34 * lightOuter);
+            cab = mix(cab, c_ink, c_mask);
 
             // Three subtle recessed tactile SET-UP / CONTRAST / HOLD control tabs on center-right chin
             let tab_zone = step(0.18, f.x) * step(f.x, 0.68) * step(abs(f.y - 1.192), 0.016);
@@ -1904,16 +1941,21 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
             cab = mix(cab, vec3<f32>(0.048, 0.047, 0.044), tab_zone * tab_cells * 0.85);
 
             cab *= amb_gain;
-            // Keep the RI200 wordmark & burgundy emblem softly legible even in a pitch-black room!
+            // Keep the RI200c wordmark & burgundy emblem softly legible even in a pitch-black room!
             let dim_read = 0.28 + 0.72 * clamp(amb * 2.0, 0.0, 1.0);
             cab += vec3<f32>(0.032, 0.031, 0.027) * ri_mask * dim_read;
+            cab += vec3<f32>(0.026, 0.005, 0.004) * c_tag * (1.0 - c_mask) * dim_read;
+            cab += vec3<f32>(0.042, 0.040, 0.035) * c_mask * dim_read;
             cab += vec3<f32>(0.022, 0.004, 0.0035) * dec_tiles * dim_read;
 
             // Realistic CRT phosphor screen spill onto the recessed dark hood & warm beige putty frame
             let bevel_refl = spill_tight * bevel * (0.045 + 0.16 * (0.45 + 0.55 * lightBevel));
             let hood_spill = spill_wide * vec3<f32>(0.022, 0.023, 0.025) * hood_mask * exp(-d * 15.0);
             let putty_spill = spill_wide * vec3<f32>(0.095, 0.088, 0.075) * (1.0 - hood_mask) * (1.0 - strip_mask) * exp(-d * 10.5);
-            let ri_spill = spill_wide * vec3<f32>(0.18, 0.175, 0.16) * ri_mask;
+            let ri_spill = spill_wide * (
+                vec3<f32>(0.18, 0.175, 0.16) * (ri_mask + c_mask * 1.15)
+                + vec3<f32>(0.09, 0.035, 0.03) * c_tag * (1.0 - c_mask)
+            );
             cab += bevel_refl + hood_spill + putty_spill + ri_spill;
 
             // Classic VT100/VT220 4-LED status bar on lower-right chin strip (POWER, ON LINE, LOCAL, LOCK)
