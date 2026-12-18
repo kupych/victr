@@ -1036,14 +1036,43 @@ fn draw_geometric_glyph(ch: char, mask: &mut [u8]) -> bool {
     }
 }
 
+fn is_anomaly_red_or_magenta(rgb: [u8; 3]) -> (bool, bool) {
+    let (r, g, b) = (rgb[0] as i32, rgb[1] as i32, rgb[2] as i32);
+    // Hot magenta anomaly (e.g. #ff1ee0, #d414a8, #48083c): both R and B strongly dominate G
+    let is_magenta = (r - g) >= 38 && (b - g) >= 34 && (g as f32) <= (r.min(b) as f32) * 0.55;
+    // Crimson/scarlet red anomaly (e.g. #ff4d6d, #ff8fa3, #d90429, #3b0a14): R strongly dominates G,
+    // while keeping warm UI gold/amber (#ffb703, #ffd166, #5a1a00) safely tinted to monochrome!
+    let is_red = !is_magenta
+        && (r - g) >= 40
+        && (g as f32) <= (r as f32) * 0.62
+        && (b >= 10 || r >= 150);
+    (is_red, is_magenta)
+}
+
 fn tint_phosphor(rgb: [u8; 3], mode: TerminalPhosphor) -> [u8; 3] {
     match mode {
         TerminalPhosphor::Color => rgb,
         TerminalPhosphor::GreenP39 => {
+            let (is_red, is_magenta) = is_anomaly_red_or_magenta(rgb);
+            if is_red || is_magenta {
+                return rgb;
+            }
             let y = (0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32) / 255.0;
             [(y * 62.0) as u8, (y * 255.0) as u8, (y * 124.0) as u8]
         }
         TerminalPhosphor::AmberP3 => {
+            let (is_red, is_magenta) = is_anomaly_red_or_magenta(rgb);
+            if is_magenta {
+                return rgb;
+            }
+            if is_red {
+                // Deepen crimson slightly on P3 Amber so red anomalies pop unmistakably against golden-amber text
+                return [
+                    rgb[0],
+                    (rgb[1] as f32 * 0.42) as u8,
+                    (rgb[2] as f32 * 0.58) as u8,
+                ];
+            }
             let y = (0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32) / 255.0;
             [(y * 255.0) as u8, (y * 176.0) as u8, (y * 32.0) as u8]
         }
@@ -1535,5 +1564,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(got_bright, "expected green terminal text pixels in rendered RGBA frame");
+    }
+
+    #[test]
+    fn monochrome_phosphors_preserve_red_and_magenta_anomalies() {
+        let g_white = tint_phosphor([214, 232, 224], TerminalPhosphor::GreenP39);
+        assert!(g_white[1] > g_white[0] * 2);
+        let g_amber = tint_phosphor([255, 183, 3], TerminalPhosphor::GreenP39);
+        assert!(g_amber[1] > g_amber[0] * 2, "gold sweep bar should stay monochrome green");
+
+        assert_eq!(tint_phosphor([255, 77, 109], TerminalPhosphor::GreenP39), [255, 77, 109]);
+        assert_eq!(tint_phosphor([255, 30, 224], TerminalPhosphor::GreenP39), [255, 30, 224]);
+        assert_eq!(tint_phosphor([255, 30, 224], TerminalPhosphor::AmberP3), [255, 30, 224]);
+        let a_red = tint_phosphor([255, 77, 109], TerminalPhosphor::AmberP3);
+        assert!(a_red[0] == 255 && a_red[1] < 40, "red on amber should deepen to stark scarlet");
     }
 }
