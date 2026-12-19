@@ -678,37 +678,76 @@ fn fs_decode(in: VsOut) -> @location(0) vec4<f32> {
         iq = vec2<f32>(cs * iq.x - sn * iq.y, sn * iq.x + cs * iq.y);
     }
     var rgb = yiq2rgb(vec3<f32>(yv, iq.x, iq.y));
-    // Color-keyed Red & Hot-Magenta Anomaly Resonance (driven by `/victr/anomaly_glow` in U.imax.w; 0.0 for normal TV)
+    // Color-keyed Red & Hot-Magenta Anomaly Resonance + Creepy-Crawly Pixel Writhing
+    // (driven by `/victr/anomaly_glow` in U.imax.w; 0.0 for normal TV; strictly excludes P3 Amber/Green/White/Cyan!)
     let anom = U.imax.w;
     if anom > 0.001 {
-        let dom_r = rgb.r - max(rgb.g, rgb.b);
-        let dom_m = min(rgb.r, rgb.b) - rgb.g;
-        let redness = smoothstep(0.16, 0.50, dom_r);
-        let magentaness = smoothstep(0.16, 0.48, dom_m);
-        let anom_mask = max(redness, magentaness);
-        if anom_mask > 0.001 {
+        // Strict green-suppression ensures P3 Amber (`g ≈ 0.62*r`) and warning yellow never trigger
+        let dom_r = rgb.r - max(rgb.g * 1.55, rgb.b);
+        let dom_m = min(rgb.r, rgb.b) - rgb.g * 1.55;
+        // Subtle mask covering both glowing crimson/magenta glyphs and their dark cell backgrounds (`#2b060d` / `#2a0526`)
+        let bg_anom = smoothstep(0.065, 0.16, max(dom_r, dom_m));
+        if bg_anom > 0.001 {
             let t = U.p0.x;
+            let cell_x = floor(n / 8.0);
+            let cell_y = floor(l / 8.0);
             let cluster = floor(l / 7.0) * 13.0 + floor(n / 48.0) * 31.0;
             let h1 = fract(sin(cluster * 12.9898 + floor(t * 17.0) * 78.233) * 43758.5453);
             let h2 = fract(sin(cluster * 39.346 + floor(t * 7.0) * 11.135) * 24634.6345);
             let surge = select(0.0, 0.95, h1 > 0.84) + select(0.0, 0.45, h2 > 0.62);
             let pulse = 0.5 + 0.5 * sin(t * 11.0 + l * 0.17 + cluster);
-            // Subtle horizontal micro-twitch exclusively on crimson/magenta corruption veins
-            let twitch = sin(l * 0.85 + t * 53.0) * anom_mask * anom * (1.2 + surge * 2.2);
-            if inp == 3 && abs(twitch) > 0.15 {
-                let vt = textureLoad(t0, vec2<i32>(wrap_i(i32(n + twitch), SW_I), li), 0);
+
+            // Creepy-crawly 2-scanline horizontal & vertical sub-glyph insectile writhing (60fps GPU!)
+            let slice_id = floor(l / 2.0) * 19.31 + cell_x * 7.13;
+            let step_t = floor(t * 21.0);
+            let hs_x = fract(sin(slice_id * 12.9898 + step_t * 43.17) * 43758.5453);
+            let hs_y = fract(sin((cell_x * 31.7 + cell_y * 17.3) + floor(t * 15.0) * 29.11) * 24634.6345);
+            let crawl_x = (sin(l * 1.15 + t * 39.0 + cell_x * 2.3) * 1.55 + (hs_x - 0.5) * 3.8)
+                * bg_anom * anom * (1.0 + surge * 1.4);
+            let crawl_y = (sin(cell_x * 3.7 + t * 27.0 + cell_y * 5.1) * 0.95 + (hs_y - 0.5) * 2.4)
+                * bg_anom * anom * (0.85 + surge * 0.8);
+
+            if inp == 3 && (abs(crawl_x) > 0.25 || abs(crawl_y) > 0.25) {
+                let nx = wrap_i(i32(round(n + crawl_x)), SW_I);
+                let ny = clamp(li + i32(round(crawl_y)), 0, NL_I - 1);
+                let vt = textureLoad(t0, vec2<i32>(nx, ny), 0);
                 let yt = (vt.x - 0.075) / 0.925;
                 let iqt = vec2<f32>(vt.y, vt.z) / 0.925 * U.dec0.w * (1.0 - U.dec1.z);
                 let rgbt = yiq2rgb(vec3<f32>(yt, iqt.x, iqt.y));
-                let rt_anom = max(
-                    smoothstep(0.12, 0.45, rgbt.r - max(rgbt.g, rgbt.b)),
-                    smoothstep(0.12, 0.45, min(rgbt.r, rgbt.b) - rgbt.g),
+                let rt_anom = smoothstep(
+                    0.065,
+                    0.22,
+                    max(rgbt.r - max(rgbt.g * 1.55, rgbt.b), min(rgbt.r, rgbt.b) - rgbt.g * 1.55),
                 );
-                rgb = mix(rgb, rgbt, rt_anom * 0.85);
+                rgb = mix(rgb, rgbt, rt_anom * 0.92);
             }
+
+            // Recompute strict masks on displaced pixel so mites & bloom track the writhing strokes!
+            let dr2 = rgb.r - max(rgb.g * 1.55, rgb.b);
+            let dm2 = min(rgb.r, rgb.b) - rgb.g * 1.55;
+            let red2 = smoothstep(0.14, 0.46, dr2);
+            let mag2 = smoothstep(0.14, 0.44, dm2);
+            let anom2 = max(red2, mag2);
+
+            // Skittering 2x2 pixel-mites crawling across static cells + pixel-rot micro-dropouts
+            let px2 = floor(n / 2.0);
+            let py2 = floor(l);
+            let dir_x = select(-1.0, 1.0, (i32(cell_y) & 1) == 0);
+            let mite_coord = vec2<f32>(px2 + dir_x * floor(t * 18.0), py2 - floor(t * 11.0));
+            let mite_h = fract(sin(dot(mite_coord, vec2<f32>(127.1, 311.7)) + floor(t * 9.0) * 19.7) * 43758.5453);
+            let rot_h = fract(sin(dot(vec2<f32>(px2, py2), vec2<f32>(269.5, 183.3)) + floor(t * 23.0) * 37.3) * 24634.6345);
+            // Tiny crawling bright sparks inside the static wall cells
+            let mite_spark = select(0.0, 1.0, mite_h > 0.915) * bg_anom * anom;
+            let is_mag_cell = smoothstep(0.04, 0.14, dom_m - dom_r * 0.5);
+            let mite_col = mix(vec3<f32>(1.15, 0.12, 0.22), vec3<f32>(1.10, 0.14, 1.05), is_mag_cell);
+            rgb += mite_col * mite_spark * (0.55 + 0.45 * surge);
+            // Tiny flickering pixel-rot bites eaten out of the glowing strokes so glyphs feel diseased
+            let pixel_bite = select(1.0, 0.28, rot_h < 0.14 && anom2 > 0.25);
+            rgb *= mix(1.0, pixel_bite, clamp(anom, 0.0, 1.0));
+
             // Overdrive Red (and Blue for hot magenta) electron guns -> genuine CRT spot bloom & halation
-            let boost_r = redness * anom * (0.45 + 0.55 * pulse + surge);
-            let boost_m = magentaness * anom * (0.45 + 0.55 * pulse + surge);
+            let boost_r = red2 * anom * (0.45 + 0.55 * pulse + surge);
+            let boost_m = mag2 * anom * (0.45 + 0.55 * pulse + surge);
             let boost = max(boost_r, boost_m);
             rgb.r *= 1.0 + max(boost_r * 1.45, boost_m * 1.30);
             rgb.b *= 1.0 + boost_m * 1.45;
