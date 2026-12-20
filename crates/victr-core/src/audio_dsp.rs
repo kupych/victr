@@ -637,7 +637,7 @@ impl Processor {
                 let pt = self.ping_local;
                 let ping_sig = match self.ping_kind {
                     1 => {
-                        // Partner (LLOYDM) comms ping: warm crisp 2-tone VT100 chime (B5 -> E6)
+                        // Comms ping: warm crisp 2-tone VT100 chime (B5 -> E6)
                         if pt < 0.050 {
                             let env = (pt / 0.003).min(1.0) * (-pt / 0.026).exp();
                             let w = (std::f32::consts::TAU * 987.77 * pt).sin()
@@ -669,7 +669,7 @@ impl Processor {
                         }
                     }
                     4 => {
-                        // BARROWE / tty0 eerie detuned vintage terminal/modem ping
+                        // Eerie detuned low vintage terminal/modem ping
                         if pt < 0.25 {
                             let env = (pt / 0.005).min(1.0) * (-pt / 0.095).exp();
                             let w = 0.60 * (std::f32::consts::TAU * 622.25 * pt).sin()
@@ -702,7 +702,7 @@ impl Processor {
                 let pm = self.tick_pitch;
                 let tick_sig = match self.tick_kind {
                     1 => {
-                        // LLOYDM: warm, soft VT100 vocal pip (~640 Hz, 18ms)
+                        // Comms: warm, soft VT100 vocal pip (~640 Hz, 18ms)
                         let env = (tt / 0.0022).min(1.0) * (-tt / 0.0068).exp();
                         let w = (std::f32::consts::TAU * 640.0 * pm * tt).sin()
                             + 0.14 * (std::f32::consts::TAU * 1280.0 * pm * tt).sin();
@@ -715,7 +715,7 @@ impl Processor {
                         raw.tanh() * 0.055 * env
                     }
                     4 => {
-                        // BARROWE (tty0): low, hollow, unsettling CRT pip (~295 Hz + sub, 24ms)
+                        // Ghost/eerie: low, hollow CRT pip (~295 Hz + sub, 24ms)
                         let env = (tt / 0.0030).min(1.0) * (-tt / 0.0095).exp();
                         let w = 0.72 * (std::f32::consts::TAU * 295.0 * pm * tt).sin()
                             + 0.35 * (std::f32::consts::TAU * 147.5 * pm * tt).sin()

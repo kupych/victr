@@ -1,9 +1,9 @@
-//! Native high-resolution DEC VT100+ color PTY terminal for ViCTR.
+//! Native high-resolution Sitron RI200c / DEC VT-style color PTY terminal for ViCTR.
 //!
-//! Spawns any interactive CLI/TUI command (e.g. `./vim-excise/gilgame.sh`, `$SHELL`,
-//! `nvim`, `tmux`, `nethack`) inside a real POSIX pseudo-terminal (`openpty`/`fork`),
-//! parses VT100/xterm-256color/truecolor ANSI sequences into a `96x28` cell grid, and
-//! rasterizes it directly into an `800x480` RGBA framebuffer for ViCTR's CRT physics.
+//! Spawns any interactive CLI/TUI command (e.g. `$SHELL`, `nethack`, `frotz`, `nvim`,
+//! `tmux`, `htop`) inside a real POSIX pseudo-terminal (`openpty`/`fork`),
+//! parses VT100/xterm-256color/truecolor ANSI sequences into a `92x29` cell grid, and
+//! rasterizes it directly into a pixel-perfect `753x480` RGBA framebuffer for ViCTR's CRT physics.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

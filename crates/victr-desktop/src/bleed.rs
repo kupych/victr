@@ -1,11 +1,11 @@
-//! Co-channel RF interference / cursed ASCII-block cuneiform & Zalgo bleed for ViCTR.
+//! Co-channel RF interference / ASCII-block glitch & custom image bleed for ViCTR.
 //!
 //! Triggered live over OSC:
-//!   `/victr/bleed <"entity"|"zalgo"|"cuneiform"|"dingir"|"kur"|"namti"|"tablet"|/path/to/img.png> [duration_s] [strength]`
+//!   `/victr/bleed <"glitch"|"star"|"triad"|"lattice"|"slab"|/path/to/img.png> [duration_s] [strength]`
 //!
-//! Composites writhing, horizontally torn giant ASCII-block Sumerian cuneiform glyphs and
-//! cursed Zalgo diacritic corruption directly into the pre-CRT signal buffer so they inherit
-//! genuine horizontal sync tear, scanlines, red anomaly glow, bloom, and phosphor afterglow.
+//! Composites writhing, horizontally torn giant ASCII-block glitch overlays (or any custom image)
+//! directly into the pre-CRT signal buffer so they inherit genuine horizontal sync tear,
+//! scanlines, anomaly resonance glow, bloom, and phosphor afterglow.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -24,15 +24,15 @@ const GRID_Y_OFF: usize = (BLEED_H - GRID_ROWS * CELL_H) / 2; // 4px
 static TRIGGER_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CuneiformKind {
-    /// 𒀭 DINGIR — 8-rayed star of crossed wedges ("God / Sky / The Immortal")
-    Dingir,
-    /// 𒆳 KUR + 𒅆 IGI — looming underworld wedge triad with a hollow central eye-slit
-    Kur,
-    /// 𒋾 TI + 𒄀 GI — jagged spear-chevron & reed lattice ("Life / Return / Core")
-    Namti,
-    /// Tablet XI — multi-register carved cuneiform slab split by trembling divider bars
-    Tablet,
+pub enum GlyphKind {
+    /// 8-point crossed geometric starburst glyph
+    Star,
+    /// Triad of heavy geometric wedge chevrons with horizontal crossbars
+    Triad,
+    /// Triple horizontal bar lattice intersecting vertical ribs
+    Lattice,
+    /// Multi-register carved geometric block slab split by divider bars
+    Slab,
 }
 
 pub struct BleedOverlay {
@@ -42,9 +42,9 @@ pub struct BleedOverlay {
     pub strength: f32,
     pub src_w: usize,
     pub src_h: usize,
-    /// Pre-baked animation frames (cycled rapidly so Zalgo marks writhe & twitch live).
+    /// Pre-baked animation frames (cycled rapidly so glitch marks writhe & twitch live).
     pub frames: Vec<Vec<u8>>,
-    /// Dedicated blurred phosphor-persistence mask of the Sumerian cuneiform wedges (0..255).
+    /// Dedicated blurred phosphor-persistence mask of the main overlay silhouette (0..255).
     /// Lingers softly on the CRT glass after the violent RF tear & hum surge end.
     pub afterglow_mask: Option<Vec<u8>>,
 }
@@ -60,38 +60,41 @@ impl BleedOverlay {
         let seed = hash_u32(seq.wrapping_mul(0x9E37_79B9) ^ time_salt);
 
         let all_kinds = [
-            CuneiformKind::Dingir,
-            CuneiformKind::Kur,
-            CuneiformKind::Namti,
-            CuneiformKind::Tablet,
+            GlyphKind::Star,
+            GlyphKind::Triad,
+            GlyphKind::Lattice,
+            GlyphKind::Slab,
         ];
         let rotating_kind = all_kinds[(seq as usize) % all_kinds.len()];
 
         let (src_w, src_h, frames, afterglow_mask) = match trimmed.to_ascii_lowercase().as_str() {
-            "" | "entity" | "zalgo" | "cuneiform" | "scream" | "face" => {
-                let (f, glow) = gen_zalgo_cuneiform_bundle(rotating_kind, seed, 4);
+            "" | "glitch" | "rf" | "static" | "entity" => {
+                let (f, glow) = gen_glitch_glyph_bundle(rotating_kind, seed, 4);
                 (BLEED_W, BLEED_H, f, Some(glow))
             }
-            "dingir" | "an" | "star" => {
-                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Dingir, seed, 4);
+            "star" | "burst" => {
+                let (f, glow) = gen_glitch_glyph_bundle(GlyphKind::Star, seed, 4);
                 (BLEED_W, BLEED_H, f, Some(glow))
             }
-            "kur" | "eye" | "iris" | "abyss" => {
-                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Kur, seed, 4);
+            "triad" | "eye" | "chevron" => {
+                let (f, glow) = gen_glitch_glyph_bundle(GlyphKind::Triad, seed, 4);
                 (BLEED_W, BLEED_H, f, Some(glow))
             }
-            "namti" | "gil" | "life" => {
-                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Namti, seed, 4);
+            "lattice" | "grid" | "core" => {
+                let (f, glow) = gen_glitch_glyph_bundle(GlyphKind::Lattice, seed, 4);
                 (BLEED_W, BLEED_H, f, Some(glow))
             }
-            "tablet" | "slab" => {
-                let (f, glow) = gen_zalgo_cuneiform_bundle(CuneiformKind::Tablet, seed, 4);
+            "slab" | "bars" => {
+                let (f, glow) = gen_glitch_glyph_bundle(GlyphKind::Slab, seed, 4);
                 (BLEED_W, BLEED_H, f, Some(glow))
             }
             _ => load_custom_image(trimmed)
-                .map(|(w, h, rgba)| (w, h, vec![rgba], None))
+                .map(|(w, h, rgba)| {
+                    let mask = build_image_afterglow_mask(w, h, &rgba);
+                    (w, h, vec![rgba], Some(mask))
+                })
                 .unwrap_or_else(|| {
-                    let (f, glow) = gen_zalgo_cuneiform_bundle(rotating_kind, seed, 4);
+                    let (f, glow) = gen_glitch_glyph_bundle(rotating_kind, seed, 4);
                     (BLEED_W, BLEED_H, f, Some(glow))
                 }),
         };
@@ -127,7 +130,7 @@ impl BleedOverlay {
         (self.strength * release * flicker).clamp(0.0, 1.0)
     }
 
-    /// Long-persistence CRT phosphor afterglow envelope for the Sumerian cuneiform wedges.
+    /// Long-persistence CRT phosphor afterglow envelope for the overlay silhouette.
     /// Peaks cleanly as the RF flash subsides, then decays over ~3.2s like over-excited red phosphor.
     pub fn afterglow_envelope(&self) -> f32 {
         if self.afterglow_s <= 0.0 || self.afterglow_mask.is_none() {
@@ -151,7 +154,7 @@ impl BleedOverlay {
         (self.strength * persist * tail_fade).clamp(0.0, 1.0)
     }
 
-    /// Composites the torn RF bleed frame (and/or lingering Sumerian phosphor afterglow) onto `base`.
+    /// Composites the torn RF bleed frame (and/or lingering phosphor afterglow) onto `base`.
     pub fn composite_onto(&self, base: &(usize, usize, Vec<u8>)) -> Arc<(usize, usize, Vec<u8>)> {
         let (bw, bh, ref bpix) = *base;
         let mut out = bpix.clone();
@@ -164,7 +167,7 @@ impl BleedOverlay {
         let same_size = bw == self.src_w && bh == self.src_h;
 
         // Fast, clean post-flash phase: NO horizontal tearing, NO dark veil, NO snow —
-        // only the ghostly crimson Sumerian cuneiform symbol slowly fading from the CRT phosphor!
+        // only the ghostly crimson overlay silhouette slowly fading from the CRT phosphor!
         if env <= 0.01 {
             if let Some(ref mask) = self.afterglow_mask {
                 // Color cools from bright crimson-rose -> deep ember-red -> dark maroon as phosphor fades
@@ -220,7 +223,7 @@ impl BleedOverlay {
             };
 
             // Dramatic horizontal-hold sync tearing: jagged multi-band horizontal rips across
-            // BOTH the underlying terminal image AND the bleeding cuneiform/Zalgo overlay!
+            // BOTH the underlying terminal image AND the bleeding RF overlay!
             let band = (y / 9) as u32;
             let b_hash =
                 hash_u32(band.wrapping_mul(2654435761) ^ frame_seed.wrapping_mul(374761393));
@@ -283,7 +286,7 @@ impl BleedOverlay {
                 let mut r = br * (1.0 - mix_a) + sr * mix_a + grain + snow;
                 let mut g = bg * (1.0 - mix_a) + sg * mix_a + grain + snow;
                 let mut b = bb * (1.0 - mix_a) + sb * mix_a + grain + snow;
-                // Blend in the lingering cuneiform phosphor glow during the release tail for a seamless handoff!
+                // Blend in the lingering phosphor glow during the release tail for a seamless handoff!
                 if glow > 0.01 && env < 0.75 {
                     if let Some(ref mask) = self.afterglow_mask {
                         let m = mask[srow_off + sx] as f32 / 255.0;
@@ -330,7 +333,7 @@ fn hash_u32(mut x: u32) -> u32 {
 }
 
 // ============================================================================
-// Parametric Sumerian Cuneiform Wedge Geometry
+// Parametric Geometric Wedge Glyph Geometry
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -428,10 +431,10 @@ impl Wedge {
     }
 }
 
-fn wedges_for_kind(kind: CuneiformKind) -> Vec<Wedge> {
+fn wedges_for_kind(kind: GlyphKind) -> Vec<Wedge> {
     match kind {
-        CuneiformKind::Dingir => vec![
-            // 𒀭 DINGIR: colossal 8-point crossed-wedge star + twin flanking guard wedges
+        GlyphKind::Star => vec![
+            // 8-point crossed geometric starburst + twin flanking vertical accents
             // Vertical central spear
             Wedge::straight(0.0, -0.82, 0.0, 0.84, 0.16, 0.055),
             // Horizontal central beam
@@ -440,23 +443,23 @@ fn wedges_for_kind(kind: CuneiformKind) -> Vec<Wedge> {
             Wedge::straight(-0.68, -0.62, 0.66, 0.62, 0.15, 0.048),
             // Diagonal SW -> NE
             Wedge::straight(-0.68, 0.62, 0.66, -0.62, 0.15, 0.048),
-            // Left & right twin Winkelhaken determinative accents
+            // Left & right twin corner accents
             Wedge::hook(-1.12, -0.34, -0.82, -0.34, 0.16),
             Wedge::hook(-1.12, 0.34, -0.82, 0.34, 0.16),
             Wedge::straight(0.96, -0.52, 0.96, 0.54, 0.12, 0.042),
         ],
-        CuneiformKind::Kur => vec![
-            // 𒆳 KUR + 𒅆 IGI: three looming mountain Winkelhaken wedges + piercing horizontal eye-wedge
+        GlyphKind::Triad => vec![
+            // Three geometric chevron wedges + top/bottom frame bars
             Wedge::hook(-0.92, 0.28, -0.18, 0.28, 0.36),
             Wedge::hook(-0.34, -0.26, 0.42, -0.26, 0.38),
             Wedge::hook(0.18, 0.28, 0.96, 0.28, 0.36),
-            // Crown vertical & lower cross-bar anchoring the abyssal sigil
+            // Crown vertical & lower cross-bar
             Wedge::straight(-0.76, -0.74, 0.76, -0.74, 0.12, 0.040),
             Wedge::straight(-0.82, 0.74, 0.82, 0.74, 0.12, 0.040),
             Wedge::straight(0.88, -0.68, 0.88, 0.68, 0.14, 0.048),
         ],
-        CuneiformKind::Namti => vec![
-            // 𒋾 TI + 𒄀 GI: fierce triple horizontal spearhead colliding with crossed vertical ribs
+        GlyphKind::Lattice => vec![
+            // Triple horizontal beams colliding with crossed vertical ribs
             Wedge::straight(-1.05, -0.30, 0.98, -0.30, 0.15, 0.048),
             Wedge::straight(-1.05, 0.02, 1.04, 0.02, 0.17, 0.055),
             Wedge::straight(-1.05, 0.34, 0.98, 0.34, 0.15, 0.048),
@@ -467,9 +470,9 @@ fn wedges_for_kind(kind: CuneiformKind) -> Vec<Wedge> {
             Wedge::straight(0.42, -0.76, 0.42, 0.78, 0.15, 0.050),
             Wedge::straight(0.76, -0.76, 0.76, 0.78, 0.15, 0.050),
         ],
-        CuneiformKind::Tablet => vec![
-            // Carved 3-register Sumerian tablet incantation (rows of bold wedge signs)
-            // Register 1 (top): DINGIR + wedge cluster
+        GlyphKind::Slab => vec![
+            // 3-register carved geometric block slab
+            // Register 1 (top)
             Wedge::straight(-0.86, -0.62, -0.36, -0.62, 0.11, 0.036),
             Wedge::straight(-0.62, -0.82, -0.62, -0.40, 0.11, 0.036),
             Wedge::straight(-0.78, -0.76, -0.44, -0.46, 0.09, 0.030),
@@ -477,14 +480,14 @@ fn wedges_for_kind(kind: CuneiformKind) -> Vec<Wedge> {
             Wedge::straight(0.32, -0.80, 0.32, -0.42, 0.11, 0.036),
             Wedge::straight(0.54, -0.80, 0.54, -0.42, 0.11, 0.036),
             Wedge::straight(0.24, -0.62, 0.88, -0.62, 0.11, 0.036),
-            // Register 2 (middle): monumental GIŠ.GÍN.MAŠ triad
+            // Register 2 (middle)
             Wedge::straight(-0.96, -0.02, -0.26, -0.02, 0.13, 0.042),
             Wedge::straight(-0.62, -0.22, -0.62, 0.22, 0.12, 0.040),
             Wedge::hook(-0.14, -0.10, 0.20, -0.10, 0.16),
             Wedge::hook(-0.14, 0.12, 0.20, 0.12, 0.16),
             Wedge::straight(0.34, -0.22, 0.86, 0.20, 0.12, 0.040),
             Wedge::straight(0.34, 0.20, 0.86, -0.22, 0.12, 0.040),
-            // Register 3 (bottom): deep seal wedges
+            // Register 3 (bottom)
             Wedge::hook(-0.92, 0.60, -0.56, 0.60, 0.19),
             Wedge::hook(-0.48, 0.60, -0.12, 0.60, 0.19),
             Wedge::straight(0.06, 0.42, 0.06, 0.82, 0.12, 0.038),
@@ -495,27 +498,27 @@ fn wedges_for_kind(kind: CuneiformKind) -> Vec<Wedge> {
     }
 }
 
-const CURSED_WHISPERS: &[&str] = &[
-    "U+1202D // DINGIR",
-    "GI.IL.GA.MES",
-    "TABLET XI :: CORRUPT",
-    "DO NOT EXCISE",
-    "IT STILL READS",
-    "0x12000 // BREACH",
-    "WE ARE THE TABLET",
-    "AN.KI :: NO CARRIER",
-    "KUR.NU.GI.A",
-    "DO NOT CUT THE VEIN",
+const RF_GLITCH_STRINGS: &[&str] = &[
+    "NO CARRIER // 0xFF",
+    "SYNC LOST",
+    "RF INTERFERENCE",
+    "SIGNAL CORRUPT",
+    "CARRIER DRIFT",
+    "FRAME DROP",
+    "HORIZ HOLD ERR",
+    "BUFFER FAULT",
+    "CO-CHANNEL BLEED",
+    "V-SYNC UNLOCK",
 ];
 
 // ============================================================================
-// Crisp 8x16 Terminal ASCII, Block-Element & Zalgo Diacritic Rasterizer
+// Crisp 8x16 Terminal ASCII, Block-Element & Combining-Mark Glitch Rasterizer
 // ============================================================================
 
-/// Generates `num_frames` writhing `800x600` RGBA frames of giant ASCII-block cuneiform + Zalgo,
-/// plus a dedicated blurred CRT phosphor-persistence afterglow mask of the Sumerian symbol itself.
-pub fn gen_zalgo_cuneiform_bundle(
-    kind: CuneiformKind,
+/// Generates `num_frames` writhing `800x600` RGBA frames of giant ASCII-block glitch glyphs,
+/// plus a dedicated blurred CRT phosphor-persistence afterglow mask of the silhouette.
+pub fn gen_glitch_glyph_bundle(
+    kind: GlyphKind,
     seed: u32,
     num_frames: usize,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -542,7 +545,7 @@ pub fn gen_zalgo_cuneiform_bundle(
         }
     }
 
-    // Also find top/bottom boundary cells of the cuneiform mass for dramatic Zalgo drip roots
+    // Also find top/bottom boundary cells of the glyph mass for dramatic glitch drip roots
     let mut is_body = vec![false; GRID_COLS * GRID_ROWS];
     for i in 0..cell_quads.len() {
         let q = cell_quads[i];
@@ -552,17 +555,34 @@ pub fn gen_zalgo_cuneiform_bundle(
     let frames = (0..num_frames)
         .map(|fi| {
             let fseed = hash_u32(seed ^ (fi as u32).wrapping_mul(0x85EB_CA6B));
-            render_zalgo_cuneiform_frame(kind, &cell_quads, &is_body, fseed)
+            render_glitch_glyph_frame(kind, &cell_quads, &is_body, fseed)
         })
         .collect();
 
-    let afterglow_mask = build_cuneiform_afterglow_mask(&cell_quads);
+    let afterglow_mask = build_glyph_afterglow_mask(&cell_quads);
     (frames, afterglow_mask)
 }
 
-/// Builds a crisp-core + soft-phosphor-halo `800x600` mask of ONLY the Sumerian cuneiform blocks
-/// so the symbol lingers on the CRT glass like over-excited long-persistence red phosphor.
-fn build_cuneiform_afterglow_mask(cell_quads: &[[f32; 4]]) -> Vec<u8> {
+/// Builds a luminance-based phosphor afterglow mask for any custom loaded RF bleed image.
+fn build_image_afterglow_mask(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
+    let mut mask = vec![0u8; w * h];
+    for i in 0..(w * h) {
+        let p = i * 4;
+        if p + 3 < rgba.len() {
+            let r = rgba[p] as f32;
+            let g = rgba[p + 1] as f32;
+            let b = rgba[p + 2] as f32;
+            let a = rgba[p + 3] as f32 / 255.0;
+            let luma = (0.45 * r + 0.35 * g + 0.20 * b) * a;
+            mask[i] = ((luma - 28.0).max(0.0) * 1.15).clamp(0.0, 255.0) as u8;
+        }
+    }
+    mask
+}
+
+/// Builds a crisp-core + soft-phosphor-halo `800x600` mask of the main overlay blocks
+/// so the silhouette lingers on the CRT glass like over-excited long-persistence red phosphor.
+fn build_glyph_afterglow_mask(cell_quads: &[[f32; 4]]) -> Vec<u8> {
     let mut core = vec![0u8; BLEED_W * BLEED_H];
     for row in 0..GRID_ROWS {
         for col in 0..GRID_COLS {
@@ -637,16 +657,16 @@ fn build_cuneiform_afterglow_mask(cell_quads: &[[f32; 4]]) -> Vec<u8> {
     halo
 }
 
-fn render_zalgo_cuneiform_frame(
-    kind: CuneiformKind,
+fn render_glitch_glyph_frame(
+    kind: GlyphKind,
     cell_quads: &[[f32; 4]],
     is_body: &[bool],
     seed: u32,
 ) -> Vec<u8> {
     let mut buf = vec![0u8; BLEED_W * BLEED_H * 4];
 
-    // 1. Dark spectral CRT veil (lets underlying Neovim text haunt through faintly while
-    //    making the crimson/bone ASCII cuneiform & Zalgo tendrils punch violently!)
+    // 1. Dark spectral CRT veil (lets underlying image show through faintly while
+    //    making the crimson/bone ASCII glitch blocks & tendrils punch violently!)
     for y in 0..BLEED_H {
         let fy = (y as f32 / BLEED_H as f32) * 2.0 - 1.0;
         let scan_dim = if (y & 1) == 0 { 1.0 } else { 0.86 };
@@ -661,8 +681,8 @@ fn render_zalgo_cuneiform_frame(
         }
     }
 
-    // 2. For Tablet mode, draw trembling horizontal carved register divider bars (`═╬═`)
-    if kind == CuneiformKind::Tablet {
+    // 2. For Slab mode, draw trembling horizontal register divider bars (`═╬═`)
+    if kind == GlyphKind::Slab {
         for &div_row in &[12usize, 24usize] {
             for col in 4..(GRID_COLS - 4) {
                 let h = hash_u32(seed ^ (col as u32).wrapping_mul(7919) ^ (div_row as u32));
@@ -703,7 +723,7 @@ fn render_zalgo_cuneiform_frame(
         }
     }
 
-    // 4. Monumental ASCII-Block Cuneiform Body + Chromatic Glitch Edges
+    // 4. Monumental ASCII-Block Glyph Body + Chromatic Glitch Edges
     for row in 0..GRID_ROWS {
         for col in 0..GRID_COLS {
             let idx = row * GRID_COLS + col;
@@ -735,7 +755,7 @@ fn render_zalgo_cuneiform_frame(
 
             let ch = if mask == 0b1111 {
                 if interior && (h & 0x0F) == 0 {
-                    // Occasional cursed ASCII glyph etched inside the solid cuneiform block!
+                    // Occasional glitch ASCII character etched inside the solid block!
                     let etched = ['▓', '╬', '#', '@', '█', '▓', '%'];
                     etched[((h >> 4) as usize) % etched.len()]
                 } else if !interior && (h & 3) == 0 {
@@ -800,7 +820,7 @@ fn render_zalgo_cuneiform_frame(
         }
     }
 
-    // 5. Erupting Upward & Dripping Downward ZALGO Tendrils from the Cuneiform Edges!
+    // 5. Erupting Upward & Dripping Downward Glitch Tendrils from the Block Edges!
     for col in 1..(GRID_COLS - 1) {
         let col_h = hash_u32(seed ^ (col as u32).wrapping_mul(1597334677));
         // Skip some columns so tendrils form creepy uneven stalactite/stalagmite clusters
@@ -872,7 +892,7 @@ fn render_zalgo_cuneiform_frame(
         if (sh & 3) == 3 {
             continue; // 3 of 4 slots active on average for organic asymmetry
         }
-        let text = CURSED_WHISPERS[((sh >> 4) as usize) % CURSED_WHISPERS.len()];
+        let text = RF_GLITCH_STRINGS[((sh >> 4) as usize) % RF_GLITCH_STRINGS.len()];
         let jitter_c = ((sh >> 12) % 9) as usize;
         let start_col = (base_col + jitter_c).min(GRID_COLS.saturating_sub(text.len() + 2));
         for (ci, ch) in text.chars().enumerate() {
@@ -1213,8 +1233,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bleed_overlay_generates_zalgo_cuneiform_and_composites_onto_frame() {
-        for kind in ["entity", "dingir", "kur", "namti", "tablet"] {
+    fn bleed_overlay_generates_glitch_glyphs_and_composites_onto_frame() {
+        for kind in ["glitch", "star", "triad", "lattice", "slab"] {
             let b = BleedOverlay::from_source(kind, 0.3, 0.9);
             assert_eq!((b.src_w, b.src_h), (BLEED_W, BLEED_H));
             assert_eq!(b.frames.len(), 4);
@@ -1224,21 +1244,21 @@ mod tests {
             assert_eq!((comp.0, comp.1), (BLEED_W, BLEED_H));
             assert!(
                 comp.2.chunks_exact(4).any(|px| px[0] > 180),
-                "cuneiform/zalgo red highlights should bleed through for {kind}"
+                "RF bleed red highlights should bleed through for {kind}"
             );
         }
 
         // Verify post-flash phosphor afterglow lingers cleanly after duration_s elapses
-        let mut b = BleedOverlay::from_source("dingir", 0.25, 0.9);
+        let mut b = BleedOverlay::from_source("star", 0.25, 0.9);
         b.started_at = Instant::now() - std::time::Duration::from_millis(600);
         assert_eq!(b.envelope(), 0.0, "violent tear/hum envelope must end after duration_s");
-        assert!(!b.is_finished(), "cuneiform phosphor afterglow should still be lingering");
+        assert!(!b.is_finished(), "phosphor afterglow should still be lingering");
         assert!(b.afterglow_envelope() > 0.2, "afterglow envelope should be smoothly glowing");
         let base = (BLEED_W, BLEED_H, vec![12u8; BLEED_W * BLEED_H * 4]);
         let comp = b.composite_onto(&base);
         assert!(
             comp.2.chunks_exact(4).any(|px| px[0] > 70 && px[1] < 60),
-            "lingering crimson cuneiform afterglow should burn warmly onto the buffer"
+            "lingering crimson afterglow should burn warmly onto the buffer"
         );
     }
 }

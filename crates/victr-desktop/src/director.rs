@@ -728,25 +728,25 @@ pub fn dispatch_live_osc(
             return Some(DirectorAction::Chyron { artist, title, sub, duration });
         }
         "bleed" | "subliminal" => {
-            let source = msg.args.first().and_then(|a| a.as_str()).unwrap_or("entity").to_string();
+            let source = msg.args.first().and_then(|a| a.as_str()).unwrap_or("glitch").to_string();
             let duration = msg.args.get(1).and_then(|a| a.as_f32()).unwrap_or(0.24).clamp(0.05, 3.0);
             let strength = msg.args.get(2).and_then(|a| a.as_f32()).unwrap_or(0.85).clamp(0.1, 1.0);
             return Some(DirectorAction::Bleed { source, duration, strength });
         }
         "ping" | "beep" | "bell" => {
             let kind = match msg.args.first().and_then(|a| a.as_str()).unwrap_or("comms").to_ascii_lowercase().as_str() {
-                "comms" | "partner" | "mara" | "lloydm" | "chat" => 1,
+                "comms" | "partner" | "chat" => 1,
                 "ids" | "alert" | "warn" | "error" => 3,
-                "barrowe" | "ghost" | "tty0" | "eerie" => 4,
+                "ghost" | "eerie" | "low" | "dark" => 4,
                 _ => 2,
             };
             return Some(DirectorAction::Ping(kind));
         }
         "tick" | "boop" | "pip" => {
             let kind = match msg.args.first().and_then(|a| a.as_str()).unwrap_or("comms").to_ascii_lowercase().as_str() {
-                "comms" | "partner" | "mara" | "lloydm" | "chat" => 1,
+                "comms" | "partner" | "chat" => 1,
                 "ids" | "alert" | "warn" | "error" => 3,
-                "barrowe" | "ghost" | "tty0" | "eerie" => 4,
+                "ghost" | "eerie" | "low" | "dark" => 4,
                 _ => 2,
             };
             return Some(DirectorAction::Tick(kind));

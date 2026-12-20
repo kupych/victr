@@ -926,7 +926,7 @@ impl CrtApp {
             retro_last_sync_jolt_seq: 0,
             capture_player: None,
             terminal_player: None,
-            terminal_cmd_input: "./vim-excise/gilgame.sh".to_string(),
+            terminal_cmd_input: std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string()),
             terminal_error: String::new(),
             bleed_overlay: None,
             osc_ping_seq: 0,
@@ -7818,18 +7818,18 @@ impl CrtApp {
 
         ui.add_space(6.0);
 
-        // ---- Built-in High-Res DEC VT100+ Color CRT Terminal (PTY)
+        // ---- Built-in High-Res Sitron RI200c Color CRT Terminal (PTY)
         let term_hdr = if self.terminal_player.is_some() {
-            "DEC VT100+ CRT Terminal (LIVE)".to_string()
+            "Sitron RI200c CRT Terminal (LIVE)".to_string()
         } else {
-            "DEC VT100+ CRT Terminal (PTY — Shell / Vim / gilgame.sh)".to_string()
+            "Sitron RI200c CRT Terminal (PTY — Shell / CLI / TUI)".to_string()
         };
         egui::CollapsingHeader::new(RichText::new(term_hdr).strong())
             .id_salt("tab_crt_terminal")
             .default_open(true)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Run any interactive terminal program directly inside the CRT phosphor at crisp 96x28 RGB resolution with direct keyboard input (Alt+S opens Settings, F11 Fullscreen).")
+                    RichText::new("Run any interactive shell, retro CLI game, or TUI app directly inside the CRT phosphor at crisp 92x29 pixel-perfect resolution (Alt+S opens Settings, F11 Fullscreen).")
                         .weak()
                         .small(),
                 );
@@ -12335,7 +12335,7 @@ impl CrtApp {
                 rp.key_mask.store(0, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // Forward keyboard directly into the active CRT PTY terminal (Vim, shell, gilgame.sh, etc.)
+        // Forward keyboard directly into the active CRT PTY terminal (shell, vim, CLI games, etc.)
         let mut remote_consumed = false;
         if terminal_captures_keys {
             if let Some(tp) = &self.terminal_player {

@@ -356,7 +356,7 @@ impl Runtime {
         if let Some(port) = cli.osc_port {
             app.start_osc_server(port);
         } else if cli.terminal_cmd.is_some() {
-            // Auto-enable OSC on UDP :9000 so terminal programs like gilgame.sh can drive CRT chaos live!
+            // Auto-enable OSC on UDP :9000 so terminal programs can drive CRT effects live!
             app.start_osc_server(9000);
         }
         if let Some(ref term_cmd) = cli.terminal_cmd {
