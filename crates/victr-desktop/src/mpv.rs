@@ -50,6 +50,8 @@ enum Cmd {
     CycleAudio,
     CycleSub,
     Key(String),
+    #[cfg(test)]
+    ForceReloadAt(f64),
     Stop,
 }
 
@@ -372,6 +374,19 @@ fn next_stall_recovery(stall_recoveries: &mut u32, is_seekable: bool) -> Option<
     })
 }
 
+/// Returns whether a libmpv `MPV_EVENT_END_FILE` with the given `mpv_end_file_reason`
+/// represents a real end-of-playback (which may trigger episode auto-advance) rather
+/// than an internal replacement (`loadfile ... replace`) or playlist redirect.
+fn end_file_should_mark_ended(reason: c_int, reloading_for_recovery: bool) -> bool {
+    if reason == END_FILE_REASON_REDIRECT {
+        return false;
+    }
+    if reason == END_FILE_REASON_STOP && reloading_for_recovery {
+        return false;
+    }
+    true
+}
+
 /// Baseline DSP pipeline latency compensation (in seconds) when routing audio through `AudioRing` + sink:
 /// ~55 ms steady-state pcm_pipe + ~45 ms AudioRing + ~5 ms block + ~21 ms out pipe + ~35 ms sink
 /// minus ~21 ms video presentation latency ≈ 140 ms net audio lag -> advance audio by -0.14 s.
@@ -571,6 +586,16 @@ struct MpvEvent {
     reply_userdata: u64,
     data: *mut c_void,
 }
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+}
+
+const END_FILE_REASON_STOP: c_int = 2;
+const END_FILE_REASON_ERROR: c_int = 4;
+const END_FILE_REASON_REDIRECT: c_int = 5;
 
 type Handle = *mut c_void;
 type RenderCtx = *mut c_void;
@@ -879,6 +904,7 @@ fn run_libmpv(
         let mut preferred_aid: Option<String> = None;
         let mut was_paused = false;
         let mut file_ended_event = false;
+        let mut reloading_for_recovery = false;
         'outer: loop {
             // Drain pending commands and coalesce consecutive relative seeks so remote HTTP streams
             // never accumulate a backlog of overlapping range requests.
@@ -1133,6 +1159,20 @@ fn run_libmpv(
                                     was_paused = p;
                                 }
                             }
+                            #[cfg(test)]
+                            Cmd::ForceReloadAt(pos) => {
+                                reattach_aid_on_restart = false;
+                                reloading_for_recovery = true;
+                                silent_play_since = None;
+                                healthy_audio_since = None;
+                                audio.drain_pipe();
+                                audio.clear();
+                                let reload_opts = format_reload_options(Some(pos), preferred_aid.as_deref());
+                                if cmd(&["loadfile", src, "replace", "-1", &reload_opts]) < 0 {
+                                    cmd(&["loadfile", src, "replace", &reload_opts]);
+                                }
+                                sh.lock().unwrap().seeking = true;
+                            }
                             Cmd::Seek(_) | Cmd::SeekFast(_) => {}
                         }
                     }
@@ -1160,6 +1200,7 @@ fn run_libmpv(
                     EV_SHUTDOWN => break 'outer,
                     EV_FILE_LOADED => {
                         file_ended_event = false;
+                        reloading_for_recovery = false;
                         silent_play_since = None;
                         healthy_audio_since = None;
                         let mut s = sh.lock().unwrap();
@@ -1176,11 +1217,24 @@ fn run_libmpv(
                         sh.lock().unwrap().seeking = false;
                     }
                     EV_END_FILE => {
+                        let (reason, file_err) = if !(*ev).data.is_null() {
+                            let ef = &*((*ev).data as *const MpvEventEndFile);
+                            (ef.reason, ef.error)
+                        } else {
+                            (0, 0)
+                        };
+                        if !end_file_should_mark_ended(reason, reloading_for_recovery) {
+                            // `loadfile ... replace` (STOP) during stall recovery or playlist REDIRECT:
+                            // the replacement file is loading next — never flip `ended = true` or
+                            // autoplay will skip to the next episode!
+                            continue;
+                        }
+                        reloading_for_recovery = false;
                         file_ended_event = true;
                         let mut s = sh.lock().unwrap();
                         s.ended = true;
                         s.seeking = false;
-                        if (*ev).error < 0 || s.frame_no == 0 {
+                        if reason == END_FILE_REASON_ERROR || file_err < 0 || (*ev).error < 0 || s.frame_no == 0 {
                             s.status = "mpv couldn't play that (check the path or URL).".into();
                         } else {
                             s.status = "Finished.".into();
@@ -1346,6 +1400,7 @@ fn run_libmpv(
                                 prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                             }
                             StallRecoveryAction::ReloadSource => {
+                                reloading_for_recovery = true;
                                 audio.drain_pipe();
                                 audio.clear();
                                 let reload_opts = format_reload_options(
@@ -1382,7 +1437,7 @@ fn run_libmpv(
                 }
                 // Because `keep-open=yes` holds the final frame instead of emitting EV_END_FILE,
                 // watch mpv's `eof-reached` flag so episode auto-advance triggers cleanly at EOF.
-                if eof_reached && !is_seeking && s.frame_no > 0 {
+                if !reloading_for_recovery && eof_reached && !is_seeking && s.frame_no > 0 {
                     s.ended = true;
                     s.status = "Finished.".into();
                 } else if !file_ended_event && s.ended && !eof_reached {
@@ -1766,6 +1821,8 @@ fn run_cli(
                 Ok(Cmd::Volume(v)) => volume = v,
                 Ok(Cmd::AudioDelay(_)) | Ok(Cmd::CycleAudio) | Ok(Cmd::CycleSub) => {}
                 Ok(Cmd::Crop(c)) => crop = c,
+                #[cfg(test)]
+                Ok(Cmd::ForceReloadAt(_)) => {}
                 Ok(Cmd::Stop) | Err(_) => return Ok(()),
             }
         }
@@ -1866,6 +1923,8 @@ fn run_cli(
                         kill_child(&mut audio_p);
                         continue 'restart;
                     }
+                    #[cfg(test)]
+                    Cmd::ForceReloadAt(_) => {}
                 }
             }
             // pace frames at 59.94 per second against the wall clock (the sound process runs on its own)
@@ -2013,6 +2072,84 @@ mod tests {
         );
         assert_eq!(live_attempts, 2);
         assert_eq!(next_stall_recovery(&mut live_attempts, false), None);
+
+        assert!(end_file_should_mark_ended(0 /* EOF */, false));
+        assert!(end_file_should_mark_ended(0 /* EOF */, true));
+        assert!(end_file_should_mark_ended(END_FILE_REASON_ERROR, true));
+        assert!(!end_file_should_mark_ended(END_FILE_REASON_STOP, true));
+        assert!(end_file_should_mark_ended(END_FILE_REASON_STOP, false));
+        assert!(!end_file_should_mark_ended(END_FILE_REASON_REDIRECT, false));
+    }
+
+    #[test]
+    fn libmpv_recovery_reload_keeps_ended_false_and_resumes_audio() {
+        let Some(ff) = find_ffmpeg() else { return };
+        let tmp = std::env::temp_dir().join(format!("victr_test_reload_{}.mkv", std::process::id()));
+        let mk = Command::new(ff)
+            .args([
+                "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=15:r=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=15:sample_rate=48000",
+                "-c:v", "mpeg2video",
+                "-c:a", "aac",
+            ])
+            .arg(&tmp)
+            .status();
+        let Ok(st) = mk else { return };
+        if !st.success() {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let ring = AudioRing::new();
+        let player = Player::start(
+            &tmp.to_string_lossy(),
+            StartOpts {
+                volume: 100.0,
+                crop: false,
+                start: 0.0,
+                user_config: false,
+                audio_delay: 0.0,
+                audio_lang: "eng,en".into(),
+                sub_lang: "eng,en".into(),
+            },
+            Some(ring.clone()),
+        );
+        // Wait for initial playback to start producing video + audio.
+        let t0 = Instant::now();
+        let mut started = false;
+        while t0.elapsed() < Duration::from_secs(6) {
+            let sh = player.shared.lock().unwrap();
+            if sh.frame_no > 0 && ring.len() > 1000 {
+                started = true;
+                break;
+            }
+            drop(sh);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if started {
+            // Trigger the exact Attempt-2 `loadfile ... replace -1 start=7.50` reload path.
+            let _ = player.tx.send(Cmd::ForceReloadAt(7.5));
+            let t1 = Instant::now();
+            let mut resumed_near_target = false;
+            let mut saw_ended = false;
+            while t1.elapsed() < Duration::from_secs(5) {
+                let sh = player.shared.lock().unwrap();
+                if sh.ended {
+                    saw_ended = true;
+                    break;
+                }
+                if sh.pos >= 6.5 && !sh.seeking && ring.len() > 1000 {
+                    resumed_near_target = true;
+                    break;
+                }
+                drop(sh);
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(!saw_ended, "recovery `loadfile replace` must NOT set `ended=true` (would skip to next episode)");
+            assert!(resumed_near_target, "recovery reload should resume near start=7.5s with active audio");
+        }
+        drop(player);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
