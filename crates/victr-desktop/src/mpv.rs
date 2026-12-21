@@ -347,6 +347,31 @@ fn format_reload_options(start: Option<f64>, preferred_aid: Option<&str>) -> Str
     parts.join(",")
 }
 
+/// Recovery step chosen when `ao=pcm` stops producing audio while video keeps advancing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallRecoveryAction {
+    /// Attempt 1 on seekable media: bounce `aid` back on *before* an exact `absolute` seek
+    /// so libmpv seeks video and audio together from the same demuxer position.
+    SeekTogether,
+    /// Attempt 1 on live/unseekable streams: bounce `aid` (`no` -> restore) without seeking.
+    BounceAudioTrack,
+    /// Attempt 2 (final fallback): full `loadfile ... replace` at `cur_pos` (or live edge).
+    ReloadSource,
+}
+
+/// Advances the stall-recovery counter (`0 -> 1 -> 2`) and returns the next recovery action.
+fn next_stall_recovery(stall_recoveries: &mut u32, is_seekable: bool) -> Option<StallRecoveryAction> {
+    if *stall_recoveries >= 2 {
+        return None;
+    }
+    *stall_recoveries += 1;
+    Some(match (*stall_recoveries, is_seekable) {
+        (1, true) => StallRecoveryAction::SeekTogether,
+        (1, false) => StallRecoveryAction::BounceAudioTrack,
+        _ => StallRecoveryAction::ReloadSource,
+    })
+}
+
 /// Baseline DSP pipeline latency compensation (in seconds) when routing audio through `AudioRing` + sink:
 /// ~55 ms steady-state pcm_pipe + ~45 ms AudioRing + ~5 ms block + ~21 ms out pipe + ~35 ms sink
 /// minus ~21 ms video presentation latency ≈ 140 ms net audio lag -> advance audio by -0.14 s.
@@ -847,7 +872,8 @@ fn run_libmpv(
         let mut silent_play_since: Option<Instant> = None;
         let mut healthy_audio_since: Option<Instant> = None;
         let mut stall_recoveries: u32 = 0;
-        let mut last_resync = Instant::now() - Duration::from_secs(10);
+        let mut seek_started_at = Instant::now() - Duration::from_secs(10);
+        let mut last_recovery = Instant::now() - Duration::from_secs(10);
         let mut shuttle_active = false;
         let mut reattach_aid_on_restart = false;
         let mut preferred_aid: Option<String> = None;
@@ -864,7 +890,7 @@ fn run_libmpv(
                                          silent_play_since: &mut Option<Instant>,
                                          healthy_audio_since: &mut Option<Instant>,
                                          stall_recoveries: &mut u32,
-                                         last_resync: &mut Instant| {
+                                         seek_started_at: &mut Instant| {
                 if !in_shuttle {
                     if pcm_pipe.is_some() && pref_aid.as_deref() != Some("no") {
                         if pref_aid.is_none() {
@@ -881,7 +907,7 @@ fn run_libmpv(
                     *silent_play_since = None;
                     *healthy_audio_since = None;
                     *stall_recoveries = 0;
-                    *last_resync = Instant::now();
+                    *seek_started_at = Instant::now();
                 }
             };
             let flush_seek = |pending_seek: &mut f64,
@@ -892,7 +918,7 @@ fn run_libmpv(
                                   silent_play_since: &mut Option<Instant>,
                                   healthy_audio_since: &mut Option<Instant>,
                                   stall_recoveries: &mut u32,
-                                  last_resync: &mut Instant| {
+                                  seek_started_at: &mut Instant| {
                 if pending_seek.abs() > 0.001 {
                     let mode = if *pending_seek_fast { "relative+keyframes" } else { "relative" };
                     detach_audio_for_seek(
@@ -902,7 +928,7 @@ fn run_libmpv(
                         silent_play_since,
                         healthy_audio_since,
                         stall_recoveries,
-                        last_resync,
+                        seek_started_at,
                     );
                     cmd(&["seek", &format!("{:.3}", *pending_seek), mode]);
                     audio.clear();
@@ -932,7 +958,7 @@ fn run_libmpv(
                             &mut silent_play_since,
                             &mut healthy_audio_since,
                             &mut stall_recoveries,
-                            &mut last_resync,
+                            &mut seek_started_at,
                         );
                         match other {
                             Cmd::Stop => break 'outer,
@@ -956,7 +982,7 @@ fn run_libmpv(
                                     &mut silent_play_since,
                                     &mut healthy_audio_since,
                                     &mut stall_recoveries,
-                                    &mut last_resync,
+                                    &mut seek_started_at,
                                 );
                                 cmd(&["seek", &format!("{s:.3}"), "absolute"]);
                                 audio.clear();
@@ -1017,7 +1043,7 @@ fn run_libmpv(
                                         silent_play_since = None;
                                         healthy_audio_since = None;
                                         stall_recoveries = 0;
-                                        last_resync = Instant::now();
+                                        seek_started_at = Instant::now();
                                     }
                                 }
                             }
@@ -1048,7 +1074,7 @@ fn run_libmpv(
                                     silent_play_since = None;
                                     healthy_audio_since = None;
                                     stall_recoveries = 0;
-                                    last_resync = Instant::now();
+                                    seek_started_at = Instant::now();
                                 }
                                 let lang = get_str("current-tracks/audio/lang");
                                 let title = get_str("current-tracks/audio/title");
@@ -1091,7 +1117,7 @@ fn run_libmpv(
                                         &mut silent_play_since,
                                         &mut healthy_audio_since,
                                         &mut stall_recoveries,
-                                        &mut last_resync,
+                                        &mut seek_started_at,
                                     );
                                 }
                                 cmd(&["keypress", &k]);
@@ -1121,7 +1147,7 @@ fn run_libmpv(
                 &mut silent_play_since,
                 &mut healthy_audio_since,
                 &mut stall_recoveries,
-                &mut last_resync,
+                &mut seek_started_at,
             );
             let mut saw_playback_restart = false;
             let mut saw_seek_ev = false;
@@ -1134,6 +1160,8 @@ fn run_libmpv(
                     EV_SHUTDOWN => break 'outer,
                     EV_FILE_LOADED => {
                         file_ended_event = false;
+                        silent_play_since = None;
+                        healthy_audio_since = None;
                         let mut s = sh.lock().unwrap();
                         s.status = "Playing".into();
                         s.ended = false;
@@ -1171,8 +1199,6 @@ fn run_libmpv(
                     prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                     silent_play_since = None;
                     healthy_audio_since = None;
-                    stall_recoveries = 0;
-                    last_resync = Instant::now();
                 } else if !reattach_aid_on_restart {
                     audio.clear();
                 }
@@ -1200,15 +1226,6 @@ fn run_libmpv(
                 let audio_pts = get_f64("audio-pts");
                 let is_paused = paused.unwrap_or(was_paused);
                 let is_seeking = seeking.unwrap_or(false);
-                if reattach_aid_on_restart && !shuttle_active && !is_seeking && last_resync.elapsed() > Duration::from_millis(80) {
-                    reattach_aid_on_restart = false;
-                    audio.drain_pipe();
-                    prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
-                    silent_play_since = None;
-                    healthy_audio_since = None;
-                    stall_recoveries = 0;
-                    last_resync = Instant::now();
-                }
                 audio.set_paused(is_paused && !shuttle_active);
                 let cur_bytes = audio.bytes_in.load(Ordering::Relaxed);
                 let bytes_delta = cur_bytes.saturating_sub(last_poll_bytes);
@@ -1217,6 +1234,17 @@ fn run_libmpv(
                 let pos_advancing = pos.is_some() && last_poll_pos >= 0.0 && (cur_pos - last_poll_pos) > 0.02;
                 if let Some(p) = pos {
                     last_poll_pos = p;
+                }
+                if reattach_aid_on_restart
+                    && !shuttle_active
+                    && (!is_seeking || pos_advancing)
+                    && seek_started_at.elapsed() > Duration::from_millis(250)
+                {
+                    reattach_aid_on_restart = false;
+                    audio.drain_pipe();
+                    prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                    silent_play_since = None;
+                    healthy_audio_since = None;
                 }
 
                 // Track prolonged silent playback while video is actively advancing (PCM pipe only —
@@ -1248,7 +1276,7 @@ fn run_libmpv(
                     && silent_ms >= 900
                     && pos.is_some()
                     && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
-                let prolonged_silence = pcm_pipe.is_some() && silent_ms >= 1800;
+                let prolonged_silence = pcm_pipe.is_some() && silent_ms >= 1400;
                 let severe_desync = pcm_pipe.is_some() && bytes_delta == 0 && silent_ms >= 900 && avsync.abs() > 3.5;
 
                 let is_seekable = !is_live_http && get_flag("seekable").unwrap_or(true);
@@ -1256,73 +1284,85 @@ fn run_libmpv(
                 // normal early pauses during ao_pcm's 1.36s burst resume cleanly from the kernel pipe.
                 if pcm_pipe.is_some() && was_paused && !is_paused && !shuttle_active && !audio_track_disabled {
                     let far_drift = is_seekable && pos.is_some() && audio_pts.is_some_and(|a| (a - cur_pos).abs() > 3.5);
-                    if far_drift && last_resync.elapsed() > Duration::from_secs(2) {
-                        detach_audio_for_seek(
-                            false,
-                            &mut reattach_aid_on_restart,
-                            &mut preferred_aid,
-                            &mut silent_play_since,
-                            &mut healthy_audio_since,
-                            &mut stall_recoveries,
-                            &mut last_resync,
-                        );
-                        cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
-                        audio.clear();
-                    }
-                } else if !audio_track_disabled
-                    && (apts_runaway || prolonged_silence || severe_desync)
-                    && stall_recoveries < 2
-                    && last_resync.elapsed() > Duration::from_secs(4)
-                {
-                    // Self-healing recovery for `delaying audio start` or severe A/V desync:
-                    // On seekable files, re-attach audio before an exact `absolute` seek (or reload at `cur_pos`).
-                    // On live HLS/YouTube streams, NEVER `hr-seek` (which hangs at `seeking=true`) —
-                    // just reset `aid` on attempt 1, or cleanly reload the live edge on attempt 2.
-                    stall_recoveries = stall_recoveries.saturating_add(1);
-                    silent_play_since = None;
-                    healthy_audio_since = None;
-                    last_resync = Instant::now();
-                    if verbose_log {
-                        eprintln!(
-                            "[victr-mpv] audio stall detected (attempt={}, live={}, pos={:.2}, apts={:?}, avsync={:.2}), resyncing…",
-                            stall_recoveries, !is_seekable, cur_pos, audio_pts, avsync
-                        );
-                    }
-                    if stall_recoveries == 1 {
-                        if is_seekable {
-                            detach_audio_for_seek(
-                                false,
-                                &mut reattach_aid_on_restart,
-                                &mut preferred_aid,
-                                &mut silent_play_since,
-                                &mut healthy_audio_since,
-                                &mut stall_recoveries,
-                                &mut last_resync,
-                            );
-                            cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
-                            audio.clear();
-                        } else {
+                    if far_drift && last_recovery.elapsed() > Duration::from_secs(2) {
+                        reattach_aid_on_restart = false;
+                        if preferred_aid.is_none() {
                             if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
                                 preferred_aid = Some(cur_aid);
                             }
-                            prop("aid", "no");
-                            audio.drain_pipe();
-                            prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
                         }
-                    } else if stall_recoveries == 2 {
+                        prop("aid", "no");
                         audio.drain_pipe();
-                        let reload_opts = format_reload_options(
-                            if is_seekable { Some(cur_pos) } else { None },
-                            preferred_aid.as_deref(),
-                        );
-                        if !reload_opts.is_empty() {
-                            // mpv >= 0.38 expects `loadfile <url> <flags> <index> <options>`;
-                            // fall back to the legacy 3-arg form for older libmpv releases.
-                            if cmd(&["loadfile", src, "replace", "-1", &reload_opts]) < 0 {
-                                cmd(&["loadfile", src, "replace", &reload_opts]);
+                        prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                        cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                        audio.clear();
+                        sh.lock().unwrap().seeking = true;
+                        silent_play_since = None;
+                        healthy_audio_since = None;
+                        last_recovery = Instant::now();
+                    }
+                } else if !audio_track_disabled
+                    && (apts_runaway || prolonged_silence || severe_desync)
+                    && last_recovery.elapsed() > Duration::from_millis(2500)
+                {
+                    if let Some(action) = next_stall_recovery(&mut stall_recoveries, is_seekable) {
+                        // Self-healing recovery for `delaying audio start` or severe A/V desync:
+                        // Attempt 1 on seekable media re-attaches `aid` *before* an exact `absolute` seek
+                        // so video & audio seek together (never detaching until after restart, which can
+                        // re-trigger HTTP/MKV `0 B/s` stalls); Attempt 2 reloads the source at `cur_pos`.
+                        // On live HLS/YouTube streams, NEVER `hr-seek` (which hangs at `seeking=true`).
+                        reattach_aid_on_restart = false;
+                        silent_play_since = None;
+                        healthy_audio_since = None;
+                        last_recovery = Instant::now();
+                        if verbose_log {
+                            eprintln!(
+                                "[victr-mpv] audio stall detected (attempt={}, action={action:?}, live={}, pos={:.2}, apts={:?}, avsync={:.2}), resyncing…",
+                                stall_recoveries, !is_seekable, cur_pos, audio_pts, avsync
+                            );
+                        }
+                        match action {
+                            StallRecoveryAction::SeekTogether => {
+                                if preferred_aid.is_none() {
+                                    if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                                        preferred_aid = Some(cur_aid);
+                                    }
+                                }
+                                prop("aid", "no");
+                                audio.drain_pipe();
+                                prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                                cmd(&["seek", &format!("{cur_pos:.3}"), "absolute"]);
+                                audio.clear();
+                                sh.lock().unwrap().seeking = true;
                             }
-                        } else {
-                            cmd(&["loadfile", src, "replace"]);
+                            StallRecoveryAction::BounceAudioTrack => {
+                                if preferred_aid.is_none() {
+                                    if let Some(cur_aid) = get_str("aid").filter(|s| !s.is_empty() && s != "no") {
+                                        preferred_aid = Some(cur_aid);
+                                    }
+                                }
+                                prop("aid", "no");
+                                audio.drain_pipe();
+                                prop("aid", resolve_restore_aid(preferred_aid.as_deref()));
+                            }
+                            StallRecoveryAction::ReloadSource => {
+                                audio.drain_pipe();
+                                audio.clear();
+                                let reload_opts = format_reload_options(
+                                    if is_seekable { Some(cur_pos) } else { None },
+                                    preferred_aid.as_deref(),
+                                );
+                                if !reload_opts.is_empty() {
+                                    // mpv >= 0.38 expects `loadfile <url> <flags> <index> <options>`;
+                                    // fall back to the legacy 3-arg form for older libmpv releases.
+                                    if cmd(&["loadfile", src, "replace", "-1", &reload_opts]) < 0 {
+                                        cmd(&["loadfile", src, "replace", &reload_opts]);
+                                    }
+                                } else {
+                                    cmd(&["loadfile", src, "replace"]);
+                                }
+                                sh.lock().unwrap().seeking = true;
+                            }
                         }
                     }
                 }
@@ -1952,6 +1992,30 @@ mod tests {
     }
 
     #[test]
+    fn stall_recovery_escalates_and_caps_at_reload() {
+        let mut attempts = 0;
+        assert_eq!(next_stall_recovery(&mut attempts, true), Some(StallRecoveryAction::SeekTogether));
+        assert_eq!(attempts, 1);
+        assert_eq!(next_stall_recovery(&mut attempts, true), Some(StallRecoveryAction::ReloadSource));
+        assert_eq!(attempts, 2);
+        assert_eq!(next_stall_recovery(&mut attempts, true), None);
+        assert_eq!(attempts, 2);
+
+        let mut live_attempts = 0;
+        assert_eq!(
+            next_stall_recovery(&mut live_attempts, false),
+            Some(StallRecoveryAction::BounceAudioTrack)
+        );
+        assert_eq!(live_attempts, 1);
+        assert_eq!(
+            next_stall_recovery(&mut live_attempts, false),
+            Some(StallRecoveryAction::ReloadSource)
+        );
+        assert_eq!(live_attempts, 2);
+        assert_eq!(next_stall_recovery(&mut live_attempts, false), None);
+    }
+
+    #[test]
     fn libmpv_shuttle_preserves_non_default_audio_track() {
         let Some(ff) = find_ffmpeg() else { return };
         let tmp = std::env::temp_dir().join(format!("victr_test_dual_audio_{}.mkv", std::process::id()));
@@ -1997,6 +2061,7 @@ mod tests {
             return;
         }
 
+        let ring = AudioRing::new();
         let player = Player::start(
             &tmp.to_string_lossy(),
             StartOpts {
@@ -2008,7 +2073,7 @@ mod tests {
                 audio_lang: "eng,en".into(),
                 sub_lang: "eng,en".into(),
             },
-            None,
+            Some(ring),
         );
         // Wait for first frame so libmpv has loaded tracks.
         let t = Instant::now();
