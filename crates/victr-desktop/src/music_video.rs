@@ -2095,6 +2095,160 @@ fn run_yt_dlp_flat_json(yt_dlp: &Path, query_or_url: &str, max_items: usize) -> 
     Ok(list)
 }
 
+/// Maximum number of videos pulled from a direct YouTube playlist URL during build/sync.
+const YOUTUBE_PLAYLIST_MAX_TRACKS: usize = 500;
+
+/// Merges freshly fetched YouTube playlist tracks against an existing `.m3u` playlist:
+/// - Treats the YouTube playlist order & membership as the source of truth (respecting `blocked_ids`
+///   and deduplicating repeated video IDs).
+/// - Preserves rich chyron metadata (`artist`, `title`, `album`, `year`, `bpm`, `thumbnail_url`)
+///   from `existing` for any video ID already present so syncing never wipes out Deezer/iTunes credits.
+/// - Returns `(merged_tracks, changed, added_count, newly_added_indices)`.
+pub fn merge_youtube_playlist_tracks(
+    fetched: Vec<MusicVideoTrack>,
+    existing: &[MusicVideoTrack],
+    blocked_ids: &[String],
+) -> (Vec<MusicVideoTrack>, bool, usize, Vec<usize>) {
+    let blocked: HashSet<String> = blocked_ids
+        .iter()
+        .map(|b| b.strip_prefix("yt:").unwrap_or(b).to_string())
+        .collect();
+    let existing_by_id: HashMap<String, &MusicVideoTrack> = existing
+        .iter()
+        .filter_map(|t| {
+            let k = extract_youtube_id(&t.youtube_url).unwrap_or_else(|| track_history_key(&t.youtube_url));
+            (!k.is_empty()).then_some((k, t))
+        })
+        .collect();
+    let existing_order: Vec<String> = existing
+        .iter()
+        .map(|t| extract_youtube_id(&t.youtube_url).unwrap_or_else(|| track_history_key(&t.youtube_url)))
+        .collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<MusicVideoTrack> = Vec::new();
+    let mut merged_order: Vec<String> = Vec::new();
+    let mut newly_added_indices: Vec<usize> = Vec::new();
+    let mut added_count = 0usize;
+
+    for mut t in fetched {
+        let id = extract_youtube_id(&t.youtube_url).unwrap_or_else(|| track_history_key(&t.youtube_url));
+        if id.is_empty() || blocked.contains(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(prev) = existing_by_id.get(&id) {
+            if !prev.artist.trim().is_empty() {
+                t.artist = prev.artist.clone();
+            }
+            if !prev.title.trim().is_empty() {
+                t.title = prev.title.clone();
+            }
+            if !prev.album.trim().is_empty() {
+                t.album = prev.album.clone();
+            }
+            if prev.year.is_some() {
+                t.year = prev.year;
+            }
+            if prev.bpm.is_some() {
+                t.bpm = prev.bpm;
+            }
+            if t.thumbnail_url.trim().is_empty() && !prev.thumbnail_url.trim().is_empty() {
+                t.thumbnail_url = prev.thumbnail_url.clone();
+            }
+            if t.duration_secs <= 20.0 && prev.duration_secs > 20.0 {
+                t.duration_secs = prev.duration_secs;
+            }
+        } else {
+            added_count += 1;
+            newly_added_indices.push(merged.len());
+        }
+        merged_order.push(id);
+        merged.push(t);
+    }
+
+    let changed = merged_order != existing_order;
+    (merged, changed, added_count, newly_added_indices)
+}
+
+/// Best-effort zero-API-key chyron enrichment (`album` + `year`) for newly added YouTube playlist
+/// tracks via iTunes Search API. Capped to `max_lookups` so large initial imports stay snappy.
+fn enrich_playlist_tracks_from_itunes(tracks: &mut [MusicVideoTrack], indices: &[usize], max_lookups: usize) {
+    let agent = make_agent();
+    let mut done = 0usize;
+    for &idx in indices {
+        if done >= max_lookups {
+            break;
+        }
+        let Some(t) = tracks.get_mut(idx) else { continue };
+        if !t.album.trim().is_empty() && t.year.is_some() {
+            continue;
+        }
+        if t.artist.trim().is_empty() || t.title.trim().is_empty() {
+            continue;
+        }
+        done += 1;
+        let query = format!("{} {}", t.artist.trim(), t.title.trim());
+        let Some(val) = get_json_value(
+            &agent,
+            &format!(
+                "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=5",
+                url_encode(&query)
+            ),
+        ) else {
+            continue;
+        };
+        let Some(arr) = val.get("results").and_then(|r| r.as_array()) else {
+            continue;
+        };
+        let title_toks: HashSet<String> = significant_tokens(&t.title).into_iter().collect();
+        for item in arr {
+            let cand_artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let cand_title = item.get("trackName").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if cand_artist.is_empty() || cand_title.is_empty() {
+                continue;
+            }
+            if !deezer_artist_name_matches(&t.artist, cand_artist) {
+                continue;
+            }
+            let cand_toks = significant_tokens(cand_title);
+            if !title_toks.is_empty() && !cand_toks.iter().any(|tok| title_toks.contains(tok)) {
+                continue;
+            }
+            if t.album.trim().is_empty() {
+                if let Some(alb) = item.get("collectionName").and_then(|v| v.as_str()).map(str::trim) {
+                    if !alb.is_empty() {
+                        t.album = alb.to_string();
+                    }
+                }
+            }
+            if t.year.is_none() {
+                t.year = item.get("releaseDate").and_then(|v| v.as_str()).and_then(parse_year_prefix);
+            }
+            break;
+        }
+    }
+}
+
+/// Converts raw `yt-dlp --flat-playlist` entries into `MusicVideoTrack` items.
+fn yt_candidates_to_tracks(entries: Vec<YtCandidate>) -> Vec<MusicVideoTrack> {
+    entries
+        .into_iter()
+        .map(|c| {
+            let (artist, title) = split_artist_title(&c.title, &c.channel);
+            MusicVideoTrack {
+                artist,
+                title,
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: c.duration_secs.filter(|&d| d > 20.0).unwrap_or(230.0),
+                youtube_url: format!("https://www.youtube.com/watch?v={}", c.id),
+                thumbnail_url: c.thumbnail,
+            }
+        })
+        .collect()
+}
+
 /// Executes the full spec -> track discovery -> YouTube sourcing -> `.m3u` build pipeline.
 pub fn build_playlist_from_spec(
     spec: &MusicVideoChannelSpec,
@@ -2113,26 +2267,20 @@ pub fn build_playlist_from_spec(
         .map(|b| b.strip_prefix("yt:").unwrap_or(b).to_string())
         .collect();
 
-    // Direct YouTube Playlist URL path
+    // Direct YouTube Playlist URL path (source of truth: pulls full playlist up to 500 tracks,
+    // preserves rich album/year/bpm metadata from existing `.m3u`, and enriches newly added songs).
     if !spec.playlist_url.trim().is_empty() {
         progress("Fetching YouTube playlist…".into());
-        let entries = run_yt_dlp_flat_json(&yt_dlp, spec.playlist_url.trim(), want)?;
-        for c in entries {
-            if !seen_ids.insert(c.id.clone()) {
-                continue;
-            }
-            let (artist, title) = split_artist_title(&c.title, &c.channel);
-            resolved.push(MusicVideoTrack {
-                artist,
-                title,
-                album: String::new(),
-                year: None,
-                bpm: None,
-                duration_secs: c.duration_secs.filter(|&d| d > 20.0).unwrap_or(230.0),
-                youtube_url: format!("https://www.youtube.com/watch?v={}", c.id),
-                thumbnail_url: c.thumbnail,
-            });
+        let existing = load_m3u_file(&m3u_path).unwrap_or_default();
+        let entries = run_yt_dlp_flat_json(&yt_dlp, spec.playlist_url.trim(), YOUTUBE_PLAYLIST_MAX_TRACKS)?;
+        let fetched = yt_candidates_to_tracks(entries);
+        let (mut merged, _changed, _added, newly_added) =
+            merge_youtube_playlist_tracks(fetched, &existing, &spec.blocked_ids);
+        if !newly_added.is_empty() {
+            progress(format!("Enriching metadata for {} new video(s)…", newly_added.len().min(12)));
+            enrich_playlist_tracks_from_itunes(&mut merged, &newly_added, 12);
         }
+        resolved = merged;
     } else {
         // Spec-driven discovery (Deezer BPM/Year + iTunes) -> YouTube Music Video sourcing
         let candidates = discover_candidates(spec, progress);
@@ -2477,6 +2625,7 @@ pub enum MusicVideoEvent {
     FeedUnchanged {
         spec_id: String,
         etag: Option<String>,
+        status: Option<String>,
     },
 }
 
@@ -2714,6 +2863,8 @@ impl MusicVideoState {
         spec.refresh_mins = spec.refresh_mins.clamp(5, 1440);
         let sid = spec.id.clone();
         if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == sid) {
+            let sync_source_changed = existing.playlist_url.trim() != spec.playlist_url.trim()
+                || existing.subscribe_url.trim() != spec.subscribe_url.trim();
             if spec.m3u_path.trim().is_empty() {
                 spec.m3u_path = existing.m3u_path.clone();
             }
@@ -2724,6 +2875,9 @@ impl MusicVideoState {
                 spec.last_etag = existing.last_etag.clone();
             }
             *existing = spec.clone();
+            if sync_source_changed {
+                self.last_sub_check.remove(&sid);
+            }
             self.save_cfg_and_stamp();
             let source_key = format!("music_video:{sid}");
             self.queued_next.remove(&source_key);
@@ -2965,7 +3119,7 @@ impl MusicVideoState {
                     };
                     changed = true;
                 }
-                MusicVideoEvent::FeedUnchanged { spec_id, etag } => {
+                MusicVideoEvent::FeedUnchanged { spec_id, etag, status } => {
                     self.sub_inflight.remove(&spec_id);
                     if let Some(new_etag) = etag.filter(|s| !s.is_empty()) {
                         if let Some(existing) = self.cfg.channels.iter_mut().find(|c| c.id == spec_id) {
@@ -2974,6 +3128,9 @@ impl MusicVideoState {
                                 self.save_cfg_and_stamp();
                             }
                         }
+                    }
+                    if let Some(msg) = status {
+                        self.status = msg;
                     }
                 }
             }
@@ -3370,8 +3527,8 @@ impl MusicVideoState {
         });
     }
 
-    /// Periodically polls subscribed HTTP(S) Channel Pack JSON feeds in the background (RSS-style)
-    /// using `If-None-Match` (`ETag`) conditional GETs without touching `self.busy` or interrupting
+    /// Periodically polls subscribed HTTP(S) Channel Pack JSON feeds and linked YouTube
+    /// playlists (`playlist_url`) in the background without touching `self.busy` or interrupting
     /// the currently playing music video.
     fn tick_subscriptions(&mut self) {
         if self.offline || self.started_at.elapsed() < std::time::Duration::from_secs(4) {
@@ -3382,11 +3539,14 @@ impl MusicVideoState {
             .channels
             .iter()
             .filter(|s| {
-                let u = s.subscribe_url.trim();
-                if !s.enabled || !(u.starts_with("http://") || u.starts_with("https://")) {
+                if !s.enabled || self.sub_inflight.contains(&s.id) {
                     return false;
                 }
-                if self.sub_inflight.contains(&s.id) {
+                let sub_u = s.subscribe_url.trim();
+                let pl_u = s.playlist_url.trim();
+                let has_sub = sub_u.starts_with("http://") || sub_u.starts_with("https://");
+                let has_pl = pl_u.starts_with("http://") || pl_u.starts_with("https://");
+                if !has_sub && !has_pl {
                     return false;
                 }
                 let interval = std::time::Duration::from_secs((s.refresh_mins.clamp(5, 1440) as u64) * 60);
@@ -3401,8 +3561,110 @@ impl MusicVideoState {
         for spec in due {
             self.sub_inflight.insert(spec.id.clone());
             self.last_sub_check.insert(spec.id.clone(), Instant::now());
-            self.spawn_feed_sync_worker(spec);
+            let sub_u = spec.subscribe_url.trim();
+            if sub_u.starts_with("http://") || sub_u.starts_with("https://") {
+                self.spawn_feed_sync_worker(spec);
+            } else {
+                self.spawn_youtube_playlist_sync_worker(spec, false);
+            }
         }
+    }
+
+    /// Manually triggers an immediate background sync for a YouTube-playlist-backed channel.
+    pub fn sync_youtube_playlist_by_id(&mut self, id: &str) {
+        if self.sub_inflight.contains(id) {
+            return;
+        }
+        let Some(spec) = self.cfg.channels.iter().find(|c| c.id == id).cloned() else {
+            return;
+        };
+        let pl_u = spec.playlist_url.trim();
+        if !(pl_u.starts_with("http://") || pl_u.starts_with("https://")) {
+            return;
+        }
+        self.sub_inflight.insert(spec.id.clone());
+        self.last_sub_check.insert(spec.id.clone(), Instant::now());
+        self.status = format!("Syncing {} from YouTube playlist…", spec.name);
+        self.spawn_youtube_playlist_sync_worker(spec, true);
+    }
+
+    /// Spawns a quiet background sync worker that pulls a channel's `playlist_url` via `yt-dlp`,
+    /// preserves existing `.m3u` chyron metadata, enriches newly added tracks, and updates the `.m3u`
+    /// only when the playlist actually changed.
+    pub fn spawn_youtube_playlist_sync_worker(&mut self, mut spec: MusicVideoChannelSpec, manual: bool) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let sid = spec.id.clone();
+            let name = spec.name.clone();
+            let Some(yt_dlp) = find_yt_dlp() else {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                    status: manual.then(|| "Sync failed: yt-dlp not found in PATH.".into()),
+                });
+                return;
+            };
+            let Some(m3u_path) = spec.resolved_m3u_path() else {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                    status: manual.then(|| "Sync failed: couldn't resolve .m3u path.".into()),
+                });
+                return;
+            };
+            let existing = load_m3u_file(&m3u_path).unwrap_or_default();
+            let entries = match run_yt_dlp_flat_json(&yt_dlp, spec.playlist_url.trim(), YOUTUBE_PLAYLIST_MAX_TRACKS) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                        spec_id: sid,
+                        etag: None,
+                        status: manual.then(|| format!("{name} sync failed: {e}")),
+                    });
+                    return;
+                }
+            };
+            let fetched = yt_candidates_to_tracks(entries);
+            let (mut merged, changed, added_count, newly_added) =
+                merge_youtube_playlist_tracks(fetched, &existing, &spec.blocked_ids);
+            if merged.is_empty() {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                    status: manual.then(|| format!("{name} sync skipped: playlist returned 0 playable videos.")),
+                });
+                return;
+            }
+            if !changed && !existing.is_empty() {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                    status: manual.then(|| format!("{name} is already up to date ({} videos).", merged.len())),
+                });
+                return;
+            }
+            if !newly_added.is_empty() {
+                enrich_playlist_tracks_from_itunes(&mut merged, &newly_added, 12);
+            }
+            if spec.m3u_path.trim().is_empty() {
+                spec.m3u_path = m3u_path.to_string_lossy().into_owned();
+            }
+            if let Err(e) = save_m3u_file(&m3u_path, &spec, &merged) {
+                let _ = tx.send(MusicVideoEvent::FeedUnchanged {
+                    spec_id: sid,
+                    etag: None,
+                    status: manual.then(|| format!("{name} sync failed: {e}")),
+                });
+                return;
+            }
+            let total_count = merged.len();
+            let _ = tx.send(MusicVideoEvent::FeedSynced {
+                spec,
+                added_count,
+                total_count,
+                stinger_count: 0,
+            });
+        });
     }
 
     /// Spawns a quiet background HTTP feed sync for one subscribed channel.
@@ -3424,6 +3686,7 @@ impl MusicVideoState {
                     let _ = tx.send(MusicVideoEvent::FeedUnchanged {
                         spec_id: sid,
                         etag: None,
+                        status: None,
                     });
                     return;
                 }
@@ -3433,6 +3696,7 @@ impl MusicVideoState {
                 let _ = tx.send(MusicVideoEvent::FeedUnchanged {
                     spec_id: sid,
                     etag,
+                    status: None,
                 });
                 return;
             }
@@ -3441,6 +3705,7 @@ impl MusicVideoState {
                 let _ = tx.send(MusicVideoEvent::FeedUnchanged {
                     spec_id: sid,
                     etag: None,
+                    status: None,
                 });
                 return;
             };
@@ -3448,6 +3713,7 @@ impl MusicVideoState {
                 let _ = tx.send(MusicVideoEvent::FeedUnchanged {
                     spec_id: sid,
                     etag: None,
+                    status: None,
                 });
                 return;
             };
@@ -3465,6 +3731,7 @@ impl MusicVideoState {
                     let _ = tx.send(MusicVideoEvent::FeedUnchanged {
                         spec_id: sid,
                         etag: (!new_etag.is_empty()).then_some(new_etag),
+                        status: None,
                     });
                 }
             }
@@ -4198,5 +4465,118 @@ mod tests {
         // Half-time BPM (70 * 2 = 140 inside 95..=150) allowed; way-out BPM (40 -> 80) rejected
         assert!(candidate_passes_strict_bounds(Some(1994), Some(70), "Souvlaki", "Alison", &muz_spec, true));
         assert!(!candidate_passes_strict_bounds(Some(1994), Some(40), "Slow", "Drone", &muz_spec, true));
+    }
+
+    #[test]
+    fn youtube_playlist_merge_preserves_metadata_and_tracks_changes() {
+        let existing = vec![
+            MusicVideoTrack {
+                artist: "Pearl Jam".into(),
+                title: "Even Flow".into(),
+                album: "Ten".into(),
+                year: Some(1991),
+                bpm: Some(105),
+                duration_secs: 294.0,
+                youtube_url: "https://www.youtube.com/watch?v=CxKWTolnS6I".into(),
+                thumbnail_url: "https://i.ytimg.com/vi/CxKWTolnS6I/hqdefault.jpg".into(),
+            },
+            MusicVideoTrack {
+                artist: "Soundgarden".into(),
+                title: "Black Hole Sun".into(),
+                album: "Superunknown".into(),
+                year: Some(1994),
+                bpm: Some(106),
+                duration_secs: 318.0,
+                youtube_url: "https://www.youtube.com/watch?v=3mbBbFH9fAg".into(),
+                thumbnail_url: String::new(),
+            },
+        ];
+
+        // 1. Unchanged playlist (even with sparse yt-dlp flat metadata) -> changed=false, metadata preserved
+        let same_fetch = vec![
+            MusicVideoTrack {
+                artist: "Pearl Jam".into(),
+                title: "Even Flow (Official Video)".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 294.0,
+                youtube_url: "https://www.youtube.com/watch?v=CxKWTolnS6I".into(),
+                thumbnail_url: String::new(),
+            },
+            MusicVideoTrack {
+                artist: "Soundgarden".into(),
+                title: "Black Hole Sun".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 318.0,
+                youtube_url: "https://www.youtube.com/watch?v=3mbBbFH9fAg".into(),
+                thumbnail_url: String::new(),
+            },
+        ];
+        let (merged, changed, added, new_idx) = merge_youtube_playlist_tracks(same_fetch, &existing, &[]);
+        assert!(!changed);
+        assert_eq!(added, 0);
+        assert!(new_idx.is_empty());
+        assert_eq!(merged[0].album, "Ten");
+        assert_eq!(merged[0].year, Some(1991));
+        assert_eq!(merged[0].bpm, Some(105));
+        assert_eq!(merged[0].title, "Even Flow");
+
+        // 2. Addition + removal + duplicate + blocked track
+        let updated_fetch = vec![
+            MusicVideoTrack {
+                artist: "Pearl Jam".into(),
+                title: "Even Flow".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 294.0,
+                youtube_url: "https://www.youtube.com/watch?v=CxKWTolnS6I".into(),
+                thumbnail_url: String::new(),
+            },
+            // Duplicate of first track -> ignored
+            MusicVideoTrack {
+                artist: "Pearl Jam".into(),
+                title: "Even Flow".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 294.0,
+                youtube_url: "https://www.youtube.com/watch?v=CxKWTolnS6I".into(),
+                thumbnail_url: String::new(),
+            },
+            // Blocked track -> filtered out
+            MusicVideoTrack {
+                artist: "Blocked".into(),
+                title: "Nope".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 200.0,
+                youtube_url: "https://www.youtube.com/watch?v=BLOCKED1234".into(),
+                thumbnail_url: String::new(),
+            },
+            // Brand new track -> added and flagged for metadata enrichment
+            MusicVideoTrack {
+                artist: "Alice in Chains".into(),
+                title: "Would?".into(),
+                album: String::new(),
+                year: None,
+                bpm: None,
+                duration_secs: 208.0,
+                youtube_url: "https://www.youtube.com/watch?v=Nco_kh8xJDs".into(),
+                thumbnail_url: String::new(),
+            },
+        ];
+        let (merged2, changed2, added2, new_idx2) =
+            merge_youtube_playlist_tracks(updated_fetch, &existing, &["yt:BLOCKED1234".to_string()]);
+        assert!(changed2);
+        assert_eq!(added2, 1);
+        assert_eq!(new_idx2, vec![1]);
+        assert_eq!(merged2.len(), 2);
+        assert_eq!(merged2[0].album, "Ten");
+        assert_eq!(merged2[1].title, "Would?");
     }
 }

@@ -7016,7 +7016,8 @@ impl CrtApp {
                             );
                         });
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Or YT Playlist").small());
+                            ui.label(RichText::new("Or YT Playlist").small())
+                                .on_hover_text("Public or unlisted YouTube playlist URL — acts as a live auto-syncing source of truth (up to 500 videos, no API key needed)");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.music_video_draft.playlist_url)
                                     .hint_text("Optional https://youtube.com/playlist?list=…")
@@ -7116,7 +7117,7 @@ impl CrtApp {
                                     .range(5..=1440)
                                     .suffix(" min"),
                             )
-                            .on_hover_text("Background HTTP ETag polling interval (minutes) for subscribed JSON feeds — new drops hot-swap into the next track without interrupting playback");
+                            .on_hover_text("Background polling interval (minutes) for subscribed JSON feeds or linked YouTube playlists — new additions hot-swap into the next track without interrupting playback");
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.music_video_draft.auto_drip, "Auto-drip new videos")
@@ -7216,6 +7217,7 @@ impl CrtApp {
                             let specs_snap = self.music_video.cfg.channels.clone();
                             let mut rebuild_id: Option<String> = None;
                             let mut sync_url: Option<String> = None;
+                            let mut sync_yt_id: Option<String> = None;
                             let mut drip_id: Option<String> = None;
                             let mut remove_id: Option<String> = None;
                             let mut toggle_id: Option<(String, bool)> = None;
@@ -7249,13 +7251,23 @@ impl CrtApp {
                                         )
                                         .on_hover_text("Newest-first RSS feed order");
                                     }
-                                    if !spec.subscribe_url.trim().is_empty() {
+                                    let has_sub_url = !spec.subscribe_url.trim().is_empty();
+                                    let has_yt_pl = {
+                                        let u = spec.playlist_url.trim();
+                                        u.starts_with("http://") || u.starts_with("https://")
+                                    };
+                                    if has_sub_url || has_yt_pl {
+                                        let tip = if has_sub_url {
+                                            format!("Subscribed feed: {}", spec.subscribe_url)
+                                        } else {
+                                            format!("YouTube playlist auto-sync: {}", spec.playlist_url)
+                                        };
                                         ui.label(
                                             RichText::new(format!("auto-sync {}m", spec.refresh_mins.clamp(5, 1440)))
                                                 .small()
                                                 .weak(),
                                         )
-                                        .on_hover_text(format!("Subscribed feed: {}", spec.subscribe_url));
+                                        .on_hover_text(tip);
                                     }
                                     let songs_lbl = if is_curating { "Hide Songs" } else { "Songs" };
                                     if ui
@@ -7306,13 +7318,21 @@ impl CrtApp {
                                             }
                                         }
                                     }
-                                    if !spec.subscribe_url.trim().is_empty()
+                                    if has_sub_url
                                         && ui
                                             .add_enabled(!self.music_video.busy, egui::Button::new("Sync").small())
                                             .on_hover_text("Pull latest tracks, badge & stingers from subscribed JSON URL")
                                             .clicked()
                                     {
                                         sync_url = Some(spec.subscribe_url.clone());
+                                    } else if !has_sub_url
+                                        && has_yt_pl
+                                        && ui
+                                            .add_enabled(!self.music_video.busy, egui::Button::new("Sync").small())
+                                            .on_hover_text("Pull added/removed videos from the linked YouTube playlist right now (preserves existing chyron metadata)")
+                                            .clicked()
+                                    {
+                                        sync_yt_id = Some(spec.id.clone());
                                     }
                                     if can_drip
                                         && ui
@@ -7407,6 +7427,9 @@ impl CrtApp {
                             }
                             if let Some(url) = sync_url {
                                 self.music_video.subscribe_channel_pack_async(&url);
+                            }
+                            if let Some(id) = sync_yt_id {
+                                self.music_video.sync_youtube_playlist_by_id(&id);
                             }
                             if let Some(id) = rebuild_id {
                                 self.music_video.rebuild_by_id(&id);
