@@ -495,6 +495,7 @@ pub struct CrtApp {
     music_video_consecutive_skips: u8,
     mv_subscribe_url: String,
     mv_curate_id: Option<String>,
+    offline_cache: crate::offline_cache::OfflineCacheState,
     seamless_transition: bool,
     seamless_started_at: std::time::Instant,
     seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
@@ -1028,6 +1029,7 @@ impl CrtApp {
             music_video_consecutive_skips: 0,
             mv_subscribe_url: String::new(),
             mv_curate_id: None,
+            offline_cache: crate::offline_cache::OfflineCacheState::new(),
             seamless_transition: false,
             seamless_started_at: std::time::Instant::now(),
             seamless_outgoing_frame: None,
@@ -2510,6 +2512,14 @@ impl CrtApp {
         raw.extend(self.m3u.channels.iter().cloned());
         raw.extend(self.music_video.channels.iter().cloned());
         raw.extend(self.custom.channels.iter().cloned());
+        let mut online_provs: Vec<&str> = Vec::new();
+        if !self.jellyfin.channels.is_empty() {
+            online_provs.push("jellyfin");
+        }
+        if !self.plex.channels.is_empty() {
+            online_provs.push("plex");
+        }
+        raw.extend(self.offline_cache.build_offline_channels(&online_provs));
         // Build unified cross-provider catalog & evaluate SQL Smart Channels before blocks/overrides.
         let now_unix = chrono::Utc::now().timestamp();
         self.smart_catalog = crate::smart_query::build_catalog(
@@ -2893,7 +2903,54 @@ impl CrtApp {
                 w.marked_played = played;
             }
         }
+        if played {
+            self.offline_cache.on_item_marked_watched(item_id);
+        }
         self.rebuild_lineup();
+    }
+
+    fn enqueue_offline_cache(&mut self, channel_name: &str, channel_provider: &str, item: &MediaItem) -> bool {
+        let prov = if !item.origin_provider.is_empty() {
+            item.origin_provider.as_str()
+        } else {
+            channel_provider
+        };
+        let (download_url, ext, quality) = match prov {
+            "jellyfin" => {
+                let base = self.jellyfin.cfg.normalized_url();
+                let key = self.jellyfin.cfg.api_key.trim().to_string();
+                if base.is_empty() || key.is_empty() {
+                    return false;
+                }
+                let q = self.jellyfin.cfg.stream_quality.clone();
+                let (u, ext) = crate::jellyfin::build_download_url_for_quality(&base, &key, &item.id, &q);
+                (u, ext.to_string(), q)
+            }
+            "plex" => {
+                if item.stream_url.trim().is_empty() {
+                    return false;
+                }
+                (item.stream_url.clone(), "mkv".to_string(), "direct".to_string())
+            }
+            _ => return false,
+        };
+        let show_name = if !item.series_name.trim().is_empty() {
+            item.series_name.clone()
+        } else {
+            channel_name.to_string()
+        };
+        self.offline_cache.enqueue(crate::offline_cache::CacheJob {
+            item_id: item.id.clone(),
+            provider_id: prov.to_string(),
+            channel_name: show_name,
+            title: item.title.clone(),
+            season: item.season,
+            episode: item.episode,
+            runtime_secs: item.runtime_secs,
+            download_url,
+            quality,
+            ext,
+        })
     }
 
     fn flush_local_watch_on_shutdown(&mut self, w: ActiveWatch) {
@@ -3375,7 +3432,13 @@ impl CrtApp {
             });
             let _ = settings::save_app_config(&self.app_cfg);
         }
-        let play_url = if target.provider_id == "music_video" {
+        let cached_local = self
+            .offline_cache
+            .local_path_for(&target.item.id)
+            .map(|p| p.to_string_lossy().into_owned());
+        let play_url = if let Some(local) = cached_local.clone() {
+            local
+        } else if target.provider_id == "music_video" {
             self.music_video
                 .take_prefetched_url(&target.stream_url)
                 .unwrap_or_else(|| target.stream_url.clone())
@@ -3387,7 +3450,9 @@ impl CrtApp {
         // On seamless music video transitions, let the authentic lower-third chyron introduce
         // the next track instead of flashing the green TV channel-change OSD.
         if !(seamless && target.provider_id == "music_video") {
-            let sub = if target.is_live_clock {
+            let sub = if cached_local.is_some() && target.provider_id != "offline" {
+                format!("{} · CACHED", target.item.short_label())
+            } else if target.is_live_clock {
                 format!("LIVE · {}", target.item.short_label())
             } else {
                 target.item.short_label()
@@ -4022,7 +4087,9 @@ impl CrtApp {
         if self.pip_swapped {
             self.apply_channel_profile(&target.channel_type, target.profile_override.as_deref());
         }
-        let play_url = if target.provider_id == "music_video" {
+        let play_url = if let Some(local) = self.offline_cache.local_path_for(&target.item.id) {
+            local.to_string_lossy().into_owned()
+        } else if target.provider_id == "music_video" {
             self.music_video
                 .take_prefetched_url(&target.stream_url)
                 .unwrap_or_else(|| target.stream_url.clone())
@@ -6003,9 +6070,15 @@ impl CrtApp {
                                 };
                                 let badge = provider::source_badge(&bch.provider_id);
                                 let header = format!("Episodes / Movies — CH {:02} {} [{badge}] ({})", bch.number, bch.name, items.len());
+                                let bch_name_owned = bch.name.clone();
+                                let bch_prov_owned = bch.provider_id.clone();
+                                let can_cache_ch = matches!(bch.provider_id.as_str(), "jellyfin" | "plex")
+                                    || items.iter().any(|m| matches!(m.origin_provider.as_str(), "jellyfin" | "plex"));
                                 let mut play_req: Option<(MediaItem, bool)> = None;
                                 let mut watch_toggle: Option<(String, bool)> = None;
                                 let mut reload_sid: Option<(String, String)> = None;
+                                let mut cache_add_items: Vec<MediaItem> = Vec::new();
+                                let mut cache_remove_id: Option<String> = None;
                                 egui::CollapsingHeader::new(RichText::new(header).small().strong())
                                     .id_salt("ch_ep_browser")
                                     .default_open(false)
@@ -6038,7 +6111,40 @@ impl CrtApp {
                                                     reload_sid = Some((prov.clone(), sid.clone()));
                                                 }
                                             }
+                                            if can_cache_ch {
+                                                if ui
+                                                    .small_button("⬇ Next 5")
+                                                    .on_hover_text("Pre-cache the next 5 unwatched episodes locally for smooth offline/flight playback (uses current Jellyfin Quality setting)")
+                                                    .clicked()
+                                                {
+                                                    let mut picked = 0usize;
+                                                    for it in &items {
+                                                        if picked >= 5 {
+                                                            break;
+                                                        }
+                                                        if it.played
+                                                            || self.offline_cache.is_cached(&it.id)
+                                                            || self.offline_cache.is_queued_or_active(&it.id)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        cache_add_items.push(it.clone());
+                                                        picked += 1;
+                                                    }
+                                                }
+                                            }
                                         });
+                                        if let Some((dl_title, got, tot, pending)) = self.offline_cache.active_progress() {
+                                            let got_s = crate::offline_cache::format_bytes(got);
+                                            let msg = match tot {
+                                                Some(t) if t > 0 => {
+                                                    let pct = ((got as f64 / t as f64) * 100.0).min(100.0);
+                                                    format!("⬇ {dl_title}: {got_s} / {} ({pct:.0}%){}", crate::offline_cache::format_bytes(t), if pending > 0 { format!(" · +{pending} queued") } else { String::new() })
+                                                }
+                                                _ => format!("⬇ {dl_title}: {got_s}{}", if pending > 0 { format!(" · +{pending} queued") } else { String::new() }),
+                                            };
+                                            ui.label(RichText::new(msg).small().color(Color32::from_rgb(235, 175, 100)));
+                                        }
                                         let active_id = self.active_watch.as_ref().map(|w| w.item_id.as_str());
                                         egui::ScrollArea::vertical()
                                             .id_salt("ch_ep_scroll")
@@ -6051,6 +6157,8 @@ impl CrtApp {
                                                         }
                                                     }
                                                     let is_now = active_id == Some(item.id.as_str());
+                                                    let item_cacheable = matches!(item.origin_provider.as_str(), "jellyfin" | "plex")
+                                                        || matches!(bch_prov_owned.as_str(), "jellyfin" | "plex");
                                                     ui.horizontal(|ui| {
                                                         let mut checked = item.played;
                                                         if ui
@@ -6059,6 +6167,26 @@ impl CrtApp {
                                                             .changed()
                                                         {
                                                             watch_toggle = Some((item.id.clone(), checked));
+                                                        }
+                                                        if item_cacheable {
+                                                            if let Some(ent) = self.offline_cache.index.entries.get(&item.id) {
+                                                                if ui
+                                                                    .small_button(RichText::new("✓").color(Color32::from_rgb(112, 236, 184)))
+                                                                    .on_hover_text(format!("Cached offline ({}) — plays locally with zero buffering. Click to remove.", crate::offline_cache::format_bytes(ent.size_bytes)))
+                                                                    .clicked()
+                                                                {
+                                                                    cache_remove_id = Some(item.id.clone());
+                                                                }
+                                                            } else if self.offline_cache.is_queued_or_active(&item.id) {
+                                                                ui.label(RichText::new("…").small().color(Color32::from_rgb(235, 175, 100)))
+                                                                    .on_hover_text("Downloading / queued for offline cache");
+                                                            } else if ui
+                                                                .small_button("⬇")
+                                                                .on_hover_text("Pre-cache this episode locally for smooth offline playback")
+                                                                .clicked()
+                                                            {
+                                                                cache_add_items.push(item.clone());
+                                                            }
                                                         }
                                                         let lbl = item.short_label();
                                                         let r = ui.selectable_label(is_now, lbl);
@@ -6074,6 +6202,22 @@ impl CrtApp {
                                         self.jellyfin.reload_series_episodes(&sid);
                                     } else if prov == "plex" {
                                         self.plex.reload_series_episodes(&sid);
+                                    }
+                                }
+                                if let Some(cid) = cache_remove_id {
+                                    if self.offline_cache.remove(&cid) {
+                                        self.rebuild_lineup();
+                                    }
+                                }
+                                if !cache_add_items.is_empty() {
+                                    let mut added = 0usize;
+                                    for it in &cache_add_items {
+                                        if self.enqueue_offline_cache(&bch_name_owned, &bch_prov_owned, it) {
+                                            added += 1;
+                                        }
+                                    }
+                                    if added > 0 {
+                                        self.osd.show_action(&format!("CACHING {added} VIDEO{}", if added == 1 { "" } else { "S" }));
                                     }
                                 }
                                 if let Some((iid, played)) = watch_toggle {
@@ -6745,6 +6889,118 @@ impl CrtApp {
                             });
                             if clear_err {
                                 self.plex.last_error.clear();
+                            }
+                        }
+                    });
+
+                // ---- Offline Pre-Cache (Flight / Offline Playback)
+                let oc_cnt = self.offline_cache.cached_count();
+                let oc_bytes = self.offline_cache.total_bytes();
+                let oc_active = self.offline_cache.active.is_some();
+                let oc_hdr = if oc_active {
+                    format!("Offline Cache ({oc_cnt} saved · downloading…)")
+                } else if oc_cnt > 0 {
+                    format!("Offline Cache ({oc_cnt} saved · {})", crate::offline_cache::format_bytes(oc_bytes))
+                } else {
+                    "Offline Cache (Flight Mode)".to_string()
+                };
+                egui::CollapsingHeader::new(RichText::new(oc_hdr).strong().small())
+                    .id_salt("src_offline_cache")
+                    .default_open(oc_active)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Use ⬇ or '⬇ Next 5' in any Jellyfin/Plex episode list to save episodes locally using your selected Quality. Cached episodes automatically play from disk (even offline in Airplane Mode)!")
+                                .weak()
+                                .small(),
+                        );
+                        if let Some((dl_title, got, tot, pending)) = self.offline_cache.active_progress() {
+                            let dl_title = dl_title.to_string();
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                let txt = match tot {
+                                    Some(t) if t > 0 => format!(
+                                        "Downloading {dl_title}: {} / {} ({:.0}%)",
+                                        crate::offline_cache::format_bytes(got),
+                                        crate::offline_cache::format_bytes(t),
+                                        ((got as f64 / t as f64) * 100.0).min(100.0)
+                                    ),
+                                    _ => format!(
+                                        "Downloading {dl_title}: {}…",
+                                        crate::offline_cache::format_bytes(got)
+                                    ),
+                                };
+                                ui.label(RichText::new(txt).small().color(Color32::from_rgb(235, 175, 100)));
+                                if ui.small_button("Cancel").clicked() {
+                                    self.offline_cache.cancel_all();
+                                }
+                            });
+                            if let Some(t) = tot.filter(|&v| v > 0) {
+                                let frac = (got as f32 / t as f32).clamp(0.0, 1.0);
+                                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                            }
+                            if pending > 0 {
+                                ui.label(RichText::new(format!("+{pending} more queued")).small().weak());
+                            }
+                        }
+                        if !self.offline_cache.status.is_empty() && !oc_active {
+                            ui.label(RichText::new(&self.offline_cache.status).small().color(Color32::from_rgb(112, 236, 184)));
+                        }
+                        ui.horizontal(|ui| {
+                            let mut auto_del = self.offline_cache.index.auto_delete_watched;
+                            if ui
+                                .checkbox(&mut auto_del, "Auto-delete after watched")
+                                .on_hover_text("Automatically free disk space when a cached episode is marked watched")
+                                .changed()
+                            {
+                                self.offline_cache.index.auto_delete_watched = auto_del;
+                                self.offline_cache.save_index();
+                            }
+                            if oc_cnt > 0
+                                && ui
+                                    .small_button("Clear All")
+                                    .on_hover_text("Delete all locally cached episodes")
+                                    .clicked()
+                            {
+                                self.offline_cache.clear_all();
+                                self.rebuild_lineup();
+                            }
+                        });
+                        if oc_cnt > 0 {
+                            let mut remove_one: Option<String> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("offline_cache_list")
+                                .max_height(130.0)
+                                .show(ui, |ui| {
+                                    for ent in self.offline_cache.index.entries.values() {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .small_button(RichText::new("×").color(Color32::from_rgb(248, 122, 108)))
+                                                .on_hover_text("Delete cached file")
+                                                .clicked()
+                                            {
+                                                remove_one = Some(ent.item_id.clone());
+                                            }
+                                            let se = match (ent.season, ent.episode) {
+                                                (Some(s), Some(e)) => format!("S{s:02}E{e:02} · "),
+                                                _ => String::new(),
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} — {}{} ({})",
+                                                    ent.channel_name,
+                                                    se,
+                                                    ent.title,
+                                                    crate::offline_cache::format_bytes(ent.size_bytes)
+                                                ))
+                                                .small(),
+                                            );
+                                        });
+                                    }
+                                });
+                            if let Some(id) = remove_one {
+                                if self.offline_cache.remove(&id) {
+                                    self.rebuild_lineup();
+                                }
                             }
                         }
                     });
@@ -12024,7 +12280,8 @@ impl CrtApp {
         }
         let cus_changed = self.custom.poll();
         let (cf_changed, cf_hot) = self.channels_file.poll();
-        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mv_changed || cus_changed || cf_changed;
+        let oc_changed = self.offline_cache.poll();
+        let any_changed = jf_changed || px_changed || dir_changed || m3u_changed || mv_changed || cus_changed || cf_changed || oc_changed;
         if any_changed {
             self.rebuild_lineup();
         }

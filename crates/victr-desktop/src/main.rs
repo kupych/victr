@@ -22,6 +22,7 @@ mod mpv;
 mod mpv_bootstrap;
 mod music_video;
 mod nes;
+mod offline_cache;
 mod osc;
 mod phone_remote;
 mod plex;

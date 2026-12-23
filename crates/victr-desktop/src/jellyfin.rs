@@ -111,6 +111,37 @@ pub struct JellyfinUser {
     pub name: String,
 }
 
+/// Builds a single-file download URL (Direct Play or progressive MKV transcode) suitable for
+/// saving locally into ViCTR's offline pre-cache (`offline_cache.rs`).
+pub fn build_download_url_for_quality(server_url: &str, api_key: &str, item_id: &str, quality: &str) -> (String, &'static str) {
+    let base = server_url.trim().trim_end_matches('/');
+    let key = api_key.trim();
+    match quality.trim() {
+        "480p_1500k" => (
+            format!(
+                "{base}/Videos/{item_id}/stream.mkv?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480&VideoBitRate=1500000&AudioBitRate=128000&AudioChannels=2&TranscodingMaxAudioChannels=2&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+            ),
+            "mkv",
+        ),
+        "480p_800k" => (
+            format!(
+                "{base}/Videos/{item_id}/stream.mkv?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480&VideoBitRate=800000&AudioBitRate=96000&AudioChannels=2&TranscodingMaxAudioChannels=2&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+            ),
+            "mkv",
+        ),
+        "360p_500k" => (
+            format!(
+                "{base}/Videos/{item_id}/stream.mkv?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=360&VideoBitRate=500000&AudioBitRate=96000&AudioChannels=2&TranscodingMaxAudioChannels=2&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+            ),
+            "mkv",
+        ),
+        _ => (
+            format!("{base}/Videos/{item_id}/stream?static=true&api_key={key}"),
+            "mkv",
+        ),
+    }
+}
+
 pub fn build_stream_url(server_url: &str, api_key: &str, item_id: &str) -> String {
     build_stream_url_for_quality(server_url, api_key, item_id, "direct")
 }
@@ -2241,5 +2272,14 @@ mod tests {
         let flight = build_stream_url_for_quality("https://jf.example", "tok123", "item42", "360p_500k");
         assert!(flight.contains("MaxHeight=360"));
         assert!(flight.contains("VideoBitRate=500000"));
+
+        let (dl_direct, ext1) = build_download_url_for_quality("https://jf.example", "tok123", "item42", "direct");
+        assert_eq!(ext1, "mkv");
+        assert!(dl_direct.contains("/Videos/item42/stream?static=true"));
+
+        let (dl_480, ext2) = build_download_url_for_quality("https://jf.example", "tok123", "item42", "480p_800k");
+        assert_eq!(ext2, "mkv");
+        assert!(dl_480.contains("/Videos/item42/stream.mkv?"));
+        assert!(dl_480.contains("VideoBitRate=800000"));
     }
 }
