@@ -732,8 +732,9 @@ fn run_libmpv(
         opt("demuxer-max-bytes", "64MiB");
         opt("demuxer-max-back-bytes", "32MiB");
         let src_low = src.to_ascii_lowercase();
+        let is_vod_hls = src_low.contains("/videos/") && src_low.contains("master.m3u8");
         let is_live_http = (src_low.starts_with("http://") || src_low.starts_with("https://"))
-            && (src_low.contains(".m3u8")
+            && ((src_low.contains(".m3u8") && !is_vod_hls)
                 || src_low.contains("youtube.com")
                 || src_low.contains("youtu.be")
                 || src_low.contains("twitch.tv")

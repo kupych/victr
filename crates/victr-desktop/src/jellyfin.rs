@@ -20,6 +20,27 @@ fn default_auto_refresh_mins() -> u32 {
     10
 }
 
+fn default_stream_quality() -> String {
+    "direct".to_string()
+}
+
+/// Supported Jellyfin playback quality modes (`direct` = Direct Play static stream;
+/// transcoded modes use Jellyfin's VOD HLS `master.m3u8` for smooth playback on slow/high-latency links).
+pub const STREAM_QUALITIES: &[(&str, &str)] = &[
+    ("direct", "Direct Play (Original)"),
+    ("480p_1500k", "480p CRT Saver (1.5 Mbps)"),
+    ("480p_800k", "480p Travel (800 kbps)"),
+    ("360p_500k", "360p Flight Mode (500 kbps)"),
+];
+
+pub fn stream_quality_label(code: &str) -> &'static str {
+    STREAM_QUALITIES
+        .iter()
+        .find(|&&(k, _)| k == code.trim())
+        .map(|&(_, lbl)| lbl)
+        .unwrap_or("Direct Play (Original)")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct JellyfinConfig {
     pub server_url: String,
@@ -33,6 +54,9 @@ pub struct JellyfinConfig {
     /// Periodic background library sync interval in minutes (0 = manual only).
     #[serde(default = "default_auto_refresh_mins")]
     pub auto_refresh_mins: u32,
+    /// Stream quality mode (`"direct"`, `"480p_1500k"`, `"480p_800k"`, `"360p_500k"`).
+    #[serde(default = "default_stream_quality")]
+    pub stream_quality: String,
 }
 
 impl Default for JellyfinConfig {
@@ -45,6 +69,7 @@ impl Default for JellyfinConfig {
             favorites_only: false,
             filter_text: String::new(),
             auto_refresh_mins: default_auto_refresh_mins(),
+            stream_quality: default_stream_quality(),
         }
     }
 }
@@ -87,8 +112,26 @@ pub struct JellyfinUser {
 }
 
 pub fn build_stream_url(server_url: &str, api_key: &str, item_id: &str) -> String {
+    build_stream_url_for_quality(server_url, api_key, item_id, "direct")
+}
+
+/// Builds either a Direct Play (`static=true`) URL or a Jellyfin VOD HLS (`master.m3u8`)
+/// transcoded URL for low-bandwidth / high-latency networks (e.g. inflight Wi-Fi or cellular).
+pub fn build_stream_url_for_quality(server_url: &str, api_key: &str, item_id: &str, quality: &str) -> String {
     let base = server_url.trim().trim_end_matches('/');
-    format!("{base}/Videos/{item_id}/stream?static=true&api_key={api_key}")
+    let key = api_key.trim();
+    match quality.trim() {
+        "480p_1500k" => format!(
+            "{base}/Videos/{item_id}/master.m3u8?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480&VideoBitRate=1500000&AudioBitRate=128000&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+        ),
+        "480p_800k" => format!(
+            "{base}/Videos/{item_id}/master.m3u8?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=480&VideoBitRate=800000&AudioBitRate=96000&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+        ),
+        "360p_500k" => format!(
+            "{base}/Videos/{item_id}/master.m3u8?MediaSourceId={item_id}&DeviceId={DEVICE_ID_MAIN}&VideoCodec=h264&AudioCodec=aac&MaxHeight=360&VideoBitRate=500000&AudioBitRate=96000&AudioChannels=2&TranscodingMaxAudioChannels=2&SegmentContainer=ts&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&api_key={key}"
+        ),
+        _ => format!("{base}/Videos/{item_id}/stream?static=true&api_key={key}"),
+    }
 }
 
 // ------------------------------------------------------------------ Jellyfin HTTP Client
@@ -1337,6 +1380,7 @@ impl JellyfinManager {
                             let n_genres = chs.iter().filter(|c| matches!(c.kind, ChannelKind::MovieGenre { .. })).count();
                             self.channels = chs;
                             self.recent_episodes = recent;
+                            self.apply_stream_quality();
                             self.connected = true;
                             self.episodes_loading.clear();
                             self.last_sync_at = Some(std::time::Instant::now());
@@ -1368,7 +1412,14 @@ impl JellyfinManager {
                                 } = &mut ch.kind
                                 {
                                     if series_id == &sid {
-                                        *episodes = eps.clone();
+                                        let base = self.cfg.normalized_url();
+                                        let key = self.cfg.api_key.trim().to_string();
+                                        let qual = self.cfg.stream_quality.clone();
+                                        let mut styled = eps.clone();
+                                        for ep in &mut styled {
+                                            ep.stream_url = build_stream_url_for_quality(&base, &key, &ep.id, &qual);
+                                        }
+                                        *episodes = styled;
                                         *loaded_episodes = true;
                                         // Refresh Next Up if it was missing or is now marked watched
                                         let valid_nu = next_up_episode_id.as_deref().is_some_and(|id| {
@@ -1433,6 +1484,35 @@ impl JellyfinManager {
     }
 
     /// Marks an episode or movie as watched/unwatched locally and syncs to Jellyfin in background.
+    /// Rewrites `stream_url` on all loaded Jellyfin channels & recent episodes to match
+    /// `self.cfg.stream_quality` immediately (no server reload required).
+    pub fn apply_stream_quality(&mut self) {
+        let base = self.cfg.normalized_url();
+        let key = self.cfg.api_key.trim().to_string();
+        if base.is_empty() || key.is_empty() {
+            return;
+        }
+        let qual = self.cfg.stream_quality.clone();
+        for ch in &mut self.channels {
+            match &mut ch.kind {
+                ChannelKind::Series { episodes, .. } => {
+                    for ep in episodes.iter_mut() {
+                        ep.stream_url = build_stream_url_for_quality(&base, &key, &ep.id, &qual);
+                    }
+                }
+                ChannelKind::MovieGenre { movies, .. } => {
+                    for m in movies.iter_mut() {
+                        m.stream_url = build_stream_url_for_quality(&base, &key, &m.id, &qual);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, ep) in &mut self.recent_episodes {
+            ep.stream_url = build_stream_url_for_quality(&base, &key, &ep.id, &qual);
+        }
+    }
+
     pub fn set_item_played(&mut self, item_id: &str, played: bool) {
         for ch in &mut self.channels {
             match &mut ch.kind {
@@ -2142,5 +2222,24 @@ mod tests {
             reqs.iter().any(|r| r.contains("/UserPlayedItems/ep_pip2")),
             "expected mark_played POST for promoted ep_pip2, got: {reqs:?}"
         );
+    }
+
+    #[test]
+    fn stream_quality_builds_direct_and_transcoded_hls_urls() {
+        let direct = build_stream_url_for_quality("https://jf.example/", "tok123", "item42", "direct");
+        assert_eq!(direct, "https://jf.example/Videos/item42/stream?static=true&api_key=tok123");
+
+        let saver = build_stream_url_for_quality("https://jf.example", "tok123", "item42", "480p_800k");
+        assert!(saver.starts_with("https://jf.example/Videos/item42/master.m3u8?"));
+        assert!(saver.contains("MediaSourceId=item42"));
+        assert!(saver.contains("MaxHeight=480"));
+        assert!(saver.contains("VideoBitRate=800000"));
+        assert!(saver.contains("VideoCodec=h264"));
+        assert!(saver.contains("AudioCodec=aac"));
+        assert!(saver.contains("api_key=tok123"));
+
+        let flight = build_stream_url_for_quality("https://jf.example", "tok123", "item42", "360p_500k");
+        assert!(flight.contains("MaxHeight=360"));
+        assert!(flight.contains("VideoBitRate=500000"));
     }
 }

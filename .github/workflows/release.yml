@@ -32,16 +32,10 @@ jobs:
             asset_suffix: windows-x86_64
             archive: zip
             bin: victr.exe
-          - label: macOS Apple Silicon (ARM64)
+          - label: macOS (ARM64 + Intel)
             os: macos-15-intel
-            target: aarch64-apple-darwin
-            asset_suffix: macos-arm64
-            archive: tar.gz
-            bin: victr
-          - label: macOS Intel (x86_64)
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            asset_suffix: macos-x86_64
+            target: aarch64-apple-darwin,x86_64-apple-darwin
+            asset_suffix: macos
             archive: tar.gz
             bin: victr
 
@@ -62,19 +56,28 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.asset_suffix }}
 
       - name: Build release binary
+        if: runner.os != 'macOS'
         env:
           VICTR_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Ad-hoc sign macOS binary
+      - name: Build & sign macOS release binaries (ARM64 + Intel)
         if: runner.os == 'macOS'
-        run: codesign --force --sign - "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+        shell: bash
+        env:
+          VICTR_RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$t"
+            codesign --force --sign - "target/${t}/release/${{ matrix.bin }}"
+          done
 
       - name: Package Unix archive
-        if: matrix.archive == 'tar.gz'
+        if: matrix.archive == 'tar.gz' && runner.os != 'macOS'
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
@@ -87,6 +90,23 @@ jobs:
           fi
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           rm -rf "dist/${PKG}"
+
+      - name: Package macOS archives (ARM64 + Intel)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME:-dev}"
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            t="${pair%%:*}"
+            suf="${pair##*:}"
+            PKG="victr-${TAG}-${suf}"
+            mkdir -p "dist/${PKG}"
+            cp "target/${t}/release/${{ matrix.bin }}" "dist/${PKG}/"
+            cp README.md LICENSE "dist/${PKG}/"
+            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+            rm -rf "dist/${PKG}"
+          done
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -108,6 +128,7 @@ jobs:
 
   bundle-libmpv:
     name: Bundle libmpv (${{ matrix.label }})
+    needs: [build]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     continue-on-error: true

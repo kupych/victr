@@ -6515,6 +6515,7 @@ impl CrtApp {
 
                         if self.jellyfin.connected {
                             let mut auto_changed = false;
+                            let mut quality_changed = false;
                             ui.horizontal(|ui| {
                                 ui.label("Auto-sync");
                                 let cur_mins = self.jellyfin.cfg.auto_refresh_mins;
@@ -6542,8 +6543,47 @@ impl CrtApp {
                                         }
                                     });
                             });
-                            if auto_changed {
+                            ui.horizontal(|ui| {
+                                ui.label("Quality")
+                                    .on_hover_text("Direct Play streams original files; 480p/360p modes use Jellyfin server HLS transcoding for smooth playback on plane Wi-Fi or slow links");
+                                let cur_q = crate::jellyfin::stream_quality_label(&self.jellyfin.cfg.stream_quality);
+                                egui::ComboBox::from_id_salt("jf_stream_quality")
+                                    .selected_text(cur_q)
+                                    .width(190.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(code, label) in crate::jellyfin::STREAM_QUALITIES {
+                                            if ui
+                                                .selectable_label(self.jellyfin.cfg.stream_quality == code, label)
+                                                .clicked()
+                                            {
+                                                self.jellyfin.cfg.stream_quality = code.to_string();
+                                                quality_changed = true;
+                                            }
+                                        }
+                                    });
+                            });
+                            if auto_changed || quality_changed {
                                 let _ = crate::jellyfin::save_config(&self.jellyfin.cfg);
+                            }
+                            if quality_changed {
+                                self.jellyfin.apply_stream_quality();
+                                self.rebuild_lineup();
+                                let q_lbl = crate::jellyfin::stream_quality_label(&self.jellyfin.cfg.stream_quality);
+                                self.osd.show_action(&format!("JELLYFIN: {}", q_lbl.to_ascii_uppercase()));
+                                // If currently watching a Jellyfin episode/movie, seamlessly reload at current timestamp!
+                                let reload_cur = self.active_watch.as_ref().and_then(|w| {
+                                    let prov = self.item_origin_provider(w.channel_number, &w.item_id);
+                                    (prov == "jellyfin").then(|| (w.item_id.clone(), w.last_pos.max(0.0)))
+                                });
+                                if let Some((iid, cur_pos)) = reload_cur {
+                                    let new_url = crate::jellyfin::build_stream_url_for_quality(
+                                        &self.jellyfin.cfg.normalized_url(),
+                                        self.jellyfin.cfg.api_key.trim(),
+                                        &iid,
+                                        &self.jellyfin.cfg.stream_quality,
+                                    );
+                                    self.start_video_at(new_url, cur_pos);
+                                }
                             }
                         }
 
