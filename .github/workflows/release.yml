@@ -33,13 +33,13 @@ jobs:
             archive: zip
             bin: victr.exe
           - label: macOS Apple Silicon (ARM64)
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
             archive: tar.gz
             bin: victr
           - label: macOS Intel (x86_64)
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             asset_suffix: macos-x86_64
             archive: tar.gz

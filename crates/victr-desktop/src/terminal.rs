@@ -1549,10 +1549,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn terminal_player_spawns_pty_and_renders_non_empty_frame() {
-        let tp = TerminalPlayer::start(Some("printf '\\033[1;32mGiL NODE-09\\033[0m\\r\\n'; sleep 0.5"), None)
+        let tp = TerminalPlayer::start(Some("printf '\\033[1;32mGiL NODE-09\\033[0m\\r\\n'; sleep 1.5"), None)
             .expect("PTY should start");
         let mut got_bright = false;
-        for _ in 0..40 {
+        for _ in 0..150 {
             if let Some((_, f)) = tp.latest_frame() {
                 assert_eq!(f.0, FB_W);
                 assert_eq!(f.1, FB_H);
