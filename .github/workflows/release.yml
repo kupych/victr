@@ -109,6 +109,7 @@ jobs:
   bundle-libmpv:
     name: Bundle libmpv (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -130,16 +131,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install mpv dylibbundler
-          BREW_PREFIX="$(brew --prefix)"
+          EXTRA_SEARCH=()
+          if [ "${{ matrix.asset_suffix }}" = "macos-x86_64" ]; then
+            # Homebrew dropped Intel x86_64 bottles in Sep 2026; use MacPorts binary archives instead.
+            PKG_URL="$(curl -fsSL -H 'User-Agent: ViCTR-Release-CI' \
+              'https://api.github.com/repos/macports/macports-base/releases/latest' | \
+              python3 -c 'import json, sys; assets = json.load(sys.stdin).get("assets", []); print(next((a["browser_download_url"] for a in assets if "15-Sequoia.pkg" in a["name"]), ""))')"
+            test -n "${PKG_URL}"
+            curl -fsSL -o /tmp/macports.pkg "${PKG_URL}"
+            sudo installer -pkg /tmp/macports.pkg -target /
+            rm -f /tmp/macports.pkg
+            export PATH="/opt/local/bin:/opt/local/sbin:${PATH}"
+            sudo port -q selfupdate
+            sudo port -N install mpv dylibbundler
+            LIB_PREFIX="/opt/local"
+            for d in /opt/local/libexec/*/lib; do
+              [ -d "$d" ] && EXTRA_SEARCH+=(-s "$d")
+            done
+          else
+            brew install mpv dylibbundler
+            LIB_PREFIX="$(brew --prefix)"
+          fi
           mkdir -p dist/libmpv
-          cp -L "${BREW_PREFIX}/lib/libmpv.2.dylib" dist/libmpv/libmpv.2.dylib
+          if [ -e "${LIB_PREFIX}/lib/libmpv.2.dylib" ]; then
+            cp -L "${LIB_PREFIX}/lib/libmpv.2.dylib" dist/libmpv/libmpv.2.dylib
+          else
+            cp -L "${LIB_PREFIX}/lib/libmpv.dylib" dist/libmpv/libmpv.2.dylib
+          fi
           chmod u+w dist/libmpv/libmpv.2.dylib
           dylibbundler -cd -of -b \
             -x dist/libmpv/libmpv.2.dylib \
             -d dist/libmpv \
             -p '@loader_path/' \
-            -s "${BREW_PREFIX}/lib"
+            -s "${LIB_PREFIX}/lib" \
+            ${EXTRA_SEARCH[@]+"${EXTRA_SEARCH[@]}"}
           install_name_tool -id '@loader_path/libmpv.2.dylib' dist/libmpv/libmpv.2.dylib
           chmod u+w dist/libmpv/*.dylib
           # dylibbundler rewrites multiple Swift/Homebrew LC_RPATH entries to '@loader_path/',
