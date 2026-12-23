@@ -1246,7 +1246,7 @@ impl TerminalPlayer {
         let sh_c = CString::new("/bin/sh").unwrap();
         let flag_c = CString::new("-c").unwrap();
         let exec_cmd = if command.is_some_and(|s| !s.trim().is_empty()) {
-            CString::new(format!("exec {cmd_str}")).map_err(|_| "Command contains NUL byte")?
+            CString::new(cmd_str).map_err(|_| "Command contains NUL byte")?
         } else {
             CString::new(format!("exec {cmd_str} -i")).map_err(|_| "Shell path contains NUL byte")?
         };
@@ -1322,6 +1322,7 @@ impl TerminalPlayer {
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     let mut read_any = false;
+                    let mut child_exited = false;
                     loop {
                         let n = unsafe {
                             libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
@@ -1339,8 +1340,8 @@ impl TerminalPlayer {
                                 }
                             }
                         } else if n == 0 {
-                            sh_bg.lock().unwrap().running = false;
-                            return;
+                            child_exited = true;
+                            break;
                         } else {
                             let err = std::io::Error::last_os_error();
                             if err.raw_os_error() == Some(libc::EAGAIN)
@@ -1349,8 +1350,8 @@ impl TerminalPlayer {
                                 break;
                             }
                             // EIO on Linux PTY master means the slave closed (child exited)
-                            sh_bg.lock().unwrap().running = false;
-                            return;
+                            child_exited = true;
+                            break;
                         }
                     }
 
@@ -1367,6 +1368,11 @@ impl TerminalPlayer {
                         g.frame = Some(Arc::new((FB_W, FB_H, rgba.clone())));
                         g.frame_no = g.frame_no.wrapping_add(1);
                         g.app_cursor_keys = vt.app_cursor_keys;
+                    }
+
+                    if child_exited {
+                        sh_bg.lock().unwrap().running = false;
+                        return;
                     }
 
                     if !read_any {
