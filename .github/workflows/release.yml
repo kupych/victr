@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      rebuild_libmpv:
+        description: "Rebuild self-contained libmpv runtime bundles (macOS ARM64/Intel + Windows)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,10 +37,16 @@ jobs:
             asset_suffix: windows-x86_64
             archive: zip
             bin: victr.exe
-          - label: macOS (ARM64 + Intel)
+          - label: macOS Apple Silicon (ARM64)
             os: macos-15-intel
-            target: aarch64-apple-darwin,x86_64-apple-darwin
-            asset_suffix: macos
+            target: aarch64-apple-darwin
+            asset_suffix: macos-arm64
+            archive: tar.gz
+            bin: victr
+          - label: macOS Intel (x86_64)
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset_suffix: macos-x86_64
             archive: tar.gz
             bin: victr
 
@@ -59,27 +70,20 @@ jobs:
           key: release-${{ matrix.asset_suffix }}
 
       - name: Build release binary
-        if: runner.os != 'macOS'
         env:
           VICTR_RELEASE_TAG: ${{ github.ref_name }}
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Build & sign macOS release binaries (ARM64 + Intel)
+      - name: Ad-hoc sign macOS binary
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          VICTR_RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          for t in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --target "$t"
-            codesign --force --sign - "target/${t}/release/${{ matrix.bin }}"
-          done
+        run: codesign --force --sign - "target/${{ matrix.target }}/release/${{ matrix.bin }}"
 
       - name: Package Unix archive
-        if: matrix.archive == 'tar.gz' && runner.os != 'macOS'
+        if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
           PKG="victr-${TAG}-${{ matrix.asset_suffix }}"
           mkdir -p "dist/${PKG}"
@@ -90,29 +94,14 @@ jobs:
           fi
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           rm -rf "dist/${PKG}"
-
-      - name: Package macOS archives & .dmg bundles (ARM64 + Intel)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-dev}"
-          chmod +x scripts/package-macos-app.sh
-          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
-            t="${pair%%:*}"
-            suf="${pair##*:}"
-            PKG="victr-${TAG}-${suf}"
-            mkdir -p "dist/${PKG}"
-            cp "target/${t}/release/${{ matrix.bin }}" "dist/${PKG}/"
-            cp README.md LICENSE "dist/${PKG}/"
-            tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-            rm -rf "dist/${PKG}"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            chmod +x scripts/package-macos-app.sh
             scripts/package-macos-app.sh \
-              "target/${t}/release/${{ matrix.bin }}" \
+              "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
               "${TAG}" \
               "dist/${PKG}.dmg" \
               "victr.png"
-          done
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -135,6 +124,9 @@ jobs:
   bundle-libmpv:
     name: Bundle libmpv (${{ matrix.label }})
     needs: [build]
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.rebuild_libmpv == true) ||
+      contains(github.ref_name, 'libmpv')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     continue-on-error: true
@@ -263,6 +255,55 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Carry forward latest libmpv bundles when not rebuilt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          repo = os.environ["REPO"]
+          token = os.environ["GH_TOKEN"]
+          wanted = [
+              "victr-libmpv-macos-arm64.tar.gz",
+              "victr-libmpv-macos-x86_64.tar.gz",
+              "victr-libmpv-windows-x86_64.zip",
+          ]
+          missing = [w for w in wanted if not os.path.exists(os.path.join("dist", w))]
+          if not missing:
+              print("All libmpv bundles freshly built in this run.")
+              raise SystemExit(0)
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases?per_page=15",
+              headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "ViCTR-Release-CI"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.load(resp)
+
+          for name in missing:
+              url = None
+              src_tag = None
+              for rel in releases:
+                  for a in rel.get("assets", []):
+                      if a.get("name") == name and a.get("browser_download_url"):
+                          url = a["browser_download_url"]
+                          src_tag = rel.get("tag_name")
+                          break
+                  if url:
+                      break
+              if not url:
+                  print(f"Warning: no previous release asset found for {name}")
+                  continue
+              out_path = os.path.join("dist", name)
+              print(f"Carrying forward {name} from {src_tag}...")
+              dreq = urllib.request.Request(url, headers={"User-Agent": "ViCTR-Release-CI"})
+              with urllib.request.urlopen(dreq, timeout=120) as dresp, open(out_path, "wb") as f:
+                  f.write(dresp.read())
+          PY
 
       - name: Generate SHA-256 checksums
         working-directory: dist
