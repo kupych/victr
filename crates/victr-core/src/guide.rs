@@ -46,6 +46,10 @@ pub struct GuideState {
     /// Active `/` search/filter typing state and query (shared across Grid and ItemPicker).
     pub search_active: bool,
     pub search_query: String,
+    /// Item IDs cached locally for offline playback (shown as `[DL]` in ItemPicker).
+    pub cached_items: BTreeSet<String>,
+    /// Item IDs currently downloading or queued for offline cache (shown as `[..]` in ItemPicker).
+    pub caching_items: BTreeSet<String>,
     canvas: Canvas,
     frame_counter: u64,
 }
@@ -66,6 +70,8 @@ impl GuideState {
             time_offset_slots: 0,
             search_active: false,
             search_query: String::new(),
+            cached_items: BTreeSet::new(),
+            caching_items: BTreeSet::new(),
             canvas: Canvas::new(GUIDE_W, GUIDE_H),
             frame_counter: 0,
         }
@@ -660,7 +666,21 @@ impl GuideState {
 
                 let dur_str = format!("{}M", item.runtime_mins());
                 let dur_w = dur_str.len() as i32 * 8;
-                let title_w = (SAFE_X + SAFE_W - dur_w - 14 - title_x).max(40);
+                let cache_badge: Option<(&str, [u8; 4])> = if self.cached_items.contains(&item.id) {
+                    Some((
+                        "[DL]",
+                        if is_sel { [12, 82, 42, 255] } else { [112, 246, 174, 255] },
+                    ))
+                } else if self.caching_items.contains(&item.id) {
+                    Some((
+                        "[..]",
+                        if is_sel { [96, 54, 0, 255] } else { [255, 206, 92, 255] },
+                    ))
+                } else {
+                    None
+                };
+                let badge_w = cache_badge.map_or(0, |(t, _)| t.len() as i32 * 8 + 6);
+                let title_w = (SAFE_X + SAFE_W - dur_w - badge_w - 14 - title_x).max(40);
                 self.canvas.draw_text_clipped(
                     title_x,
                     ry + 8,
@@ -671,6 +691,17 @@ impl GuideState {
                     fg,
                     if is_sel { None } else { Some([6, 12, 34, 255]) },
                 );
+                if let Some((bt, bc)) = cache_badge {
+                    self.canvas.draw_text(
+                        SAFE_X + SAFE_W - dur_w - badge_w - 8,
+                        ry + 8,
+                        bt,
+                        1,
+                        2,
+                        bc,
+                        None,
+                    );
+                }
                 let dur_col = if is_sel { [28, 38, 68, 255] } else { [166, 206, 248, 255] };
                 self.canvas.draw_text(SAFE_X + SAFE_W - dur_w - 8, ry + 8, &dur_str, 1, 2, dur_col, None);
             }
@@ -700,7 +731,13 @@ impl GuideState {
                     None,
                 );
             } else {
-                let hint = "/:FIND  *:FAV  ENTER:PLAY  W:DONE  ESC:BACK";
+                let cacheable = matches!(pch.provider_id.as_str(), "jellyfin" | "plex")
+                    || items.iter().any(|m| matches!(m.origin_provider.as_str(), "jellyfin" | "plex"));
+                let hint = if cacheable {
+                    "/:FIND  W:DONE  D:CACHE  SH+D:+5  ESC:BACK"
+                } else {
+                    "/:FIND  *:FAV  ENTER:PLAY  W:DONE  ESC:BACK"
+                };
                 self.canvas.draw_text(SAFE_X + 4, foot_y + 7, hint, 1, 2, [244, 206, 78, 255], None);
             }
             self.canvas

@@ -13136,6 +13136,73 @@ impl CrtApp {
                             self.guide.picker_jump_season(1, &items);
                             remote_consumed = true;
                         }
+                        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::D)) {
+                            remote_consumed = true;
+                            if let Some(ch) = self.channel_by_number(pch_num).cloned() {
+                                let ch_name = ch.name.clone();
+                                let ch_prov = ch.provider_id.clone();
+                                let is_cacheable = matches!(ch_prov.as_str(), "jellyfin" | "plex")
+                                    || items.iter().any(|m| matches!(m.origin_provider.as_str(), "jellyfin" | "plex"));
+                                if !is_cacheable {
+                                    self.osd.show_action("CACHE: JELLYFIN/PLEX ONLY");
+                                } else {
+                                    let mut added = 0usize;
+                                    // Pick up to 5 unwatched, uncached episodes starting from the highlighted row
+                                    let order = items
+                                        .iter()
+                                        .skip(sel_idx)
+                                        .chain(items.iter().take(sel_idx));
+                                    let mut to_add = Vec::new();
+                                    for it in order {
+                                        if to_add.len() >= 5 {
+                                            break;
+                                        }
+                                        if it.played
+                                            || self.offline_cache.is_cached(&it.id)
+                                            || self.offline_cache.is_queued_or_active(&it.id)
+                                        {
+                                            continue;
+                                        }
+                                        to_add.push(it.clone());
+                                    }
+                                    for it in &to_add {
+                                        if self.enqueue_offline_cache(&ch_name, &ch_prov, it) {
+                                            added += 1;
+                                        }
+                                    }
+                                    if added > 0 {
+                                        self.osd.show_action(&format!(
+                                            "CACHING {added} EPISODE{}",
+                                            if added == 1 { "" } else { "S" }
+                                        ));
+                                    } else {
+                                        self.osd.show_action("NEXT 5 ALREADY CACHED");
+                                    }
+                                }
+                            }
+                        } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::D)) {
+                            remote_consumed = true;
+                            if let (Some(ch), Some(item)) =
+                                (self.channel_by_number(pch_num).cloned(), items.get(sel_idx).cloned())
+                            {
+                                let ch_name = ch.name.clone();
+                                let ch_prov = ch.provider_id.clone();
+                                let item_cacheable = matches!(item.origin_provider.as_str(), "jellyfin" | "plex")
+                                    || matches!(ch_prov.as_str(), "jellyfin" | "plex");
+                                if !item_cacheable {
+                                    self.osd.show_action("CACHE: JELLYFIN/PLEX ONLY");
+                                } else if self.offline_cache.is_cached(&item.id) {
+                                    if self.offline_cache.remove(&item.id) {
+                                        self.rebuild_lineup();
+                                    }
+                                    self.osd.show_action("CACHE REMOVED");
+                                } else if self.offline_cache.is_queued_or_active(&item.id) {
+                                    self.osd.show_action("ALREADY CACHING...");
+                                } else if self.enqueue_offline_cache(&ch_name, &ch_prov, &item) {
+                                    self.osd.show_action("CACHING EPISODE");
+                                }
+                            }
+                        }
                         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                             remote_consumed = true;
                             if let Some(ch_num) = self.osd.commit_digits() {
@@ -14521,6 +14588,16 @@ impl CrtApp {
                     });
                     let active_id = self.big_watch().map(|w| w.item_id.clone());
                     let picker_ch = self.guide.picker_channel().and_then(|n| self.channel_by_number(n).cloned());
+                    if picker_ch.is_some() {
+                        self.guide.cached_items = self.offline_cache.index.entries.keys().cloned().collect();
+                        self.guide.caching_items.clear();
+                        if let Some(a) = &self.offline_cache.active {
+                            self.guide.caching_items.insert(a.job.item_id.clone());
+                        }
+                        for q in &self.offline_cache.queue {
+                            self.guide.caching_items.insert(q.item_id.clone());
+                        }
+                    }
                     let vis = provider::filter_visible_channels(
                         &self.lineup,
                         self.jellyfin.cfg.favorites_only,
