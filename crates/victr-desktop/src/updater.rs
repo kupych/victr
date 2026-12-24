@@ -241,8 +241,75 @@ pub fn cleanup_old_exe() {
     }
 }
 
+/// If `exe_path` resides inside a macOS `.app` bundle (`.../ViCTR.app/Contents/MacOS/victr`),
+/// returns the outer `.../ViCTR.app` directory.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn app_bundle_root(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let ext = app_dir.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Refreshes a macOS `.app` bundle's Info.plist version and ad-hoc code signature
+/// after in-place replacement of `Contents/MacOS/victr`.
+#[cfg(target_os = "macos")]
+fn refresh_macos_app_bundle(app_bundle: &Path, tag: &str) {
+    let short_ver = tag.trim().trim_start_matches(['v', 'V']);
+    if short_ver.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        let plist = app_bundle.join("Contents").join("Info.plist");
+        if plist.is_file() {
+            for key in ["CFBundleShortVersionString", "CFBundleVersion"] {
+                let _ = Command::new("/usr/libexec/PlistBuddy")
+                    .args(["-c", &format!("Set :{key} {short_ver}")])
+                    .arg(&plist)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(app_bundle)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(app_bundle)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Spawns the newly installed executable detached so the current process can exit cleanly.
 pub fn relaunch(exe_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(app_bundle) = app_bundle_root(exe_path) {
+        if Command::new("open")
+            .arg("-n")
+            .arg(&app_bundle)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+    }
     Command::new(exe_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -438,6 +505,10 @@ fn download_and_install(
     let replace_res = replace_executable(&exe, &new_bin);
     let _ = std::fs::remove_dir_all(&work_dir);
     replace_res?;
+    #[cfg(target_os = "macos")]
+    if let Some(app_bundle) = app_bundle_root(&exe) {
+        refresh_macos_app_bundle(&app_bundle, &info.tag);
+    }
     Ok(exe)
 }
 
@@ -729,5 +800,15 @@ mod tests {
         replace_executable(&target, &fresh).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new-binary-v0.6");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_root() {
+        assert_eq!(
+            app_bundle_root(Path::new("/Applications/ViCTR.app/Contents/MacOS/victr")),
+            Some(PathBuf::from("/Applications/ViCTR.app"))
+        );
+        assert_eq!(app_bundle_root(Path::new("/usr/local/bin/victr")), None);
+        assert_eq!(app_bundle_root(Path::new("/tmp/ViCTR/Contents/MacOS/victr")), None);
     }
 }

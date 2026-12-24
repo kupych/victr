@@ -91,12 +91,13 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           rm -rf "dist/${PKG}"
 
-      - name: Package macOS archives (ARM64 + Intel)
+      - name: Package macOS archives & .dmg bundles (ARM64 + Intel)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
+          chmod +x scripts/package-macos-app.sh
           for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
             t="${pair%%:*}"
             suf="${pair##*:}"
@@ -106,6 +107,11 @@ jobs:
             cp README.md LICENSE "dist/${PKG}/"
             tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
             rm -rf "dist/${PKG}"
+            scripts/package-macos-app.sh \
+              "target/${t}/release/${{ matrix.bin }}" \
+              "${TAG}" \
+              "dist/${PKG}.dmg" \
+              "victr.png"
           done
 
       - name: Package Windows archive
