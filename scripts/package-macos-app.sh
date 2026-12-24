@@ -12,7 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_PATH="$1"
 TAG="$2"
 OUT_DMG="$3"
-ICON_PNG="${4:-${SCRIPT_DIR}/../victr.png}"
+ICON_PNG="${4:-${SCRIPT_DIR}/../assets/victr-icon.png}"
 
 if [ ! -f "${BIN_PATH}" ]; then
   echo "Error: binary not found: ${BIN_PATH}" >&2
