@@ -9111,20 +9111,39 @@ impl CrtApp {
         self.view_half_at_zoom(rect, self.zoom)
     }
 
+    fn effective_crt_h_px(&self) -> f32 {
+        if self.hdr_status.crt_internal_px[1] > 0 {
+            self.hdr_status.crt_internal_px[1] as f32
+        } else {
+            self.last_full_h_px
+        }
+    }
+
     fn apply_pixel_perfect_screen_size(&mut self) {
-        if self.last_vis_rect.width() <= 0.0 || self.last_full_h_px <= 0.0 {
+        let crt_h = self.effective_crt_h_px();
+        if self.last_vis_rect.width() <= 0.0 || crt_h <= 0.0 {
             return;
         }
         let h_1x = self.view_half_at_zoom(self.last_vis_rect, 1.0);
-        let inches = pixel_perfect_screen_inches(self.s.pitch_mm, self.s.mask, self.last_full_h_px, h_1x);
+        let inches = pixel_perfect_screen_inches(self.s.pitch_mm, self.s.mask, crt_h, h_1x);
         self.s.screen_inches = inches;
         self.zoom = 1.0;
         self.pan = [0.0, 0.0];
         self.reset_trails = true;
-        self.status_toast = Some((
-            format!("Pixel-perfect 1× phosphors: screen size {:.2}\" ({:.2} mm pitch)", inches, self.s.pitch_mm),
-            std::time::Instant::now(),
-        ));
+        let scaled = self.hdr_status.crt_internal_px[1] > 0
+            && self.hdr_status.crt_window_px[1] > self.hdr_status.crt_internal_px[1];
+        let toast = if scaled {
+            format!(
+                "Pixel-perfect 1× ({}p internal): {:.2}\" ({:.2} mm) — set Quality → Ultra for native Retina",
+                self.hdr_status.crt_internal_px[1], inches, self.s.pitch_mm
+            )
+        } else {
+            format!(
+                "Pixel-perfect 1× phosphors: screen size {:.2}\" ({:.2} mm pitch)",
+                inches, self.s.pitch_mm
+            )
+        };
+        self.status_toast = Some((toast, std::time::Instant::now()));
         self.osd.show_action(&format!("1:1 PIXEL {:.1}\"", inches));
     }
 
@@ -9383,7 +9402,7 @@ impl CrtApp {
             .default_open(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    sl(ui, &mut s.screen_inches, 4.0..=36.0, "Screen size (in)", "Visible diagonal. Sets how big the mask pitch is relative to the picture.");
+                    sl(ui, &mut s.screen_inches, 4.0..=48.0, "Screen size (in)", "Visible diagonal. Sets how big the mask pitch is relative to the picture.");
                     if ui
                         .small_button("1:1")
                         .on_hover_text("Set screen size so each phosphor is pixel-perfect at 1× zoom (Ctrl+1)")
@@ -10467,14 +10486,15 @@ impl CrtApp {
                     {
                         self.toggle_crop();
                     }
+                    let crt_h = self.effective_crt_h_px();
                     let pp_active = self.last_vis_rect.width() > 0.0
-                        && self.last_full_h_px > 0.0
+                        && crt_h > 0.0
                         && (self.zoom - 1.0).abs() < 0.01
                         && (self.s.screen_inches
                             - pixel_perfect_screen_inches(
                                 self.s.pitch_mm,
                                 self.s.mask,
-                                self.last_full_h_px,
+                                crt_h,
                                 self.view_half_at_zoom(self.last_vis_rect, 1.0),
                             ))
                         .abs()
@@ -15287,7 +15307,7 @@ pub fn pixel_perfect_screen_inches(pitch_mm: f32, mask: Mask, view_h_px: f32, vi
         Mask::ShadowMask => 3.0 * 3.0f32.sqrt(),
     };
     let inches = (pitch_mm * view_h_px) / (15.24 * view_half_1x.max(1e-3) * target_px_per_pitch);
-    inches.clamp(4.0, 36.0)
+    inches.clamp(4.0, 48.0)
 }
 
 /// Beam clock for the rolling scan, locked to the display refresh.
