@@ -137,6 +137,8 @@ fn sinks() -> Vec<(&'static str, Vec<&'static str>)> {
             "--cache=no",
             buf,
             sbuf,
+            "--demuxer-max-bytes=16k",
+            "--demuxer-max-back-bytes=0",
             "--demuxer-readahead-secs=0",
             "-",
         ]
@@ -146,6 +148,16 @@ fn sinks() -> Vec<(&'static str, Vec<&'static str>)> {
         "-autoexit",
         "-loglevel",
         "quiet",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-sync",
+        "audio",
         "-f",
         "s16le",
         "-ar",
@@ -206,6 +218,288 @@ fn shrink_pipe(child: &Child) {
 #[cfg(not(target_os = "linux"))]
 fn shrink_pipe(_child: &Child) {}
 
+/// Native macOS CoreAudio (`AudioToolbox.framework` `AudioQueue`) low-latency sink (~25 ms).
+/// Eliminates the 2–3 second pipe/demuxer delay from spawning `mpv`/`ffplay` for CRT synth
+/// audio (static, whack, degauss, flyback whine) and works with zero external CLI tools.
+#[cfg(target_os = "macos")]
+mod macos_coreaudio {
+    use super::*;
+    use std::ffi::{c_char, c_void};
+
+    const CHUNKS_PER_BUF: usize = 2; // 2 × 256 = 512 frames (~10.67 ms per buffer)
+    const NUM_BUFFERS: usize = 3;    // ~21–32 ms total latency
+    const BUF_FRAMES: usize = BLOCK * CHUNKS_PER_BUF;
+    const BUF_BYTES: u32 = (BUF_FRAMES * 4) as u32;
+
+    const K_AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
+    const K_LPCM_FLAG_SIGNED_INT: u32 = 1 << 2;
+    const K_LPCM_FLAG_PACKED: u32 = 1 << 3;
+
+    #[repr(C)]
+    struct AudioStreamBasicDescription {
+        m_sample_rate: f64,
+        m_format_id: u32,
+        m_format_flags: u32,
+        m_bytes_per_packet: u32,
+        m_frames_per_packet: u32,
+        m_bytes_per_frame: u32,
+        m_channels_per_frame: u32,
+        m_bits_per_channel: u32,
+        m_reserved: u32,
+    }
+
+    #[repr(C)]
+    struct AudioQueueBuffer {
+        m_audio_data_bytes_capacity: u32,
+        m_audio_data: *mut c_void,
+        m_audio_data_byte_size: u32,
+        m_user_data: *mut c_void,
+        m_packet_description_capacity: u32,
+        m_packet_descriptions: *mut c_void,
+        m_packet_description_count: u32,
+    }
+
+    type AudioQueueRef = *mut c_void;
+    type AudioQueueOutputCallback =
+        extern "C" fn(*mut c_void, AudioQueueRef, *mut AudioQueueBuffer);
+    type FnEnqueue =
+        extern "C" fn(AudioQueueRef, *mut AudioQueueBuffer, u32, *const c_void) -> i32;
+
+    struct CoreAudioCtx {
+        proc: Processor,
+        params: Arc<Mutex<AudioParams>>,
+        last_params: AudioParams,
+        ring: Arc<AudioRing>,
+        rec_tap: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+        stream_tap: Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+        stop: Arc<AtomicBool>,
+        pcm: Vec<i16>,
+        bytes: Vec<u8>,
+        enqueue: FnEnqueue,
+    }
+
+    unsafe fn sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = unsafe { libc::dlsym(handle, name.as_ptr() as *const c_char) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy(&ptr) })
+        }
+    }
+
+    fn fill_buffer(ctx: &mut CoreAudioCtx, buf: &mut AudioQueueBuffer) {
+        if buf.m_audio_data.is_null() {
+            buf.m_audio_data_byte_size = 0;
+            return;
+        }
+        if let Ok(g) = ctx.params.try_lock() {
+            ctx.last_params = g.clone();
+        }
+        let p = ctx.last_params.clone();
+        let out_slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                buf.m_audio_data as *mut u8,
+                (BUF_BYTES as usize).min(buf.m_audio_data_bytes_capacity as usize),
+            )
+        };
+        let mut off = 0usize;
+        for _ in 0..CHUNKS_PER_BUF {
+            ctx.proc.process(&p, &ctx.ring, &mut ctx.pcm);
+            for (k, s) in ctx.pcm.iter().enumerate() {
+                let b = s.to_le_bytes();
+                ctx.bytes[2 * k] = b[0];
+                ctx.bytes[2 * k + 1] = b[1];
+            }
+            let n = ctx.bytes.len().min(out_slice.len().saturating_sub(off));
+            out_slice[off..off + n].copy_from_slice(&ctx.bytes[..n]);
+            off += n;
+
+            if let Ok(mut tap_guard) = ctx.rec_tap.try_lock() {
+                if let Some(ref mut w) = *tap_guard {
+                    let _ = w.write_all(&ctx.bytes);
+                }
+            }
+            if let Ok(mut st_guard) = ctx.stream_tap.try_lock() {
+                if let Some(ref tx) = *st_guard {
+                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
+                        tx.try_send(ctx.bytes.clone())
+                    {
+                        *st_guard = None;
+                    }
+                }
+            }
+        }
+        buf.m_audio_data_byte_size = off as u32;
+    }
+
+    extern "C" fn aq_callback(
+        user_data: *mut c_void,
+        aq: AudioQueueRef,
+        buf_ptr: *mut AudioQueueBuffer,
+    ) {
+        if user_data.is_null() || buf_ptr.is_null() {
+            return;
+        }
+        let ctx = unsafe { &mut *(user_data as *mut CoreAudioCtx) };
+        if ctx.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let buf = unsafe { &mut *buf_ptr };
+        fill_buffer(ctx, buf);
+        let _ = (ctx.enqueue)(aq, buf_ptr, 0, std::ptr::null());
+    }
+
+    /// Runs the native CoreAudio AudioQueue loop until `stop` is signalled.
+    /// Returns `true` if CoreAudio opened and ran; returns `false` if unavailable
+    /// (so `run_output` can fall back to CLI sinks).
+    pub fn try_run(
+        params: &Arc<Mutex<AudioParams>>,
+        ring: &Arc<AudioRing>,
+        status: &Arc<Mutex<String>>,
+        rec_tap: &Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+        stream_tap: &Arc<Mutex<Option<SyncSender<Vec<u8>>>>>,
+        sink_state: &Arc<AtomicU8>,
+        stop: &Arc<AtomicBool>,
+    ) -> bool {
+        let lib = unsafe {
+            libc::dlopen(
+                b"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox\0".as_ptr()
+                    as *const c_char,
+                libc::RTLD_LAZY | libc::RTLD_LOCAL,
+            )
+        };
+        if lib.is_null() {
+            return false;
+        }
+
+        let res = unsafe {
+            let Some(aq_new): Option<
+                extern "C" fn(
+                    *const AudioStreamBasicDescription,
+                    AudioQueueOutputCallback,
+                    *mut c_void,
+                    *const c_void,
+                    *const c_void,
+                    u32,
+                    *mut AudioQueueRef,
+                ) -> i32,
+            > = sym(lib, b"AudioQueueNewOutput\0") else {
+                libc::dlclose(lib);
+                return false;
+            };
+            let Some(aq_alloc): Option<
+                extern "C" fn(AudioQueueRef, u32, *mut *mut AudioQueueBuffer) -> i32,
+            > = sym(lib, b"AudioQueueAllocateBuffer\0")
+            else {
+                libc::dlclose(lib);
+                return false;
+            };
+            let Some(aq_enqueue): Option<FnEnqueue> = sym(lib, b"AudioQueueEnqueueBuffer\0") else {
+                libc::dlclose(lib);
+                return false;
+            };
+            let Some(aq_start): Option<extern "C" fn(AudioQueueRef, *const c_void) -> i32> =
+                sym(lib, b"AudioQueueStart\0")
+            else {
+                libc::dlclose(lib);
+                return false;
+            };
+            let Some(aq_stop): Option<extern "C" fn(AudioQueueRef, u8) -> i32> =
+                sym(lib, b"AudioQueueStop\0")
+            else {
+                libc::dlclose(lib);
+                return false;
+            };
+            let Some(aq_dispose): Option<extern "C" fn(AudioQueueRef, u8) -> i32> =
+                sym(lib, b"AudioQueueDispose\0")
+            else {
+                libc::dlclose(lib);
+                return false;
+            };
+
+            let asbd = AudioStreamBasicDescription {
+                m_sample_rate: RATE as f64,
+                m_format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+                m_format_flags: K_LPCM_FLAG_SIGNED_INT | K_LPCM_FLAG_PACKED,
+                m_bytes_per_packet: 4,
+                m_frames_per_packet: 1,
+                m_bytes_per_frame: 4,
+                m_channels_per_frame: 2,
+                m_bits_per_channel: 16,
+                m_reserved: 0,
+            };
+
+            let init_params = params.lock().map(|g| g.clone()).unwrap_or_default();
+            let ctx_ptr = Box::into_raw(Box::new(CoreAudioCtx {
+                proc: Processor::new(),
+                params: params.clone(),
+                last_params: init_params,
+                ring: ring.clone(),
+                rec_tap: rec_tap.clone(),
+                stream_tap: stream_tap.clone(),
+                stop: stop.clone(),
+                pcm: vec![0i16; BLOCK * 2],
+                bytes: vec![0u8; BLOCK * 4],
+                enqueue: aq_enqueue,
+            }));
+
+            let mut aq: AudioQueueRef = std::ptr::null_mut();
+            if aq_new(
+                &asbd,
+                aq_callback,
+                ctx_ptr as *mut c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut aq,
+            ) != 0
+                || aq.is_null()
+            {
+                let _ = Box::from_raw(ctx_ptr);
+                libc::dlclose(lib);
+                return false;
+            }
+
+            let mut alloc_ok = true;
+            for _ in 0..NUM_BUFFERS {
+                let mut buf_ptr: *mut AudioQueueBuffer = std::ptr::null_mut();
+                if aq_alloc(aq, BUF_BYTES, &mut buf_ptr) != 0 || buf_ptr.is_null() {
+                    alloc_ok = false;
+                    break;
+                }
+                fill_buffer(&mut *ctx_ptr, &mut *buf_ptr);
+                if aq_enqueue(aq, buf_ptr, 0, std::ptr::null()) != 0 {
+                    alloc_ok = false;
+                    break;
+                }
+            }
+            if !alloc_ok || aq_start(aq, std::ptr::null()) != 0 {
+                aq_dispose(aq, 1);
+                let _ = Box::from_raw(ctx_ptr);
+                libc::dlclose(lib);
+                return false;
+            }
+
+            *status.lock().unwrap() = "Sound out through CoreAudio (low-latency)".to_string();
+            sink_state.store(SINK_READY, Ordering::Release);
+
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            aq_stop(aq, 1);
+            aq_dispose(aq, 1);
+            // `ctx_ptr` stays alive until `AudioQueueDispose(aq, true)` has returned.
+            let _ = Box::from_raw(ctx_ptr);
+            libc::dlclose(lib);
+            true
+        };
+        if res {
+            sink_state.store(SINK_UNAVAILABLE, Ordering::Release);
+        }
+        res
+    }
+}
+
 fn run_headless_output(
     params: Arc<Mutex<AudioParams>>,
     ring: Arc<AudioRing>,
@@ -258,6 +552,12 @@ fn run_output(
     sink_state: Arc<AtomicU8>,
     stop: Arc<AtomicBool>,
 ) {
+    #[cfg(target_os = "macos")]
+    {
+        if macos_coreaudio::try_run(&params, &ring, &status, &rec_tap, &stream_tap, &sink_state, &stop) {
+            return;
+        }
+    }
     let mut proc = Processor::new();
     let mut buf = vec![0i16; BLOCK * 2];
     let mut bytes = vec![0u8; BLOCK * 4];
