@@ -715,7 +715,7 @@ mod tests {
     fn probes_linux_iio_sysfs_both_input_and_raw_scale() {
         let root = std::env::temp_dir().join(format!("victr-iio-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let dev = root.join("iio:device0");
+        let dev = root.join("iio_device0");
         std::fs::create_dir_all(&dev).unwrap();
 
         std::fs::write(dev.join("in_illuminance_raw"), "250\n").unwrap();
