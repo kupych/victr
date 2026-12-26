@@ -5,6 +5,7 @@
 pub use victr_core::{gpu, guide, osd, provider, settings, shaders, sim, splash, teletext};
 
 mod about;
+mod ambient_sensor;
 mod app;
 mod audio;
 mod bleed;

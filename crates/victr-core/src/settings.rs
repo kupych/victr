@@ -1171,6 +1171,10 @@ fn default_lang_pref() -> String {
     "eng,en".to_string()
 }
 
+fn default_one_f32() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityMode {
     /// Picks the optimal tier for the detected GPU class & display resolution.
@@ -1463,6 +1467,12 @@ pub struct AppConfig {
     /// True once the first-run Welcome & Setup overlay has been dismissed.
     #[serde(default)]
     pub welcome_dismissed: bool,
+    /// Automatically adjust CRT room ambient light from the laptop's built-in ambient light sensor.
+    #[serde(default)]
+    pub auto_room_light: bool,
+    /// Sensitivity multiplier for the ambient light sensor (`0.25..=2.0`, default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub room_light_sensitivity: f32,
 }
 
 impl Default for AppConfig {
@@ -1487,6 +1497,8 @@ impl Default for AppConfig {
             favorite_items: std::collections::BTreeSet::new(),
             favorite_channels: std::collections::BTreeSet::new(),
             welcome_dismissed: false,
+            auto_room_light: false,
+            room_light_sensitivity: 1.0,
         }
     }
 }
@@ -1643,6 +1655,8 @@ mod tests {
             favorite_items: ["ps:6841210".to_string()].into_iter().collect(),
             favorite_channels: ["channels:cfg:pzls".to_string()].into_iter().collect(),
             welcome_dismissed: true,
+            auto_room_light: true,
+            room_light_sensitivity: 1.35,
         };
         save_app_config_to(&path, &cfg).unwrap();
         let loaded = load_app_config_from(&path);
@@ -1665,6 +1679,8 @@ mod tests {
         assert!(loaded.favorite_items.contains("ps:6841210"));
         assert!(loaded.favorite_channels.contains("channels:cfg:pzls"));
         assert!(loaded.welcome_dismissed);
+        assert!(loaded.auto_room_light);
+        assert!((loaded.room_light_sensitivity - 1.35).abs() < 1e-4);
 
         let cfg2 = AppConfig {
             default_preset: Some(StartupPreset::BuiltIn(4)),
@@ -1686,6 +1702,8 @@ mod tests {
             favorite_items: Default::default(),
             favorite_channels: Default::default(),
             welcome_dismissed: false,
+            auto_room_light: false,
+            room_light_sensitivity: 1.0,
         };
         save_app_config_to(&path, &cfg2).unwrap();
         let loaded2 = load_app_config_from(&path);

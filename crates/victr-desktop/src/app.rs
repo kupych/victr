@@ -496,6 +496,7 @@ pub struct CrtApp {
     mv_subscribe_url: String,
     mv_curate_id: Option<String>,
     offline_cache: crate::offline_cache::OfflineCacheState,
+    ambient_sensor: crate::ambient_sensor::AmbientSensor,
     seamless_transition: bool,
     seamless_started_at: std::time::Instant,
     seamless_outgoing_frame: Option<(u64, Arc<(usize, usize, Vec<u8>)>)>,
@@ -1030,6 +1031,7 @@ impl CrtApp {
             mv_subscribe_url: String::new(),
             mv_curate_id: None,
             offline_cache: crate::offline_cache::OfflineCacheState::new(),
+            ambient_sensor: crate::ambient_sensor::AmbientSensor::new(),
             seamless_transition: false,
             seamless_started_at: std::time::Instant::now(),
             seamless_outgoing_frame: None,
@@ -9635,7 +9637,67 @@ impl CrtApp {
         egui::CollapsingHeader::new(RichText::new("Room, glass & eye").strong())
             .default_open(false)
             .show(ui, |ui| {
-                sl(ui, &mut s.ambient, 0.0..=1.5, "Room light", "Light falling on the screen: raises blacks and adds reflections.");
+                let als_status = self.ambient_sensor.status();
+                let als_driving = self.app_cfg.auto_room_light
+                    && matches!(als_status, crate::ambient_sensor::SensorStatus::Active(_));
+                ui.add_enabled_ui(!als_driving, |ui| {
+                    sl(ui, &mut s.ambient, 0.0..=1.5, "Room light", "Light falling on the screen: raises blacks and adds reflections.");
+                });
+                if ui
+                    .checkbox(&mut self.app_cfg.auto_room_light, "Auto room light (laptop sensor)")
+                    .on_hover_text("Reads your laptop's built-in ambient light sensor (lux) and smoothly adjusts Room light to match your room.")
+                    .changed()
+                {
+                    self.ambient_sensor.set_enabled(self.app_cfg.auto_room_light);
+                    let _ = settings::save_app_config(&self.app_cfg);
+                }
+                if self.app_cfg.auto_room_light {
+                    match &als_status {
+                        crate::ambient_sensor::SensorStatus::Active(r) => {
+                            let target = crate::ambient_sensor::lux_to_ambient(r.lux, self.app_cfg.room_light_sensitivity);
+                            let lux_str = if r.lux < 10.0 {
+                                format!("{:.1}", r.lux)
+                            } else {
+                                format!("{:.0}", r.lux)
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Sensor: {lux_str} lux ({}) -> room {target:.2}",
+                                    r.source
+                                ))
+                                .monospace()
+                                .small()
+                                .color(Color32::from_rgb(112, 236, 184)),
+                            );
+                        }
+                        crate::ambient_sensor::SensorStatus::Probing | crate::ambient_sensor::SensorStatus::Idle => {
+                            ui.label(
+                                RichText::new("Probing laptop ambient light sensor...")
+                                    .monospace()
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        crate::ambient_sensor::SensorStatus::Unavailable(msg) => {
+                            ui.label(
+                                RichText::new(msg)
+                                    .small()
+                                    .color(Color32::from_rgb(236, 184, 112)),
+                            );
+                        }
+                    }
+                    let prev_sens = self.app_cfg.room_light_sensitivity;
+                    sl(
+                        ui,
+                        &mut self.app_cfg.room_light_sensitivity,
+                        0.25..=2.0,
+                        "Sensor sensitivity",
+                        "Scales how strongly ambient lux raises CRT room light & glass glare.",
+                    );
+                    if (self.app_cfg.room_light_sensitivity - prev_sens).abs() > 1e-4 {
+                        let _ = settings::save_app_config(&self.app_cfg);
+                    }
+                }
                 sl(ui, &mut s.reflection, 0.0..=1.5, "Glass reflection", "");
                 sl(ui, &mut s.halation, 0.0..=0.6, "Halation", "Light scattered inside the thick faceplate glass: wide glow around bright areas.");
                 sl(ui, &mut s.diffusion, 0.0..=0.8, "Glass diffusion", "Short-range light spread in the glass and phosphor layer.");
@@ -12237,6 +12299,14 @@ impl CrtApp {
         self.last_instant = now;
         if real_dt > 0.0 {
             self.fps = self.fps * 0.95 + (1.0 / real_dt).min(1000.0) * 0.05;
+        }
+        self.ambient_sensor.set_enabled(self.app_cfg.auto_room_light);
+        if let Some(next_amb) = self.ambient_sensor.poll_ambient(
+            real_dt,
+            self.app_cfg.room_light_sensitivity,
+            self.s.ambient,
+        ) {
+            self.s.ambient = next_amb;
         }
 
         // dropped pictures, ROM cartridges, or videos
