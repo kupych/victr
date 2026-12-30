@@ -711,9 +711,13 @@ impl Nes {
             // C3: dummy read at old PC (does NOT re-poll interrupts!)
             let _ = self.bus_read(old);
             if (old & 0xFF00) != (new_pc & 0xFF00) {
-                // C4 (page cross): re-poll interrupts, dummy read at unwrapped PC
+                // C4 (page cross): re-poll interrupts OR-ing with the C2 poll (real 6502 latch!),
+                // then dummy read at unwrapped PC.
+                self.nmi_needs_service |= self.nmi_detected;
+                self.irq_needs_service |= (self.cpu.p & FLAG_I) == 0
+                    && (self.cart.irq_pending() || self.apu.irq_pending());
                 let unwrapped = (old & 0xFF00) | (new_pc & 0x00FF);
-                let _ = self.final_read(unwrapped);
+                let _ = self.bus_read(unwrapped);
             }
             self.cpu.pc = new_pc;
         }

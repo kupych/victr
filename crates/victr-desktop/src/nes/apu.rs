@@ -275,6 +275,8 @@ struct Dmc {
     #[serde(default)]
     dma_load_delay: u8,
     #[serde(default)]
+    enable_delay: u8,
+    #[serde(default)]
     dma_is_reload: bool,
 }
 
@@ -298,6 +300,7 @@ impl Default for Dmc {
             silence: true,
             dma_pending: false,
             dma_load_delay: 0,
+            enable_delay: 0,
             dma_is_reload: false,
         }
     }
@@ -310,6 +313,9 @@ impl Dmc {
     }
 
     fn clock(&mut self) {
+        if self.enable_delay > 0 {
+            self.enable_delay -= 1;
+        }
         if self.dma_load_delay > 0 {
             self.dma_load_delay -= 1;
             if self.dma_load_delay == 0 && self.sample_buf_empty && self.bytes_remaining > 0 {
@@ -439,7 +445,7 @@ impl Apu {
 
     #[inline]
     pub fn dmc_dma_ready(&self) -> bool {
-        self.dmc.dma_pending
+        self.dmc.dma_pending && self.dmc.enable_delay == 0
     }
 
     #[inline]
@@ -578,12 +584,15 @@ impl Apu {
                 if (val & 0x10) == 0 {
                     self.dmc.bytes_remaining = 0;
                     self.dmc.dma_load_delay = 0;
+                    self.dmc.enable_delay = 0;
                 } else if self.dmc.bytes_remaining == 0 {
                     self.dmc.restart();
+                    // DMC enable takes 2 cycles (PUT write) or 3 cycles (GET write) before a DMA can start
+                    // (+1 because this write cycle's own `tick()` immediately decrements it)
+                    let dly = if is_put_cycle { 3 } else { 4 };
+                    self.dmc.enable_delay = dly;
                     if self.dmc.sample_buf_empty && !self.dmc.dma_pending {
-                        // Load DMA starts after 2 cycles (PUT write) or 3 cycles (GET write)
-                        // (+1 because this write cycle's own `tick()` immediately decrements it)
-                        self.dmc.dma_load_delay = if is_put_cycle { 3 } else { 4 };
+                        self.dmc.dma_load_delay = dly;
                     }
                 }
             }

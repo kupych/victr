@@ -45,11 +45,11 @@ pub struct Ppu {
     suppress_vbl: bool,
     #[serde(default)]
     pub suppress_nmi: bool,
-    /// Delayed rendering-enable state (2C02 `$2001` bits 3-4 take effect ~3 dots after write)
+    /// Delayed rendering-enable state (2C02 `$2001` bits 3-4 take effect ~2 dots after write)
     #[serde(default)]
     render_mask_eff: u8,
     #[serde(default)]
-    render_mask_pipe: [u8; 3],
+    render_mask_pipe: [u8; 2],
     #[serde(default)]
     pending_v_delay: u8,
     #[serde(default)]
@@ -140,7 +140,7 @@ impl Ppu {
             suppress_vbl: false,
             suppress_nmi: false,
             render_mask_eff: 0,
-            render_mask_pipe: [0; 3],
+            render_mask_pipe: [0; 2],
             pending_v_delay: 0,
             pending_v_val: 0,
             v: 0,
@@ -197,7 +197,7 @@ impl Ppu {
         self.suppress_vbl = false;
         self.suppress_nmi = false;
         self.render_mask_eff = 0;
-        self.render_mask_pipe = [0; 3];
+        self.render_mask_pipe = [0; 2];
         self.pending_v_delay = 0;
         self.scanline = 0;
         self.dot = 0;
@@ -294,8 +294,9 @@ impl Ppu {
                     self.suppress_nmi = true;
                 }
                 let mut status_bits = self.status & 0xE0;
-                // On pre-render dot 0/1, VBlank latches at M2 rise while sprite flags reflect M2 fall (~2 dots later).
-                if self.scanline == 261 && self.dot == 0 {
+                // On pre-render dot 0 (self.dot == 1 after phi1 dot 0), VBlank latches at M2 rise
+                // while sprite flags reflect M2 fall (~2 dots later, after dot 1 clears them).
+                if self.scanline == 261 && self.dot == 1 {
                     status_bits &= !0x60;
                 }
                 let res = status_bits | (self.io_bus & 0x1F);
@@ -366,7 +367,7 @@ impl Ppu {
             1 => {
                 self.mask = val;
                 // Delay rendering-enable bits by 2 dots to match 2C02 pipeline latency
-                self.render_mask_pipe[2] = val & 0x18;
+                self.render_mask_pipe[1] = val & 0x18;
             }
             3 => {
                 self.oam_addr = val;
@@ -627,6 +628,9 @@ impl Ppu {
                 self.spr_slots[slot].tile_lo = self.oam_buf; // stash fetched Y for phase 5/7
                 if !self.oam2_full {
                     self.oam2_addr = self.oam2_addr.wrapping_add(1) & 31;
+                    if self.oam2_addr == 0 {
+                        self.oam2_full = true;
+                    }
                 }
             }
             1 => {
@@ -634,6 +638,9 @@ impl Ppu {
                 self.spr_slots[slot].tile_hi = self.oam_buf; // stash fetched tile for phase 5/7
                 if !self.oam2_full {
                     self.oam2_addr = self.oam2_addr.wrapping_add(1) & 31;
+                    if self.oam2_addr == 0 {
+                        self.oam2_full = true;
+                    }
                 }
             }
             2 => {
@@ -643,6 +650,9 @@ impl Ppu {
                 self.spr_is0[slot] = slot == 0 && self.sprite0_on_cur_line;
                 if !self.oam2_full {
                     self.oam2_addr = self.oam2_addr.wrapping_add(1) & 31;
+                    if self.oam2_addr == 0 {
+                        self.oam2_full = true;
+                    }
                 }
             }
             3 => {
@@ -651,6 +661,9 @@ impl Ppu {
                 self.spr_x[slot] = x;
                 if !self.oam2_full {
                     self.oam2_addr = self.oam2_addr.wrapping_add(1) & 31;
+                    if self.oam2_addr == 0 {
+                        self.oam2_full = true;
+                    }
                 }
             }
             4..=7 => {
@@ -709,8 +722,7 @@ impl Ppu {
         // Advance delayed $2001 rendering-enable pipeline & $2006 v-copy delay
         self.render_mask_eff = self.render_mask_pipe[0];
         self.render_mask_pipe[0] = self.render_mask_pipe[1];
-        self.render_mask_pipe[1] = self.render_mask_pipe[2];
-        self.render_mask_pipe[2] = self.mask & 0x18;
+        self.render_mask_pipe[1] = self.mask & 0x18;
         if self.pending_v_delay > 0 {
             self.pending_v_delay -= 1;
             if self.pending_v_delay == 0 {
