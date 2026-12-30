@@ -228,7 +228,7 @@ impl Default for Noise {
 impl Noise {
     fn clock_timer(&mut self) {
         if self.timer_val == 0 {
-            self.timer_val = self.timer_period;
+            self.timer_val = self.timer_period.saturating_sub(1);
             let bit = if self.mode { (self.shift_reg >> 6) & 1 } else { (self.shift_reg >> 1) & 1 };
             let feedback = (self.shift_reg & 1) ^ bit;
             self.shift_reg = (self.shift_reg >> 1) | (feedback << 14);
@@ -270,6 +270,12 @@ struct Dmc {
     shift_reg: u8,
     bits_remaining: u8,
     silence: bool,
+    #[serde(default)]
+    dma_pending: bool,
+    #[serde(default)]
+    dma_load_delay: u8,
+    #[serde(default)]
+    dma_is_reload: bool,
 }
 
 impl Default for Dmc {
@@ -279,7 +285,7 @@ impl Default for Dmc {
             irq_flag: false,
             loop_flag: false,
             timer_period: DMC_PERIODS[0],
-            timer_val: 0,
+            timer_val: DMC_PERIODS[0] - 1,
             output_level: 0,
             sample_addr: 0xC000,
             sample_len: 1,
@@ -290,6 +296,9 @@ impl Default for Dmc {
             shift_reg: 0,
             bits_remaining: 8,
             silence: true,
+            dma_pending: false,
+            dma_load_delay: 0,
+            dma_is_reload: false,
         }
     }
 }
@@ -300,22 +309,16 @@ impl Dmc {
         self.bytes_remaining = self.sample_len;
     }
 
-    fn clock<F: FnMut(u16) -> u8>(&mut self, mut read_mem: F) {
-        if self.sample_buf_empty && self.bytes_remaining > 0 {
-            self.sample_buf = read_mem(self.cur_addr);
-            self.sample_buf_empty = false;
-            self.cur_addr = if self.cur_addr == 0xFFFF { 0x8000 } else { self.cur_addr + 1 };
-            self.bytes_remaining -= 1;
-            if self.bytes_remaining == 0 {
-                if self.loop_flag {
-                    self.restart();
-                } else if self.irq_enabled {
-                    self.irq_flag = true;
-                }
+    fn clock(&mut self) {
+        if self.dma_load_delay > 0 {
+            self.dma_load_delay -= 1;
+            if self.dma_load_delay == 0 && self.sample_buf_empty && self.bytes_remaining > 0 {
+                self.dma_pending = true;
+                self.dma_is_reload = false;
             }
         }
         if self.timer_val == 0 {
-            self.timer_val = self.timer_period;
+            self.timer_val = self.timer_period.saturating_sub(1);
             if !self.silence {
                 if (self.shift_reg & 1) != 0 {
                     if self.output_level <= 125 {
@@ -337,10 +340,33 @@ impl Dmc {
                     self.silence = false;
                     self.shift_reg = self.sample_buf;
                     self.sample_buf_empty = true;
+                    if self.bytes_remaining > 0 {
+                        self.dma_pending = true;
+                        self.dma_is_reload = true;
+                        self.dma_load_delay = 0;
+                    }
                 }
             }
         } else {
             self.timer_val -= 1;
+        }
+    }
+
+    fn finish_dma(&mut self, byte: u8) {
+        self.dma_pending = false;
+        self.dma_is_reload = false;
+        self.sample_buf = byte;
+        self.sample_buf_empty = false;
+        self.cur_addr = if self.cur_addr == 0xFFFF { 0x8000 } else { self.cur_addr + 1 };
+        if self.bytes_remaining > 0 {
+            self.bytes_remaining -= 1;
+            if self.bytes_remaining == 0 {
+                if self.loop_flag {
+                    self.restart();
+                } else if self.irq_enabled {
+                    self.irq_flag = true;
+                }
+            }
         }
     }
 }
@@ -355,6 +381,12 @@ pub struct Apu {
     frame_mode_5: bool,
     irq_inhibit: bool,
     frame_irq: bool,
+    #[serde(default)]
+    frame_irq_glitch: bool,
+    #[serde(default)]
+    clear_frame_irq_on_get: bool,
+    #[serde(default)]
+    frame_reset_delay: u8,
     cycle: u64,
     frame_cycle: u32,
 
@@ -383,6 +415,9 @@ impl Apu {
             frame_mode_5: false,
             irq_inhibit: false,
             frame_irq: false,
+            frame_irq_glitch: false,
+            clear_frame_irq_on_get: false,
+            frame_reset_delay: 0,
             cycle: 0,
             frame_cycle: 0,
             sample_rate: sample_rate.max(8000.0),
@@ -402,6 +437,21 @@ impl Apu {
         self.frame_irq || self.dmc.irq_flag
     }
 
+    #[inline]
+    pub fn dmc_dma_ready(&self) -> bool {
+        self.dmc.dma_pending
+    }
+
+    #[inline]
+    pub fn dmc_dma_addr(&self) -> u16 {
+        self.dmc.cur_addr
+    }
+
+    #[inline]
+    pub fn dmc_finish_dma(&mut self, byte: u8) {
+        self.dmc.finish_dma(byte);
+    }
+
     pub fn read_status(&mut self) -> u8 {
         let mut s = 0u8;
         if self.p1.length_counter > 0 { s |= 0x01; }
@@ -409,13 +459,14 @@ impl Apu {
         if self.tri.length_counter > 0 { s |= 0x04; }
         if self.noise.length_counter > 0 { s |= 0x08; }
         if self.dmc.bytes_remaining > 0 { s |= 0x10; }
-        if self.frame_irq { s |= 0x40; }
+        if self.frame_irq || self.frame_irq_glitch { s |= 0x40; }
         if self.dmc.irq_flag { s |= 0x80; }
-        self.frame_irq = false;
+        // Real 2A03 clears bit 6 (frame_irq) on the next PUT->GET transition, not immediately!
+        self.clear_frame_irq_on_get = true;
         s
     }
 
-    pub fn write_reg(&mut self, addr: u16, val: u8) {
+    pub fn write_reg(&mut self, addr: u16, val: u8, is_put_cycle: bool) {
         match addr {
             0x4000 => {
                 self.p1.duty = (val >> 6) & 3;
@@ -526,8 +577,14 @@ impl Apu {
                 self.dmc.irq_flag = false;
                 if (val & 0x10) == 0 {
                     self.dmc.bytes_remaining = 0;
+                    self.dmc.dma_load_delay = 0;
                 } else if self.dmc.bytes_remaining == 0 {
                     self.dmc.restart();
+                    if self.dmc.sample_buf_empty && !self.dmc.dma_pending {
+                        // Load DMA starts after 2 cycles (PUT write) or 3 cycles (GET write)
+                        // (+1 because this write cycle's own `tick()` immediately decrements it)
+                        self.dmc.dma_load_delay = if is_put_cycle { 3 } else { 4 };
+                    }
                 }
             }
             0x4017 => {
@@ -536,11 +593,8 @@ impl Apu {
                 if self.irq_inhibit {
                     self.frame_irq = false;
                 }
-                self.frame_cycle = 0;
-                if self.frame_mode_5 {
-                    self.clock_quarter_frame();
-                    self.clock_half_frame();
-                }
+                // Real 2A03 resets frame counter 3 cycles after PUT write, 4 cycles after GET write!
+                self.frame_reset_delay = if is_put_cycle { 3 } else { 4 };
             }
             _ => {}
         }
@@ -563,18 +617,41 @@ impl Apu {
     }
 
     /// Advances the APU by 1 CPU cycle (1.789773 MHz).
-    pub fn tick<F: FnMut(u16) -> u8>(&mut self, read_mem: F) {
+    /// `is_put_cycle` is true on odd CPU cycles (PUT), false on even CPU cycles (GET).
+    pub fn tick(&mut self, is_put_cycle: bool) {
         self.cycle = self.cycle.wrapping_add(1);
-        self.frame_cycle += 1;
 
-        // Triangle & DMC clock every CPU cycle; Pulse & Noise clock every 2 CPU cycles.
+        // Clear frame IRQ on PUT -> GET transition (end of PUT cycle)
+        if is_put_cycle && self.clear_frame_irq_on_get {
+            self.frame_irq = false;
+            self.clear_frame_irq_on_get = false;
+        }
+
+        // Triangle, Noise & DMC clock every CPU cycle; Pulse clocks every 2 CPU cycles.
         self.tri.clock_timer();
-        self.dmc.clock(read_mem);
+        self.noise.clock_timer();
+        self.dmc.clock();
         if (self.cycle & 1) == 0 {
             self.p1.clock_timer();
             self.p2.clock_timer();
-            self.noise.clock_timer();
         }
+
+        // Delayed $4017 frame counter reset (3 cycles on PUT write, 4 cycles on GET write)
+        if self.frame_reset_delay > 0 {
+            self.frame_reset_delay -= 1;
+            if self.frame_reset_delay == 0 {
+                self.frame_cycle = 0;
+                if self.frame_mode_5 {
+                    self.clock_quarter_frame();
+                    self.clock_half_frame();
+                }
+                // Skip incrementing frame_cycle on the exact reset cycle
+                self.mix_sample();
+                return;
+            }
+        }
+
+        self.frame_cycle += 1;
 
         // Frame sequencer (exact NTSC CPU cycle thresholds)
         if !self.frame_mode_5 {
@@ -585,9 +662,20 @@ impl Apu {
                     self.clock_half_frame();
                 }
                 22371 => self.clock_quarter_frame(),
+                29828 => {
+                    // Status bit 6 becomes visible at 29828; actual IRQ line asserts at 29829.
+                    self.frame_irq_glitch = true;
+                }
                 29829 => {
                     self.clock_quarter_frame();
                     self.clock_half_frame();
+                    self.frame_irq_glitch = true;
+                    if !self.irq_inhibit {
+                        self.frame_irq = true;
+                    }
+                }
+                29830 => {
+                    self.frame_irq_glitch = false;
                     if !self.irq_inhibit {
                         self.frame_irq = true;
                     }
@@ -606,11 +694,19 @@ impl Apu {
                 37281 => {
                     self.clock_quarter_frame();
                     self.clock_half_frame();
+                }
+                37282 => {
                     self.frame_cycle = 0;
                 }
                 _ => {}
             }
         }
+
+        self.mix_sample();
+    }
+
+    #[inline]
+    fn mix_sample(&mut self) {
 
         // Authentic nonlinear RP2A03 DAC mixing
         let p_sum = (self.p1.output() + self.p2.output()) as f64;

@@ -89,6 +89,7 @@ impl NesNtscEncoder {
         Self { frame_phase12: 0 }
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.frame_phase12 = 0;
     }

@@ -1,9 +1,13 @@
 //! Cycle-accurate MOS 6502 (Ricoh 2A03, decimal mode disabled) CPU + NES System Bus.
 //!
-//! Supports all 151 official 6502 opcodes plus commonly encountered unofficial opcodes
-//! (`NOP` variants, `LAX`, `SAX`, `DCP`, `ISB`, `SLO`, `RLA`, `SRE`, `RRA`), exact
-//! page-crossing timing, indirect `JMP ($xxFF)` page-wrap quirk, OAM DMA (`$4014`),
-//! standard `$4016/$4017` NES controllers, NMI/IRQ/RESET vectors, and JSON save states.
+//! Executes every bus cycle individually (3 PPU dots + 1 APU cycle per CPU cycle) with:
+//! - All 256 opcodes (all 151 official + all unofficial: NOPs, LAX, SAX, DCP, ISC, SLO, RLA,
+//!   SRE, RRA, ANC, ASR, ARR, ANE, LXA, AXS, SHA, SHS, SHY, SHX, LAE, and hardware JAM/KIL)
+//! - Authentic dummy reads & dummy writes (indexed page-cross, RMW write-back, implied, branch)
+//! - True CPU external data bus open-bus retention (including `$4015` bit-5 & `$4016/$4017`)
+//! - Exact penultimate-cycle interrupt polling (1-instruction CLI/SEI/PLP latency, instant RTI,
+//!   branch polling rules, and NMI hijacking of BRK/IRQ)
+//! - OAM DMA (`$4014`), standard `$4016/$4017` NES controllers, and JSON save states.
 
 use super::apu::Apu;
 use super::cart::{CartBusState, Cartridge};
@@ -70,7 +74,31 @@ pub struct Nes {
     pad2_shift: u8,
     pad_strobe: bool,
     #[serde(default)]
+    pad_strobe_latch: bool,
+    #[serde(default)]
     pub cpu_jammed: bool,
+    #[serde(default)]
+    data_bus: u8,
+    #[serde(default)]
+    internal_data_bus: u8,
+    #[serde(default)]
+    prev_nmi_line: bool,
+    #[serde(default)]
+    nmi_detected: bool,
+    #[serde(default)]
+    nmi_needs_service: bool,
+    #[serde(default)]
+    irq_needs_service: bool,
+    #[serde(default)]
+    in_dma: bool,
+    #[serde(default)]
+    oam_dma_pending: bool,
+    #[serde(default)]
+    oam_dma_page: u8,
+    #[serde(default)]
+    dma_interrupted_sh: bool,
+    #[serde(default)]
+    last_bus_read_addr: u16,
     #[serde(skip)]
     pub ntsc: NesNtscEncoder,
 }
@@ -89,7 +117,19 @@ impl Nes {
             pad1_shift: 0,
             pad2_shift: 0,
             pad_strobe: false,
+            pad_strobe_latch: false,
             cpu_jammed: false,
+            data_bus: 0,
+            internal_data_bus: 0,
+            prev_nmi_line: false,
+            nmi_detected: false,
+            nmi_needs_service: false,
+            irq_needs_service: false,
+            in_dma: false,
+            oam_dma_pending: false,
+            oam_dma_page: 0,
+            dma_interrupted_sh: false,
+            last_bus_read_addr: 0,
             ntsc: NesNtscEncoder::new(),
         };
         nes.reset();
@@ -98,25 +138,33 @@ impl Nes {
 
     pub fn reset(&mut self) {
         self.cpu_jammed = false;
-        self.ppu.reset();
-        self.ntsc.reset();
+        self.cpu.sp = self.cpu.sp.wrapping_sub(3);
+        self.cpu.p |= FLAG_I | FLAG_U;
         let lo = self.read_raw(0xFFFC) as u16;
         let hi = self.read_raw(0xFFFD) as u16;
         self.cpu.pc = lo | (hi << 8);
-        self.cpu.sp = self.cpu.sp.wrapping_sub(3);
-        self.cpu.p |= FLAG_I | FLAG_U;
-        self.cpu.cycles = 7;
+        self.ppu.reset();
+        self.prev_nmi_line = false;
+        self.nmi_detected = false;
+        self.nmi_needs_service = false;
+        self.irq_needs_service = false;
+        self.tick_peripherals(7);
     }
 
-    pub fn load_sram(&mut self, data: &[u8]) {
-        if !data.is_empty() && !self.cart.prg_ram.is_empty() {
-            let n = data.len().min(self.cart.prg_ram.len());
-            self.cart.prg_ram[..n].copy_from_slice(&data[..n]);
+    pub fn load_sram(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() && !self.cart.prg_ram.is_empty() {
+            let n = bytes.len().min(self.cart.prg_ram.len());
+            self.cart.prg_ram[..n].copy_from_slice(&bytes[..n]);
         }
     }
 
     pub fn sram(&self) -> &[u8] {
         &self.cart.prg_ram
+    }
+
+    #[cfg(test)]
+    pub fn ram_byte(&self, addr: u16) -> u8 {
+        self.ram[(addr & 0x07FF) as usize]
     }
 
     pub fn save_state_bytes(&self) -> Result<Vec<u8>, String> {
@@ -159,25 +207,42 @@ impl Nes {
 
     // ---------------------------------------------------------------- Bus & Timing
 
+    #[inline]
+    fn sample_nmi_edge(&mut self) {
+        let line = self.ppu.nmi_output();
+        if line && !self.prev_nmi_line {
+            self.nmi_detected = true;
+        }
+        self.prev_nmi_line = line;
+    }
+
+    #[inline]
+    fn tick_apu_one(&mut self) {
+        let is_put = (self.cpu.cycles & 1) == 1;
+        // Controller OUT0 strobe only latches on GET -> PUT transitions!
+        if !is_put {
+            self.pad_strobe = self.pad_strobe_latch;
+            if self.pad_strobe {
+                self.pad1_shift = self.pad1_state;
+                self.pad2_shift = self.pad2_state;
+            }
+        }
+        self.apu.tick(is_put);
+    }
+
+    #[inline]
+    fn tick_ppu_dot(&mut self) {
+        self.ppu.tick(&mut self.cart);
+        self.sample_nmi_edge();
+    }
+
     fn tick_peripherals(&mut self, cpu_cycles: u32) {
         for _ in 0..cpu_cycles {
             self.cpu.cycles = self.cpu.cycles.wrapping_add(1);
-            // 3 PPU dots per CPU cycle
-            self.ppu.tick(&mut self.cart);
-            self.ppu.tick(&mut self.cart);
-            self.ppu.tick(&mut self.cart);
-            // 1 APU cycle per CPU cycle (DMC reads directly from PRG ROM / WRAM)
-            let cart_ref = &self.cart;
-            let ram_ref = &self.ram;
-            self.apu.tick(|addr| {
-                if addr < 0x2000 {
-                    ram_ref[(addr & 0x07FF) as usize]
-                } else if addr >= 0x6000 {
-                    cart_ref.cpu_read(addr)
-                } else {
-                    0
-                }
-            });
+            self.tick_ppu_dot();
+            self.tick_ppu_dot();
+            self.tick_ppu_dot();
+            self.tick_apu_one();
         }
     }
 
@@ -186,91 +251,245 @@ impl Nes {
         match addr {
             0x0000..=0x1FFF => self.ram[(addr & 0x07FF) as usize],
             0x6000..=0xFFFF => self.cart.cpu_read(addr),
-            _ => 0,
+            _ => self.data_bus,
         }
     }
 
-    fn bus_read(&mut self, addr: u16) -> u8 {
-        match addr {
-            0x0000..=0x1FFF => self.ram[(addr & 0x07FF) as usize],
-            0x2000..=0x3FFF => self.ppu.cpu_read_reg(&mut self.cart, addr),
-            0x4015 => self.apu.read_status(),
+    /// Polls NMI edge detector and IRQ line (called right before the final bus cycle of
+    /// an instruction, matching 6502 phi2 penultimate-cycle interrupt sampling).
+    #[inline]
+    fn poll_interrupts(&mut self) {
+        self.nmi_needs_service = self.nmi_detected;
+        self.irq_needs_service =
+            (self.cpu.p & FLAG_I) == 0 && (self.cart.irq_pending() || self.apu.irq_pending());
+    }
+
+    /// Internal single-cycle bus read (without triggering recursive DMC DMA).
+    fn raw_bus_read(&mut self, addr: u16, is_dmc_fetch: bool) -> u8 {
+        self.cpu.cycles = self.cpu.cycles.wrapping_add(1);
+        // Phi1: 1 PPU dot before CPU phi2 read latch
+        self.tick_ppu_dot();
+
+        let prev_addr = self.last_bus_read_addr;
+        self.last_bus_read_addr = addr;
+
+        let val = match addr {
+            0x0000..=0x1FFF => {
+                let v = self.ram[(addr & 0x07FF) as usize];
+                self.data_bus = v;
+                v
+            }
+            0x2000..=0x3FFF => {
+                let v = self.ppu.cpu_read_reg(&mut self.cart, addr);
+                if self.ppu.suppress_nmi {
+                    self.ppu.suppress_nmi = false;
+                    self.nmi_detected = false;
+                    self.nmi_needs_service = false;
+                }
+                self.sample_nmi_edge();
+                self.data_bus = v;
+                v
+            }
+            0x4015 => {
+                // Internal APU register: bit 5 comes from the CPU's INTERNAL data bus
+                // (unaffected by external DMC DMA!), and reading $4015 does NOT update external `data_bus`.
+                let v = (self.apu.read_status() & 0xDF) | (self.internal_data_bus & 0x20);
+                if !is_dmc_fetch && !self.in_dma {
+                    self.internal_data_bus = v;
+                }
+                v
+            }
             0x4016 => {
-                if self.pad_strobe {
-                    (self.pad1_state & 1) | 0x40
+                let bit = if self.pad_strobe {
+                    self.pad1_state & 1
                 } else {
                     let b = self.pad1_shift & 1;
-                    self.pad1_shift = (self.pad1_shift >> 1) | 0x80;
-                    b | 0x40
-                }
+                    // On real 2A03, consecutive DMA halt/dummy reads at $4016 keep /OE1 low
+                    // and do not re-clock the shift register until another address is accessed.
+                    if !self.in_dma || prev_addr != 0x4016 {
+                        self.pad1_shift = (self.pad1_shift >> 1) | 0x80;
+                    }
+                    b
+                };
+                let v = (bit & 0x01) | (self.data_bus & 0xE0);
+                self.data_bus = v;
+                v
             }
             0x4017 => {
-                if self.pad_strobe {
-                    (self.pad2_state & 1) | 0x40
+                let bit = if self.pad_strobe {
+                    self.pad2_state & 1
                 } else {
                     let b = self.pad2_shift & 1;
-                    self.pad2_shift = (self.pad2_shift >> 1) | 0x80;
-                    b | 0x40
-                }
+                    if !self.in_dma || prev_addr != 0x4017 {
+                        self.pad2_shift = (self.pad2_shift >> 1) | 0x80;
+                    }
+                    b
+                };
+                let v = (bit & 0x01) | (self.data_bus & 0xE0);
+                self.data_bus = v;
+                v
             }
-            0x6000..=0xFFFF => self.cart.cpu_read(addr),
-            _ => 0,
+            0x6000..=0xFFFF => {
+                let mut v = self.cart.cpu_read(addr);
+                // Authentic 2A03 DMC DMA bus conflict when DMC reads $xx15/$xx16/$xx17 while
+                // CPU was halted on $4000-$401F (handled via explicit bus conflict helper when needed).
+                if is_dmc_fetch && (prev_addr & 0xFFE0) == 0x4000 {
+                    let reg = 0x4000 | (addr & 0x001F);
+                    if reg == 0x4015 {
+                        v = (self.apu.read_status() & 0xDF) | (v & 0x20);
+                    } else if reg == 0x4016 {
+                        let b = if self.pad_strobe {
+                            self.pad1_state & 1
+                        } else {
+                            let bit = self.pad1_shift & 1;
+                            self.pad1_shift = (self.pad1_shift >> 1) | 0x80;
+                            bit
+                        };
+                        v &= 0xFE | b;
+                    } else if reg == 0x4017 {
+                        let b = if self.pad_strobe {
+                            self.pad2_state & 1
+                        } else {
+                            let bit = self.pad2_shift & 1;
+                            self.pad2_shift = (self.pad2_shift >> 1) | 0x80;
+                            bit
+                        };
+                        v &= 0xFE | b;
+                    }
+                }
+                self.data_bus = v;
+                v
+            }
+            _ => self.data_bus,
+        };
+
+        if !is_dmc_fetch && !self.in_dma && addr != 0x4015 {
+            self.internal_data_bus = val;
         }
+
+        // Remaining 2 PPU dots + APU cycle
+        self.tick_ppu_dot();
+        self.tick_ppu_dot();
+        self.tick_apu_one();
+        val
     }
 
+    /// Runs pending OAM DMA and/or DMC DMA transfers right before a halted CPU READ at `halted_addr`.
+    /// On real 2A03 hardware, RDY only halts the CPU on READ cycles (never WRITE cycles), so
+    /// e.g. `INC $4014` overwrites the pending OAM page before a single OAM DMA starts on the next read!
+    fn run_pending_dmas(&mut self, halted_addr: u16) {
+        self.in_dma = true;
+        self.dma_interrupted_sh = true;
+
+        if self.oam_dma_pending {
+            self.oam_dma_pending = false;
+            let base = (self.oam_dma_page as u16) << 8;
+            // Halt cycle
+            let _ = self.raw_bus_read(halted_addr, false);
+            // Alignment cycle so 1st DMA read lands on a GET (even) cycle
+            if (self.cpu.cycles & 1) == 0 {
+                if self.apu.dmc_dma_ready() {
+                    let dmc_addr = self.apu.dmc_dma_addr();
+                    let sample = self.raw_bus_read(dmc_addr, true);
+                    self.apu.dmc_finish_dma(sample);
+                    let _ = self.raw_bus_read(halted_addr, false);
+                } else {
+                    let _ = self.raw_bus_read(halted_addr, false);
+                }
+            }
+            for i in 0..256u16 {
+                // If DMC DMA is ready on a GET cycle, steal this GET + 1 PUT alignment cycle
+                if self.apu.dmc_dma_ready() {
+                    let dmc_addr = self.apu.dmc_dma_addr();
+                    let sample = self.raw_bus_read(dmc_addr, true);
+                    self.apu.dmc_finish_dma(sample);
+                    let _ = self.raw_bus_read(base | i, false); // PUT alignment
+                }
+                let byte = self.raw_bus_read(base | i, false); // GET
+                self.bus_write(0x2004, byte);                  // PUT
+            }
+            // If DMC DMA became ready right on the final OAM write, finish it too
+            if self.apu.dmc_dma_ready() {
+                if (self.cpu.cycles & 1) == 0 {
+                    let _ = self.raw_bus_read(halted_addr, false);
+                }
+                let dmc_addr = self.apu.dmc_dma_addr();
+                let sample = self.raw_bus_read(dmc_addr, true);
+                self.apu.dmc_finish_dma(sample);
+            }
+        } else if self.apu.dmc_dma_ready() {
+            // Standalone DMC DMA: halt + dummy + optional alignment + GET read
+            let _ = self.raw_bus_read(halted_addr, false); // halt
+            let _ = self.raw_bus_read(halted_addr, false); // dummy
+            if (self.cpu.cycles & 1) == 0 {
+                let _ = self.raw_bus_read(halted_addr, false); // align to GET
+            }
+            let dmc_addr = self.apu.dmc_dma_addr();
+            let sample = self.raw_bus_read(dmc_addr, true);
+            self.apu.dmc_finish_dma(sample);
+        }
+
+        self.in_dma = false;
+    }
+
+    /// Executes 1 CPU read cycle: handles pending OAM/DMC DMA before the read, advances
+    /// 1 CPU cycle (3 PPU dots + 1 APU cycle), and updates the CPU data bus latches.
+    fn bus_read(&mut self, addr: u16) -> u8 {
+        if !self.in_dma && (self.oam_dma_pending || self.apu.dmc_dma_ready()) {
+            self.run_pending_dmas(addr);
+        }
+        self.raw_bus_read(addr, false)
+    }
+
+    /// Executes 1 CPU write cycle: advances 1 CPU cycle (3 PPU dots + 1 APU cycle),
+    /// drives `val` onto the CPU data bus, and writes to the target device.
     fn bus_write(&mut self, addr: u16, val: u8) {
+        self.cpu.cycles = self.cpu.cycles.wrapping_add(1);
+        let is_put = (self.cpu.cycles & 1) == 1;
+        self.data_bus = val;
+        if !self.in_dma {
+            self.internal_data_bus = val;
+        }
+        self.last_bus_read_addr = addr;
+        // Phi1..phi2: 2 PPU dots before write latches at end of phi2
+        self.tick_ppu_dot();
+        self.tick_ppu_dot();
+
         match addr {
             0x0000..=0x1FFF => {
                 self.ram[(addr & 0x07FF) as usize] = val;
             }
             0x2000..=0x3FFF => {
                 self.ppu.cpu_write_reg(&mut self.cart, addr, val);
+                if self.ppu.suppress_nmi {
+                    self.ppu.suppress_nmi = false;
+                    self.nmi_detected = false;
+                    self.nmi_needs_service = false;
+                }
+                self.sample_nmi_edge();
             }
             0x4014 => {
-                // OAM DMA: copy 256 bytes from page `$val00..$valFF` to PPU OAM (513 or 514 CPU cycles)
-                let base = (val as u16) << 8;
-                let mut page = [0u8; 256];
-                for i in 0..256u16 {
-                    page[i as usize] = self.bus_read(base | i);
-                }
-                for b in page {
-                    let idx = self.ppu.oam_addr as usize;
-                    self.ppu.oam[idx] = b;
-                    self.ppu.oam_addr = self.ppu.oam_addr.wrapping_add(1);
-                }
-                let dma_cycles = 513 + (self.cpu.cycles & 1) as u32;
-                self.tick_peripherals(dma_cycles);
+                self.oam_dma_pending = true;
+                self.oam_dma_page = val;
             }
             0x4016 => {
-                let strobe = (val & 1) != 0;
-                if self.pad_strobe && !strobe {
-                    self.pad1_shift = self.pad1_state;
-                    self.pad2_shift = self.pad2_state;
-                }
-                self.pad_strobe = strobe;
-                if strobe {
-                    self.pad1_shift = self.pad1_state;
-                    self.pad2_shift = self.pad2_state;
-                }
+                self.pad_strobe_latch = (val & 1) != 0;
             }
             0x4000..=0x4013 | 0x4015 | 0x4017 => {
-                self.apu.write_reg(addr, val);
+                self.apu.write_reg(addr, val, is_put);
             }
             0x6000..=0xFFFF => {
                 self.cart.cpu_write(addr, val, self.cpu.cycles);
             }
             _ => {}
         }
+
+        // Final PPU dot + APU cycle
+        self.tick_ppu_dot();
+        self.tick_apu_one();
     }
 
     // ---------------------------------------------------------------- 6502 Helpers
-
-    #[inline]
-    fn read_u16(&mut self, addr: u16) -> u16 {
-        let lo = self.bus_read(addr) as u16;
-        let hi = self.bus_read(addr.wrapping_add(1)) as u16;
-        lo | (hi << 8)
-    }
 
     #[inline]
     fn fetch_u8(&mut self) -> u8 {
@@ -280,10 +499,8 @@ impl Nes {
     }
 
     #[inline]
-    fn fetch_u16(&mut self) -> u16 {
-        let lo = self.fetch_u8() as u16;
-        let hi = self.fetch_u8() as u16;
-        lo | (hi << 8)
+    fn dummy_read_pc(&mut self) {
+        let _ = self.bus_read(self.cpu.pc);
     }
 
     #[inline]
@@ -297,19 +514,6 @@ impl Nes {
     fn pop(&mut self) -> u8 {
         self.cpu.sp = self.cpu.sp.wrapping_add(1);
         self.bus_read(0x0100 | self.cpu.sp as u16)
-    }
-
-    #[inline]
-    fn push_u16(&mut self, v: u16) {
-        self.push((v >> 8) as u8);
-        self.push((v & 0xFF) as u8);
-    }
-
-    #[inline]
-    fn pop_u16(&mut self) -> u16 {
-        let lo = self.pop() as u16;
-        let hi = self.pop() as u16;
-        lo | (hi << 8)
     }
 
     #[inline]
@@ -327,34 +531,158 @@ impl Nes {
         self.set_flag(FLAG_N, (v & 0x80) != 0);
     }
 
-    // Addressing modes returning `(addr, page_crossed)`
-    fn addr_zp(&mut self) -> u16 { self.fetch_u8() as u16 }
-    fn addr_zpx(&mut self) -> u16 { self.fetch_u8().wrapping_add(self.cpu.x) as u16 }
-    fn addr_zpy(&mut self) -> u16 { self.fetch_u8().wrapping_add(self.cpu.y) as u16 }
-    fn addr_abs(&mut self) -> u16 { self.fetch_u16() }
-    fn addr_abx(&mut self) -> (u16, bool) {
-        let base = self.fetch_u16();
-        let addr = base.wrapping_add(self.cpu.x as u16);
-        (addr, (base & 0xFF00) != (addr & 0xFF00))
+    // Cycle-accurate addressing helpers (every helper performs all address-setup cycles
+    // EXCEPT the final read/write cycle so the caller can call `poll_interrupts()` right before it!)
+
+    #[inline]
+    fn addr_zp(&mut self) -> u16 {
+        self.fetch_u8() as u16
     }
-    fn addr_aby(&mut self) -> (u16, bool) {
-        let base = self.fetch_u16();
-        let addr = base.wrapping_add(self.cpu.y as u16);
-        (addr, (base & 0xFF00) != (addr & 0xFF00))
+
+    #[inline]
+    fn addr_zpx(&mut self) -> u16 {
+        let base = self.fetch_u8();
+        let _ = self.bus_read(base as u16); // dummy read of unindexed ZP
+        base.wrapping_add(self.cpu.x) as u16
     }
+
+    #[inline]
+    fn addr_zpy(&mut self) -> u16 {
+        let base = self.fetch_u8();
+        let _ = self.bus_read(base as u16); // dummy read of unindexed ZP
+        base.wrapping_add(self.cpu.y) as u16
+    }
+
+    #[inline]
+    fn addr_abs(&mut self) -> u16 {
+        let lo = self.fetch_u8() as u16;
+        let hi = self.fetch_u8() as u16;
+        lo | (hi << 8)
+    }
+
+    /// `abs,X` for READ instructions: dummy-reads unwrapped address ONLY on page cross.
+    #[inline]
+    fn addr_abx_read(&mut self) -> u16 {
+        let lo = self.fetch_u8();
+        let hi = self.fetch_u8();
+        let sum_lo = lo.wrapping_add(self.cpu.x);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.x as u16);
+        if unwrapped != addr {
+            let _ = self.bus_read(unwrapped);
+        }
+        addr
+    }
+
+    /// `abs,Y` for READ instructions: dummy-reads unwrapped address ONLY on page cross.
+    #[inline]
+    fn addr_aby_read(&mut self) -> u16 {
+        let lo = self.fetch_u8();
+        let hi = self.fetch_u8();
+        let sum_lo = lo.wrapping_add(self.cpu.y);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.y as u16);
+        if unwrapped != addr {
+            let _ = self.bus_read(unwrapped);
+        }
+        addr
+    }
+
+    /// `abs,X` for WRITE/RMW instructions: ALWAYS dummy-reads unwrapped address.
+    /// Returns `(addr, hi_byte, page_crossed)`.
+    #[inline]
+    fn addr_abx_write(&mut self) -> (u16, u8, bool) {
+        let lo = self.fetch_u8();
+        let hi = self.fetch_u8();
+        let sum_lo = lo.wrapping_add(self.cpu.x);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.x as u16);
+        let _ = self.bus_read(unwrapped);
+        (addr, hi, unwrapped != addr)
+    }
+
+    /// `abs,Y` for WRITE/RMW instructions: ALWAYS dummy-reads unwrapped address.
+    /// Returns `(addr, hi_byte, page_crossed)`.
+    #[inline]
+    fn addr_aby_write(&mut self) -> (u16, u8, bool) {
+        let lo = self.fetch_u8();
+        let hi = self.fetch_u8();
+        let sum_lo = lo.wrapping_add(self.cpu.y);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.y as u16);
+        let _ = self.bus_read(unwrapped);
+        (addr, hi, unwrapped != addr)
+    }
+
+    #[inline]
     fn addr_izx(&mut self) -> u16 {
-        let ptr = self.fetch_u8().wrapping_add(self.cpu.x);
+        let base = self.fetch_u8();
+        let _ = self.bus_read(base as u16); // dummy read
+        let ptr = base.wrapping_add(self.cpu.x);
         let lo = self.bus_read(ptr as u16) as u16;
         let hi = self.bus_read(ptr.wrapping_add(1) as u16) as u16;
         lo | (hi << 8)
     }
-    fn addr_izy(&mut self) -> (u16, bool) {
+
+    /// `(zp),Y` for READ instructions: dummy-reads unwrapped address ONLY on page cross.
+    #[inline]
+    fn addr_izy_read(&mut self) -> u16 {
         let ptr = self.fetch_u8();
-        let lo = self.bus_read(ptr as u16) as u16;
-        let hi = self.bus_read(ptr.wrapping_add(1) as u16) as u16;
-        let base = lo | (hi << 8);
-        let addr = base.wrapping_add(self.cpu.y as u16);
-        (addr, (base & 0xFF00) != (addr & 0xFF00))
+        let lo = self.bus_read(ptr as u16);
+        let hi = self.bus_read(ptr.wrapping_add(1) as u16);
+        let sum_lo = lo.wrapping_add(self.cpu.y);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.y as u16);
+        if unwrapped != addr {
+            let _ = self.bus_read(unwrapped);
+        }
+        addr
+    }
+
+    /// `(zp),Y` for WRITE/RMW instructions: ALWAYS dummy-reads unwrapped address.
+    /// Returns `(addr, hi_byte, page_crossed)`.
+    #[inline]
+    fn addr_izy_write(&mut self) -> (u16, u8, bool) {
+        let ptr = self.fetch_u8();
+        let lo = self.bus_read(ptr as u16);
+        let hi = self.bus_read(ptr.wrapping_add(1) as u16);
+        let sum_lo = lo.wrapping_add(self.cpu.y);
+        let unwrapped = ((hi as u16) << 8) | (sum_lo as u16);
+        let addr = (((hi as u16) << 8) | (lo as u16)).wrapping_add(self.cpu.y as u16);
+        let _ = self.bus_read(unwrapped);
+        (addr, hi, unwrapped != addr)
+    }
+
+    #[inline]
+    fn final_read(&mut self, addr: u16) -> u8 {
+        self.poll_interrupts();
+        self.bus_read(addr)
+    }
+
+    #[inline]
+    fn final_write(&mut self, addr: u16, val: u8) {
+        self.poll_interrupts();
+        self.bus_write(addr, val);
+    }
+
+    #[inline]
+    fn final_fetch_u8(&mut self) -> u8 {
+        self.poll_interrupts();
+        self.fetch_u8()
+    }
+
+    #[inline]
+    fn final_dummy_pc(&mut self) {
+        self.poll_interrupts();
+        self.dummy_read_pc();
+    }
+
+    #[inline]
+    fn rmw_op<F: FnOnce(&mut Self, u8) -> u8>(&mut self, addr: u16, op: F) {
+        let val = self.bus_read(addr);
+        self.bus_write(addr, val); // Authentic 6502 RMW dummy write of unmodified value!
+        let new_val = op(self, val);
+        self.final_write(addr, new_val);
     }
 
     fn adc(&mut self, v: u8) {
@@ -374,304 +702,403 @@ impl Nes {
         self.set_zn(res);
     }
 
-    fn branch(&mut self, cond: bool) -> u32 {
-        let off = self.fetch_u8() as i8;
+    fn branch(&mut self, cond: bool) {
+        // C2: poll interrupts before fetching relative offset
+        let off = self.final_fetch_u8() as i8;
         if cond {
             let old = self.cpu.pc;
-            let new = old.wrapping_add(off as i16 as u16);
-            self.cpu.pc = new;
-            if (old & 0xFF00) != (new & 0xFF00) { 4 } else { 3 }
-        } else {
-            2
+            let new_pc = old.wrapping_add(off as i16 as u16);
+            // C3: dummy read at old PC (does NOT re-poll interrupts!)
+            let _ = self.bus_read(old);
+            if (old & 0xFF00) != (new_pc & 0xFF00) {
+                // C4 (page cross): re-poll interrupts, dummy read at unwrapped PC
+                let unwrapped = (old & 0xFF00) | (new_pc & 0x00FF);
+                let _ = self.final_read(unwrapped);
+            }
+            self.cpu.pc = new_pc;
         }
     }
 
-    fn handle_interrupt(&mut self, vector: u16, set_b: bool) {
-        self.push_u16(self.cpu.pc);
-        let mut flags = (self.cpu.p | FLAG_U) & !FLAG_B;
-        if set_b {
-            flags |= FLAG_B;
-        }
-        self.push(flags);
+    /// 7-cycle hardware interrupt (NMI or IRQ) with authentic NMI hijacking of IRQ.
+    fn service_hardware_interrupt(&mut self, is_nmi: bool) {
+        self.dummy_read_pc(); // C1
+        self.dummy_read_pc(); // C2
+        let pc = self.cpu.pc;
+        self.push((pc >> 8) as u8); // C3
+        self.push((pc & 0xFF) as u8); // C4
+        // C5: vector selection happens right before pushing P (NMI can hijack IRQ!)
+        let vector = if is_nmi || self.nmi_detected {
+            self.nmi_detected = false;
+            0xFFFAu16
+        } else {
+            0xFFFEu16
+        };
+        let flags = (self.cpu.p | FLAG_U) & !FLAG_B;
+        self.push(flags); // C5
         self.cpu.p |= FLAG_I;
-        self.cpu.pc = self.read_u16(vector);
-        self.tick_peripherals(7);
+        let lo = self.bus_read(vector) as u16; // C6
+        let hi = self.bus_read(vector + 1) as u16; // C7
+        self.cpu.pc = lo | (hi << 8);
+        self.nmi_needs_service = false;
+        self.irq_needs_service = false;
     }
 
     pub fn step_instruction(&mut self) {
         if self.cpu_jammed {
-            // Halted 6502 (KIL/JAM opcode from pulled/crashed cart): PPU keeps scanning frozen VRAM.
             self.tick_peripherals(2);
             return;
         }
-        // Check NMI first, then IRQ (if I flag is clear)
-        if self.ppu.nmi_pending {
-            self.ppu.nmi_pending = false;
-            self.handle_interrupt(0xFFFA, false);
+
+        // Service interrupt polled at the end of the previous instruction
+        if self.nmi_needs_service {
+            self.nmi_needs_service = false;
+            self.irq_needs_service = false;
+            self.service_hardware_interrupt(true);
             return;
         }
-        if (self.cpu.p & FLAG_I) == 0 && (self.cart.irq_pending() || self.apu.irq_pending()) {
-            self.handle_interrupt(0xFFFE, false);
+        if self.irq_needs_service {
+            self.irq_needs_service = false;
+            self.service_hardware_interrupt(false);
             return;
         }
 
-        let op = self.fetch_u8();
-        let cycles: u32 = match op {
-            // --- Loads & Stores ---
-            0xA9 => { let v = self.fetch_u8(); self.cpu.a = v; self.set_zn(v); 2 }
-            0xA5 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 3 }
-            0xB5 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 4 }
-            0xAD => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 4 }
-            0xBD => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 4 + pg as u32 }
-            0xB9 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 4 + pg as u32 }
-            0xA1 => { let a = self.addr_izx(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 6 }
-            0xB1 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.cpu.a = v; self.set_zn(v); 5 + pg as u32 }
+        let op = self.fetch_u8(); // C1
+        match op {
+            // --- Loads ---
+            0xA9 => { let v = self.final_fetch_u8(); self.cpu.a = v; self.set_zn(v); }
+            0xA5 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xB5 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xAD => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xBD => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xB9 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xA1 => { let a = self.addr_izx(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
+            0xB1 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.cpu.a = v; self.set_zn(v); }
 
-            0xA2 => { let v = self.fetch_u8(); self.cpu.x = v; self.set_zn(v); 2 }
-            0xA6 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.x = v; self.set_zn(v); 3 }
-            0xB6 => { let a = self.addr_zpy(); let v = self.bus_read(a); self.cpu.x = v; self.set_zn(v); 4 }
-            0xAE => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.x = v; self.set_zn(v); 4 }
-            0xBE => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cpu.x = v; self.set_zn(v); 4 + pg as u32 }
+            0xA2 => { let v = self.final_fetch_u8(); self.cpu.x = v; self.set_zn(v); }
+            0xA6 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.x = v; self.set_zn(v); }
+            0xB6 => { let a = self.addr_zpy(); let v = self.final_read(a); self.cpu.x = v; self.set_zn(v); }
+            0xAE => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.x = v; self.set_zn(v); }
+            0xBE => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cpu.x = v; self.set_zn(v); }
 
-            0xA0 => { let v = self.fetch_u8(); self.cpu.y = v; self.set_zn(v); 2 }
-            0xA4 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.y = v; self.set_zn(v); 3 }
-            0xB4 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cpu.y = v; self.set_zn(v); 4 }
-            0xAC => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.y = v; self.set_zn(v); 4 }
-            0xBC => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cpu.y = v; self.set_zn(v); 4 + pg as u32 }
+            0xA0 => { let v = self.final_fetch_u8(); self.cpu.y = v; self.set_zn(v); }
+            0xA4 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.y = v; self.set_zn(v); }
+            0xB4 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cpu.y = v; self.set_zn(v); }
+            0xAC => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.y = v; self.set_zn(v); }
+            0xBC => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cpu.y = v; self.set_zn(v); }
 
-            0x85 => { let a = self.addr_zp(); self.bus_write(a, self.cpu.a); 3 }
-            0x95 => { let a = self.addr_zpx(); self.bus_write(a, self.cpu.a); 4 }
-            0x8D => { let a = self.addr_abs(); self.bus_write(a, self.cpu.a); 4 }
-            0x9D => { let (a, _) = self.addr_abx(); self.bus_write(a, self.cpu.a); 5 }
-            0x99 => { let (a, _) = self.addr_aby(); self.bus_write(a, self.cpu.a); 5 }
-            0x81 => { let a = self.addr_izx(); self.bus_write(a, self.cpu.a); 6 }
-            0x91 => { let (a, _) = self.addr_izy(); self.bus_write(a, self.cpu.a); 6 }
+            // --- Stores ---
+            0x85 => { let a = self.addr_zp(); self.final_write(a, self.cpu.a); }
+            0x95 => { let a = self.addr_zpx(); self.final_write(a, self.cpu.a); }
+            0x8D => { let a = self.addr_abs(); self.final_write(a, self.cpu.a); }
+            0x9D => { let (a, _, _) = self.addr_abx_write(); self.final_write(a, self.cpu.a); }
+            0x99 => { let (a, _, _) = self.addr_aby_write(); self.final_write(a, self.cpu.a); }
+            0x81 => { let a = self.addr_izx(); self.final_write(a, self.cpu.a); }
+            0x91 => { let (a, _, _) = self.addr_izy_write(); self.final_write(a, self.cpu.a); }
 
-            0x86 => { let a = self.addr_zp(); self.bus_write(a, self.cpu.x); 3 }
-            0x96 => { let a = self.addr_zpy(); self.bus_write(a, self.cpu.x); 4 }
-            0x8E => { let a = self.addr_abs(); self.bus_write(a, self.cpu.x); 4 }
+            0x86 => { let a = self.addr_zp(); self.final_write(a, self.cpu.x); }
+            0x96 => { let a = self.addr_zpy(); self.final_write(a, self.cpu.x); }
+            0x8E => { let a = self.addr_abs(); self.final_write(a, self.cpu.x); }
 
-            0x84 => { let a = self.addr_zp(); self.bus_write(a, self.cpu.y); 3 }
-            0x94 => { let a = self.addr_zpx(); self.bus_write(a, self.cpu.y); 4 }
-            0x8C => { let a = self.addr_abs(); self.bus_write(a, self.cpu.y); 4 }
+            0x84 => { let a = self.addr_zp(); self.final_write(a, self.cpu.y); }
+            0x94 => { let a = self.addr_zpx(); self.final_write(a, self.cpu.y); }
+            0x8C => { let a = self.addr_abs(); self.final_write(a, self.cpu.y); }
 
             // --- Transfers & Stack ---
-            0xAA => { self.cpu.x = self.cpu.a; self.set_zn(self.cpu.x); 2 }
-            0xA8 => { self.cpu.y = self.cpu.a; self.set_zn(self.cpu.y); 2 }
-            0x8A => { self.cpu.a = self.cpu.x; self.set_zn(self.cpu.a); 2 }
-            0x98 => { self.cpu.a = self.cpu.y; self.set_zn(self.cpu.a); 2 }
-            0xBA => { self.cpu.x = self.cpu.sp; self.set_zn(self.cpu.x); 2 }
-            0x9A => { self.cpu.sp = self.cpu.x; 2 }
-            0x48 => { self.push(self.cpu.a); 3 }
-            0x08 => { self.push(self.cpu.p | FLAG_B | FLAG_U); 3 }
-            0x68 => { let v = self.pop(); self.cpu.a = v; self.set_zn(v); 4 }
-            0x28 => { self.cpu.p = (self.pop() & !FLAG_B) | FLAG_U; 4 }
+            0xAA => { self.final_dummy_pc(); self.cpu.x = self.cpu.a; self.set_zn(self.cpu.x); }
+            0xA8 => { self.final_dummy_pc(); self.cpu.y = self.cpu.a; self.set_zn(self.cpu.y); }
+            0x8A => { self.final_dummy_pc(); self.cpu.a = self.cpu.x; self.set_zn(self.cpu.a); }
+            0x98 => { self.final_dummy_pc(); self.cpu.a = self.cpu.y; self.set_zn(self.cpu.a); }
+            0xBA => { self.final_dummy_pc(); self.cpu.x = self.cpu.sp; self.set_zn(self.cpu.x); }
+            0x9A => { self.final_dummy_pc(); self.cpu.sp = self.cpu.x; }
+            0x48 => {
+                self.dummy_read_pc();
+                self.poll_interrupts();
+                self.push(self.cpu.a);
+            }
+            0x08 => {
+                self.dummy_read_pc();
+                self.poll_interrupts();
+                self.push(self.cpu.p | FLAG_B | FLAG_U);
+            }
+            0x68 => {
+                self.dummy_read_pc();
+                let _ = self.bus_read(0x0100 | self.cpu.sp as u16);
+                self.poll_interrupts();
+                let v = self.pop();
+                self.cpu.a = v;
+                self.set_zn(v);
+            }
+            0x28 => {
+                self.dummy_read_pc();
+                let _ = self.bus_read(0x0100 | self.cpu.sp as u16);
+                // PLP polls interrupts BEFORE modifying I flag (1-instruction latency!)
+                self.poll_interrupts();
+                let v = self.pop();
+                self.cpu.p = (v & !FLAG_B) | FLAG_U;
+            }
 
             // --- Logic ---
-            0x29 => { let v = self.fetch_u8(); self.cpu.a &= v; self.set_zn(self.cpu.a); 2 }
-            0x25 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 3 }
-            0x35 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 4 }
-            0x2D => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 4 }
-            0x3D => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x39 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x21 => { let a = self.addr_izx(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 6 }
-            0x31 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); 5 + pg as u32 }
+            0x29 => { let v = self.final_fetch_u8(); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x25 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x35 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x2D => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x3D => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x39 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x21 => { let a = self.addr_izx(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
+            0x31 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.cpu.a &= v; self.set_zn(self.cpu.a); }
 
-            0x09 => { let v = self.fetch_u8(); self.cpu.a |= v; self.set_zn(self.cpu.a); 2 }
-            0x05 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 3 }
-            0x15 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 4 }
-            0x0D => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 4 }
-            0x1D => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x19 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x01 => { let a = self.addr_izx(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 6 }
-            0x11 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); 5 + pg as u32 }
+            0x09 => { let v = self.final_fetch_u8(); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x05 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x15 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x0D => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x1D => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x19 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x01 => { let a = self.addr_izx(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
+            0x11 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.cpu.a |= v; self.set_zn(self.cpu.a); }
 
-            0x49 => { let v = self.fetch_u8(); self.cpu.a ^= v; self.set_zn(self.cpu.a); 2 }
-            0x45 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 3 }
-            0x55 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 4 }
-            0x4D => { let a = self.addr_abs(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 4 }
-            0x5D => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x59 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 4 + pg as u32 }
-            0x41 => { let a = self.addr_izx(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 6 }
-            0x51 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); 5 + pg as u32 }
+            0x49 => { let v = self.final_fetch_u8(); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x45 => { let a = self.addr_zp(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x55 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x4D => { let a = self.addr_abs(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x5D => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x59 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x41 => { let a = self.addr_izx(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
+            0x51 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.cpu.a ^= v; self.set_zn(self.cpu.a); }
 
             0x24 => {
                 let a = self.addr_zp();
-                let v = self.bus_read(a);
+                let v = self.final_read(a);
                 self.set_flag(FLAG_Z, (self.cpu.a & v) == 0);
                 self.set_flag(FLAG_V, (v & 0x40) != 0);
                 self.set_flag(FLAG_N, (v & 0x80) != 0);
-                3
             }
             0x2C => {
                 let a = self.addr_abs();
-                let v = self.bus_read(a);
+                let v = self.final_read(a);
                 self.set_flag(FLAG_Z, (self.cpu.a & v) == 0);
                 self.set_flag(FLAG_V, (v & 0x40) != 0);
                 self.set_flag(FLAG_N, (v & 0x80) != 0);
-                4
             }
 
             // --- Arithmetic & Compares ---
-            0x69 => { let v = self.fetch_u8(); self.adc(v); 2 }
-            0x65 => { let a = self.addr_zp(); let v = self.bus_read(a); self.adc(v); 3 }
-            0x75 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.adc(v); 4 }
-            0x6D => { let a = self.addr_abs(); let v = self.bus_read(a); self.adc(v); 4 }
-            0x7D => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.adc(v); 4 + pg as u32 }
-            0x79 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.adc(v); 4 + pg as u32 }
-            0x61 => { let a = self.addr_izx(); let v = self.bus_read(a); self.adc(v); 6 }
-            0x71 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.adc(v); 5 + pg as u32 }
+            0x69 => { let v = self.final_fetch_u8(); self.adc(v); }
+            0x65 => { let a = self.addr_zp(); let v = self.final_read(a); self.adc(v); }
+            0x75 => { let a = self.addr_zpx(); let v = self.final_read(a); self.adc(v); }
+            0x6D => { let a = self.addr_abs(); let v = self.final_read(a); self.adc(v); }
+            0x7D => { let a = self.addr_abx_read(); let v = self.final_read(a); self.adc(v); }
+            0x79 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.adc(v); }
+            0x61 => { let a = self.addr_izx(); let v = self.final_read(a); self.adc(v); }
+            0x71 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.adc(v); }
 
-            0xE9 | 0xEB => { let v = self.fetch_u8(); self.adc(!v); 2 }
-            0xE5 => { let a = self.addr_zp(); let v = self.bus_read(a); self.adc(!v); 3 }
-            0xF5 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.adc(!v); 4 }
-            0xED => { let a = self.addr_abs(); let v = self.bus_read(a); self.adc(!v); 4 }
-            0xFD => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.adc(!v); 4 + pg as u32 }
-            0xF9 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.adc(!v); 4 + pg as u32 }
-            0xE1 => { let a = self.addr_izx(); let v = self.bus_read(a); self.adc(!v); 6 }
-            0xF1 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.adc(!v); 5 + pg as u32 }
+            0xE9 | 0xEB => { let v = self.final_fetch_u8(); self.adc(!v); }
+            0xE5 => { let a = self.addr_zp(); let v = self.final_read(a); self.adc(!v); }
+            0xF5 => { let a = self.addr_zpx(); let v = self.final_read(a); self.adc(!v); }
+            0xED => { let a = self.addr_abs(); let v = self.final_read(a); self.adc(!v); }
+            0xFD => { let a = self.addr_abx_read(); let v = self.final_read(a); self.adc(!v); }
+            0xF9 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.adc(!v); }
+            0xE1 => { let a = self.addr_izx(); let v = self.final_read(a); self.adc(!v); }
+            0xF1 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.adc(!v); }
 
-            0xC9 => { let v = self.fetch_u8(); self.cmp(self.cpu.a, v); 2 }
-            0xC5 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 3 }
-            0xD5 => { let a = self.addr_zpx(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 4 }
-            0xCD => { let a = self.addr_abs(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 4 }
-            0xDD => { let (a, pg) = self.addr_abx(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 4 + pg as u32 }
-            0xD9 => { let (a, pg) = self.addr_aby(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 4 + pg as u32 }
-            0xC1 => { let a = self.addr_izx(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 6 }
-            0xD1 => { let (a, pg) = self.addr_izy(); let v = self.bus_read(a); self.cmp(self.cpu.a, v); 5 + pg as u32 }
+            0xC9 => { let v = self.final_fetch_u8(); self.cmp(self.cpu.a, v); }
+            0xC5 => { let a = self.addr_zp(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xD5 => { let a = self.addr_zpx(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xCD => { let a = self.addr_abs(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xDD => { let a = self.addr_abx_read(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xD9 => { let a = self.addr_aby_read(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xC1 => { let a = self.addr_izx(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
+            0xD1 => { let a = self.addr_izy_read(); let v = self.final_read(a); self.cmp(self.cpu.a, v); }
 
-            0xE0 => { let v = self.fetch_u8(); self.cmp(self.cpu.x, v); 2 }
-            0xE4 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cmp(self.cpu.x, v); 3 }
-            0xEC => { let a = self.addr_abs(); let v = self.bus_read(a); self.cmp(self.cpu.x, v); 4 }
+            0xE0 => { let v = self.final_fetch_u8(); self.cmp(self.cpu.x, v); }
+            0xE4 => { let a = self.addr_zp(); let v = self.final_read(a); self.cmp(self.cpu.x, v); }
+            0xEC => { let a = self.addr_abs(); let v = self.final_read(a); self.cmp(self.cpu.x, v); }
 
-            0xC0 => { let v = self.fetch_u8(); self.cmp(self.cpu.y, v); 2 }
-            0xC4 => { let a = self.addr_zp(); let v = self.bus_read(a); self.cmp(self.cpu.y, v); 3 }
-            0xCC => { let a = self.addr_abs(); let v = self.bus_read(a); self.cmp(self.cpu.y, v); 4 }
+            0xC0 => { let v = self.final_fetch_u8(); self.cmp(self.cpu.y, v); }
+            0xC4 => { let a = self.addr_zp(); let v = self.final_read(a); self.cmp(self.cpu.y, v); }
+            0xCC => { let a = self.addr_abs(); let v = self.final_read(a); self.cmp(self.cpu.y, v); }
 
-            // --- Inc / Dec ---
-            0xE6 => { let a = self.addr_zp(); let v = self.bus_read(a).wrapping_add(1); self.bus_write(a, v); self.set_zn(v); 5 }
-            0xF6 => { let a = self.addr_zpx(); let v = self.bus_read(a).wrapping_add(1); self.bus_write(a, v); self.set_zn(v); 6 }
-            0xEE => { let a = self.addr_abs(); let v = self.bus_read(a).wrapping_add(1); self.bus_write(a, v); self.set_zn(v); 6 }
-            0xFE => { let (a, _) = self.addr_abx(); let v = self.bus_read(a).wrapping_add(1); self.bus_write(a, v); self.set_zn(v); 7 }
-
-            0xC6 => { let a = self.addr_zp(); let v = self.bus_read(a).wrapping_sub(1); self.bus_write(a, v); self.set_zn(v); 5 }
-            0xD6 => { let a = self.addr_zpx(); let v = self.bus_read(a).wrapping_sub(1); self.bus_write(a, v); self.set_zn(v); 6 }
-            0xCE => { let a = self.addr_abs(); let v = self.bus_read(a).wrapping_sub(1); self.bus_write(a, v); self.set_zn(v); 6 }
-            0xDE => { let (a, _) = self.addr_abx(); let v = self.bus_read(a).wrapping_sub(1); self.bus_write(a, v); self.set_zn(v); 7 }
-
-            0xE8 => { self.cpu.x = self.cpu.x.wrapping_add(1); self.set_zn(self.cpu.x); 2 }
-            0xC8 => { self.cpu.y = self.cpu.y.wrapping_add(1); self.set_zn(self.cpu.y); 2 }
-            0xCA => { self.cpu.x = self.cpu.x.wrapping_sub(1); self.set_zn(self.cpu.x); 2 }
-            0x88 => { self.cpu.y = self.cpu.y.wrapping_sub(1); self.set_zn(self.cpu.y); 2 }
-
-            // --- Shifts & Rotates ---
-            0x0A => { let v = self.cpu.a; self.set_flag(FLAG_C, (v & 0x80) != 0); self.cpu.a = v << 1; self.set_zn(self.cpu.a); 2 }
-            0x06 | 0x16 | 0x0E | 0x1E => {
-                let (a, c) = match op {
-                    0x06 => (self.addr_zp(), 5),
-                    0x16 => (self.addr_zpx(), 6),
-                    0x0E => (self.addr_abs(), 6),
-                    _ => (self.addr_abx().0, 7),
+            // --- Inc / Dec (RMW with authentic dummy write) ---
+            0xE6 | 0xF6 | 0xEE | 0xFE => {
+                let a = match op {
+                    0xE6 => self.addr_zp(),
+                    0xF6 => self.addr_zpx(),
+                    0xEE => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
                 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                let r = v << 1;
-                self.bus_write(a, r);
-                self.set_zn(r);
-                c
+                self.rmw_op(a, |s, v| { let r = v.wrapping_add(1); s.set_zn(r); r });
+            }
+            0xC6 | 0xD6 | 0xCE | 0xDE => {
+                let a = match op {
+                    0xC6 => self.addr_zp(),
+                    0xD6 => self.addr_zpx(),
+                    0xCE => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
+                };
+                self.rmw_op(a, |s, v| { let r = v.wrapping_sub(1); s.set_zn(r); r });
             }
 
-            0x4A => { let v = self.cpu.a; self.set_flag(FLAG_C, (v & 1) != 0); self.cpu.a = v >> 1; self.set_zn(self.cpu.a); 2 }
-            0x46 | 0x56 | 0x4E | 0x5E => {
-                let (a, c) = match op {
-                    0x46 => (self.addr_zp(), 5),
-                    0x56 => (self.addr_zpx(), 6),
-                    0x4E => (self.addr_abs(), 6),
-                    _ => (self.addr_abx().0, 7),
+            0xE8 => { self.final_dummy_pc(); self.cpu.x = self.cpu.x.wrapping_add(1); self.set_zn(self.cpu.x); }
+            0xC8 => { self.final_dummy_pc(); self.cpu.y = self.cpu.y.wrapping_add(1); self.set_zn(self.cpu.y); }
+            0xCA => { self.final_dummy_pc(); self.cpu.x = self.cpu.x.wrapping_sub(1); self.set_zn(self.cpu.x); }
+            0x88 => { self.final_dummy_pc(); self.cpu.y = self.cpu.y.wrapping_sub(1); self.set_zn(self.cpu.y); }
+
+            // --- Shifts & Rotates ---
+            0x0A => {
+                self.final_dummy_pc();
+                let v = self.cpu.a;
+                self.set_flag(FLAG_C, (v & 0x80) != 0);
+                self.cpu.a = v << 1;
+                self.set_zn(self.cpu.a);
+            }
+            0x06 | 0x16 | 0x0E | 0x1E => {
+                let a = match op {
+                    0x06 => self.addr_zp(),
+                    0x16 => self.addr_zpx(),
+                    0x0E => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
                 };
-                let v = self.bus_read(a);
+                self.rmw_op(a, |s, v| {
+                    s.set_flag(FLAG_C, (v & 0x80) != 0);
+                    let r = v << 1;
+                    s.set_zn(r);
+                    r
+                });
+            }
+
+            0x4A => {
+                self.final_dummy_pc();
+                let v = self.cpu.a;
                 self.set_flag(FLAG_C, (v & 1) != 0);
-                let r = v >> 1;
-                self.bus_write(a, r);
-                self.set_zn(r);
-                c
+                self.cpu.a = v >> 1;
+                self.set_zn(self.cpu.a);
+            }
+            0x46 | 0x56 | 0x4E | 0x5E => {
+                let a = match op {
+                    0x46 => self.addr_zp(),
+                    0x56 => self.addr_zpx(),
+                    0x4E => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
+                };
+                self.rmw_op(a, |s, v| {
+                    s.set_flag(FLAG_C, (v & 1) != 0);
+                    let r = v >> 1;
+                    s.set_zn(r);
+                    r
+                });
             }
 
             0x2A => {
+                self.final_dummy_pc();
                 let carry = if (self.cpu.p & FLAG_C) != 0 { 1 } else { 0 };
                 let v = self.cpu.a;
                 self.set_flag(FLAG_C, (v & 0x80) != 0);
                 self.cpu.a = (v << 1) | carry;
                 self.set_zn(self.cpu.a);
-                2
             }
             0x26 | 0x36 | 0x2E | 0x3E => {
-                let (a, c) = match op {
-                    0x26 => (self.addr_zp(), 5),
-                    0x36 => (self.addr_zpx(), 6),
-                    0x2E => (self.addr_abs(), 6),
-                    _ => (self.addr_abx().0, 7),
+                let a = match op {
+                    0x26 => self.addr_zp(),
+                    0x36 => self.addr_zpx(),
+                    0x2E => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
                 };
-                let carry = if (self.cpu.p & FLAG_C) != 0 { 1 } else { 0 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                let r = (v << 1) | carry;
-                self.bus_write(a, r);
-                self.set_zn(r);
-                c
+                self.rmw_op(a, |s, v| {
+                    let carry = if (s.cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+                    s.set_flag(FLAG_C, (v & 0x80) != 0);
+                    let r = (v << 1) | carry;
+                    s.set_zn(r);
+                    r
+                });
             }
 
             0x6A => {
+                self.final_dummy_pc();
                 let carry = if (self.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
                 let v = self.cpu.a;
                 self.set_flag(FLAG_C, (v & 1) != 0);
                 self.cpu.a = (v >> 1) | carry;
                 self.set_zn(self.cpu.a);
-                2
             }
             0x66 | 0x76 | 0x6E | 0x7E => {
-                let (a, c) = match op {
-                    0x66 => (self.addr_zp(), 5),
-                    0x76 => (self.addr_zpx(), 6),
-                    0x6E => (self.addr_abs(), 6),
-                    _ => (self.addr_abx().0, 7),
+                let a = match op {
+                    0x66 => self.addr_zp(),
+                    0x76 => self.addr_zpx(),
+                    0x6E => self.addr_abs(),
+                    _ => self.addr_abx_write().0,
                 };
-                let carry = if (self.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 1) != 0);
-                let r = (v >> 1) | carry;
-                self.bus_write(a, r);
-                self.set_zn(r);
-                c
+                self.rmw_op(a, |s, v| {
+                    let carry = if (s.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+                    s.set_flag(FLAG_C, (v & 1) != 0);
+                    let r = (v >> 1) | carry;
+                    s.set_zn(r);
+                    r
+                });
             }
 
             // --- Jumps, Calls & Returns ---
-            0x4C => { self.cpu.pc = self.fetch_u16(); 3 }
+            0x4C => {
+                let lo = self.fetch_u8() as u16;
+                let hi = self.final_fetch_u8() as u16;
+                self.cpu.pc = lo | (hi << 8);
+            }
             0x6C => {
                 // Authentic 6502 indirect JMP ($xxFF) page-wrap bug
-                let ptr = self.fetch_u16();
+                let ptr = self.addr_abs();
                 let lo = self.bus_read(ptr) as u16;
                 let hi_addr = (ptr & 0xFF00) | ((ptr.wrapping_add(1)) & 0x00FF);
-                let hi = self.bus_read(hi_addr) as u16;
+                let hi = self.final_read(hi_addr) as u16;
                 self.cpu.pc = lo | (hi << 8);
-                5
             }
             0x20 => {
-                let target = self.fetch_u16();
-                self.push_u16(self.cpu.pc.wrapping_sub(1));
-                self.cpu.pc = target;
-                6
+                // Authentic 6502 JSR cycle order:
+                // C2: lo = read(PC++), C3: dummy stack read, C4: push PC_hi, C5: push PC_lo,
+                // C6: hi = read(PC) (after stack pushes — crucial for JSR edge cases & open bus!)
+                let lo = self.fetch_u8() as u16;
+                let _ = self.bus_read(0x0100 | self.cpu.sp as u16);
+                let ret = self.cpu.pc;
+                self.push((ret >> 8) as u8);
+                self.push((ret & 0xFF) as u8);
+                let hi = self.final_read(self.cpu.pc) as u16;
+                self.cpu.pc = lo | (hi << 8);
             }
-            0x60 => { self.cpu.pc = self.pop_u16().wrapping_add(1); 6 }
+            0x60 => {
+                self.dummy_read_pc();
+                let _ = self.bus_read(0x0100 | self.cpu.sp as u16);
+                let lo = self.pop() as u16;
+                let hi = self.pop() as u16;
+                let addr = lo | (hi << 8);
+                let _ = self.final_read(addr);
+                self.cpu.pc = addr.wrapping_add(1);
+            }
             0x40 => {
-                self.cpu.p = (self.pop() & !FLAG_B) | FLAG_U;
-                self.cpu.pc = self.pop_u16();
-                6
+                self.dummy_read_pc();
+                let _ = self.bus_read(0x0100 | self.cpu.sp as u16);
+                // RTI restores P on C4, BEFORE C6 poll_interrupts -> zero I-flag latency!
+                let p = self.pop();
+                self.cpu.p = (p & !FLAG_B) | FLAG_U;
+                let lo = self.pop() as u16;
+                self.poll_interrupts();
+                let hi = self.pop() as u16;
+                self.cpu.pc = lo | (hi << 8);
             }
             0x00 => {
-                self.cpu.pc = self.cpu.pc.wrapping_add(1);
-                self.handle_interrupt(0xFFFE, true);
-                return;
+                // BRK (7 cycles) with authentic NMI hijacking on C5!
+                let _ = self.fetch_u8(); // C2: padding byte, increments PC
+                let pc = self.cpu.pc;
+                self.push((pc >> 8) as u8); // C3
+                self.push((pc & 0xFF) as u8); // C4
+                let vector = if self.nmi_detected {
+                    self.nmi_detected = false;
+                    0xFFFAu16
+                } else {
+                    0xFFFEu16
+                };
+                self.push(self.cpu.p | FLAG_B | FLAG_U); // C5
+                self.cpu.p |= FLAG_I;
+                let lo = self.bus_read(vector) as u16; // C6
+                let hi = self.bus_read(vector + 1) as u16; // C7
+                self.cpu.pc = lo | (hi << 8);
+                self.nmi_needs_service = false;
+                self.irq_needs_service = false;
             }
 
             // --- Branches ---
@@ -684,159 +1111,280 @@ impl Nes {
             0xD0 => self.branch((self.cpu.p & FLAG_Z) == 0),
             0xF0 => self.branch((self.cpu.p & FLAG_Z) != 0),
 
-            // --- Flags ---
-            0x18 => { self.set_flag(FLAG_C, false); 2 }
-            0x38 => { self.set_flag(FLAG_C, true); 2 }
-            0x58 => { self.set_flag(FLAG_I, false); 2 }
-            0x78 => { self.set_flag(FLAG_I, true); 2 }
-            0xB8 => { self.set_flag(FLAG_V, false); 2 }
-            0xD8 => { self.set_flag(FLAG_D, false); 2 }
-            0xF8 => { self.set_flag(FLAG_D, true); 2 }
+            // --- Flags (CLI/SEI poll interrupts BEFORE changing I flag -> 1-instruction latency!) ---
+            0x18 => { self.final_dummy_pc(); self.set_flag(FLAG_C, false); }
+            0x38 => { self.final_dummy_pc(); self.set_flag(FLAG_C, true); }
+            0x58 => { self.final_dummy_pc(); self.set_flag(FLAG_I, false); }
+            0x78 => { self.final_dummy_pc(); self.set_flag(FLAG_I, true); }
+            0xB8 => { self.final_dummy_pc(); self.set_flag(FLAG_V, false); }
+            0xD8 => { self.final_dummy_pc(); self.set_flag(FLAG_D, false); }
+            0xF8 => { self.final_dummy_pc(); self.set_flag(FLAG_D, true); }
 
-            // --- Official & Unofficial NOPs ---
-            0xEA | 0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => 2,
-            0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => { let _ = self.fetch_u8(); 2 }
-            0x04 | 0x44 | 0x64 => { let _ = self.addr_zp(); 3 }
-            0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => { let _ = self.addr_zpx(); 4 }
-            0x0C => { let _ = self.addr_abs(); 4 }
-            0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC => { let (_, pg) = self.addr_abx(); 4 + pg as u32 }
+            // --- Official & Unofficial NOPs (all perform authentic dummy reads!) ---
+            0xEA | 0x1A | 0x3A | 0x5A | 0x7A | 0xDA | 0xFA => { self.final_dummy_pc(); }
+            0x80 | 0x82 | 0x89 | 0xC2 | 0xE2 => { let _ = self.final_fetch_u8(); }
+            0x04 | 0x44 | 0x64 => { let a = self.addr_zp(); let _ = self.final_read(a); }
+            0x14 | 0x34 | 0x54 | 0x74 | 0xD4 | 0xF4 => { let a = self.addr_zpx(); let _ = self.final_read(a); }
+            0x0C => { let a = self.addr_abs(); let _ = self.final_read(a); }
+            0x1C | 0x3C | 0x5C | 0x7C | 0xDC | 0xFC => { let a = self.addr_abx_read(); let _ = self.final_read(a); }
 
-            // --- Common Unofficial Opcodes (LAX, SAX, DCP, ISB, SLO, RLA, SRE, RRA) ---
+            // --- Unofficial Immediates: ANC, ASR(ALR), ARR, ANE(XAA), LXA(OAL), AXS(SBX) ---
+            0x0B | 0x2B => {
+                // ANC #imm
+                let v = self.final_fetch_u8();
+                self.cpu.a &= v;
+                self.set_zn(self.cpu.a);
+                self.set_flag(FLAG_C, (self.cpu.a & 0x80) != 0);
+            }
+            0x4B => {
+                // ASR / ALR #imm: A = (A & imm) >> 1
+                let v = self.final_fetch_u8();
+                let t = self.cpu.a & v;
+                self.set_flag(FLAG_C, (t & 1) != 0);
+                self.cpu.a = t >> 1;
+                self.set_zn(self.cpu.a);
+            }
+            0x6B => {
+                // ARR #imm
+                let v = self.final_fetch_u8();
+                let carry = if (self.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+                let r = ((self.cpu.a & v) >> 1) | carry;
+                self.cpu.a = r;
+                self.set_zn(r);
+                self.set_flag(FLAG_C, (r & 0x40) != 0);
+                self.set_flag(FLAG_V, (((r >> 6) ^ (r >> 5)) & 1) != 0);
+            }
+            0x8B => {
+                // ANE / XAA #imm
+                let v = self.final_fetch_u8();
+                let r = (self.cpu.a | 0xEE) & self.cpu.x & v;
+                self.cpu.a = r;
+                self.set_zn(r);
+            }
+            0xAB => {
+                // LXA / OAL #imm
+                let v = self.final_fetch_u8();
+                let r = (self.cpu.a | 0xEE) & v;
+                self.cpu.a = r;
+                self.cpu.x = r;
+                self.set_zn(r);
+            }
+            0xCB => {
+                // AXS / SBX #imm: X = (A & X) - imm (no borrow)
+                let v = self.final_fetch_u8();
+                let ax = self.cpu.a & self.cpu.x;
+                let r = ax.wrapping_sub(v);
+                self.set_flag(FLAG_C, ax >= v);
+                self.cpu.x = r;
+                self.set_zn(r);
+            }
+
+            // --- Unofficial Memory / Combined Ops: LAX, SAX, LAE, SH*, DCP, ISC, SLO, RLA, SRE, RRA ---
             0xA7 | 0xB7 | 0xAF | 0xBF | 0xA3 | 0xB3 => {
-                let (a, c) = match op {
-                    0xA7 => (self.addr_zp(), 3),
-                    0xB7 => (self.addr_zpy(), 4),
-                    0xAF => (self.addr_abs(), 4),
-                    0xBF => { let (x, pg) = self.addr_aby(); (x, 4 + pg as u32) }
-                    0xA3 => (self.addr_izx(), 6),
-                    _ => { let (x, pg) = self.addr_izy(); (x, 5 + pg as u32) }
+                let a = match op {
+                    0xA7 => self.addr_zp(),
+                    0xB7 => self.addr_zpy(),
+                    0xAF => self.addr_abs(),
+                    0xBF => self.addr_aby_read(),
+                    0xA3 => self.addr_izx(),
+                    _ => self.addr_izy_read(),
                 };
-                let v = self.bus_read(a);
+                let v = self.final_read(a);
                 self.cpu.a = v;
                 self.cpu.x = v;
                 self.set_zn(v);
-                c
             }
             0x87 | 0x97 | 0x8F | 0x83 => {
-                let (a, c) = match op {
-                    0x87 => (self.addr_zp(), 3),
-                    0x97 => (self.addr_zpy(), 4),
-                    0x8F => (self.addr_abs(), 4),
-                    _ => (self.addr_izx(), 6),
+                let a = match op {
+                    0x87 => self.addr_zp(),
+                    0x97 => self.addr_zpy(),
+                    0x8F => self.addr_abs(),
+                    _ => self.addr_izx(),
                 };
-                self.bus_write(a, self.cpu.a & self.cpu.x);
-                c
+                self.final_write(a, self.cpu.a & self.cpu.x);
             }
-            0xC7 | 0xD7 | 0xCF | 0xDF | 0xDB | 0xC3 | 0xD3 => {
-                let (a, c) = match op {
-                    0xC7 => (self.addr_zp(), 5),
-                    0xD7 => (self.addr_zpx(), 6),
-                    0xCF => (self.addr_abs(), 6),
-                    0xDF => (self.addr_abx().0, 7),
-                    0xDB => (self.addr_aby().0, 7),
-                    0xC3 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+            0xBB => {
+                // LAE / LAS abs,Y
+                let a = self.addr_aby_read();
+                let v = self.final_read(a) & self.cpu.sp;
+                self.cpu.a = v;
+                self.cpu.x = v;
+                self.cpu.sp = v;
+                self.set_zn(v);
+            }
+            0x93 => {
+                // SHA (zp),Y (if DMA interrupted the dummy read, `(hi + 1)` masking is dropped!)
+                self.dma_interrupted_sh = false;
+                let (addr, hi, crossed) = self.addr_izy_write();
+                let reg = self.cpu.a & self.cpu.x;
+                let val = if self.dma_interrupted_sh { reg } else { reg & hi.wrapping_add(1) };
+                let write_addr = if crossed { ((val as u16) << 8) | (addr & 0x00FF) } else { addr };
+                self.final_write(write_addr, val);
+            }
+            0x9F => {
+                // SHA abs,Y
+                self.dma_interrupted_sh = false;
+                let (addr, hi, crossed) = self.addr_aby_write();
+                let reg = self.cpu.a & self.cpu.x;
+                let val = if self.dma_interrupted_sh { reg } else { reg & hi.wrapping_add(1) };
+                let write_addr = if crossed { ((val as u16) << 8) | (addr & 0x00FF) } else { addr };
+                self.final_write(write_addr, val);
+            }
+            0x9B => {
+                // SHS / TAS abs,Y
+                self.dma_interrupted_sh = false;
+                let (addr, hi, crossed) = self.addr_aby_write();
+                self.cpu.sp = self.cpu.a & self.cpu.x;
+                let val = if self.dma_interrupted_sh {
+                    self.cpu.sp
+                } else {
+                    self.cpu.sp & hi.wrapping_add(1)
                 };
-                let v = self.bus_read(a).wrapping_sub(1);
-                self.bus_write(a, v);
-                self.cmp(self.cpu.a, v);
-                c
+                let write_addr = if crossed { ((val as u16) << 8) | (addr & 0x00FF) } else { addr };
+                self.final_write(write_addr, val);
+            }
+            0x9C => {
+                // SHY abs,X
+                self.dma_interrupted_sh = false;
+                let (addr, hi, crossed) = self.addr_abx_write();
+                let val = if self.dma_interrupted_sh {
+                    self.cpu.y
+                } else {
+                    self.cpu.y & hi.wrapping_add(1)
+                };
+                let write_addr = if crossed { ((val as u16) << 8) | (addr & 0x00FF) } else { addr };
+                self.final_write(write_addr, val);
+            }
+            0x9E => {
+                // SHX abs,Y
+                self.dma_interrupted_sh = false;
+                let (addr, hi, crossed) = self.addr_aby_write();
+                let val = if self.dma_interrupted_sh {
+                    self.cpu.x
+                } else {
+                    self.cpu.x & hi.wrapping_add(1)
+                };
+                let write_addr = if crossed { ((val as u16) << 8) | (addr & 0x00FF) } else { addr };
+                self.final_write(write_addr, val);
+            }
+
+            0xC7 | 0xD7 | 0xCF | 0xDF | 0xDB | 0xC3 | 0xD3 => {
+                // DCP
+                let a = match op {
+                    0xC7 => self.addr_zp(),
+                    0xD7 => self.addr_zpx(),
+                    0xCF => self.addr_abs(),
+                    0xDF => self.addr_abx_write().0,
+                    0xDB => self.addr_aby_write().0,
+                    0xC3 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
+                };
+                self.rmw_op(a, |s, v| {
+                    let r = v.wrapping_sub(1);
+                    s.cmp(s.cpu.a, r);
+                    r
+                });
             }
             0xE7 | 0xF7 | 0xEF | 0xFF | 0xFB | 0xE3 | 0xF3 => {
-                let (a, c) = match op {
-                    0xE7 => (self.addr_zp(), 5),
-                    0xF7 => (self.addr_zpx(), 6),
-                    0xEF => (self.addr_abs(), 6),
-                    0xFF => (self.addr_abx().0, 7),
-                    0xFB => (self.addr_aby().0, 7),
-                    0xE3 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+                // ISC / ISB
+                let a = match op {
+                    0xE7 => self.addr_zp(),
+                    0xF7 => self.addr_zpx(),
+                    0xEF => self.addr_abs(),
+                    0xFF => self.addr_abx_write().0,
+                    0xFB => self.addr_aby_write().0,
+                    0xE3 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
                 };
-                let v = self.bus_read(a).wrapping_add(1);
-                self.bus_write(a, v);
-                self.adc(!v);
-                c
+                self.rmw_op(a, |s, v| {
+                    let r = v.wrapping_add(1);
+                    s.adc(!r);
+                    r
+                });
             }
             0x07 | 0x17 | 0x0F | 0x1F | 0x1B | 0x03 | 0x13 => {
-                let (a, c) = match op {
-                    0x07 => (self.addr_zp(), 5),
-                    0x17 => (self.addr_zpx(), 6),
-                    0x0F => (self.addr_abs(), 6),
-                    0x1F => (self.addr_abx().0, 7),
-                    0x1B => (self.addr_aby().0, 7),
-                    0x03 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+                // SLO
+                let a = match op {
+                    0x07 => self.addr_zp(),
+                    0x17 => self.addr_zpx(),
+                    0x0F => self.addr_abs(),
+                    0x1F => self.addr_abx_write().0,
+                    0x1B => self.addr_aby_write().0,
+                    0x03 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
                 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                let r = v << 1;
-                self.bus_write(a, r);
-                self.cpu.a |= r;
-                self.set_zn(self.cpu.a);
-                c
+                self.rmw_op(a, |s, v| {
+                    s.set_flag(FLAG_C, (v & 0x80) != 0);
+                    let r = v << 1;
+                    s.cpu.a |= r;
+                    s.set_zn(s.cpu.a);
+                    r
+                });
             }
             0x27 | 0x37 | 0x2F | 0x3F | 0x3B | 0x23 | 0x33 => {
-                let (a, c) = match op {
-                    0x27 => (self.addr_zp(), 5),
-                    0x37 => (self.addr_zpx(), 6),
-                    0x2F => (self.addr_abs(), 6),
-                    0x3F => (self.addr_abx().0, 7),
-                    0x3B => (self.addr_aby().0, 7),
-                    0x23 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+                // RLA
+                let a = match op {
+                    0x27 => self.addr_zp(),
+                    0x37 => self.addr_zpx(),
+                    0x2F => self.addr_abs(),
+                    0x3F => self.addr_abx_write().0,
+                    0x3B => self.addr_aby_write().0,
+                    0x23 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
                 };
-                let carry = if (self.cpu.p & FLAG_C) != 0 { 1 } else { 0 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 0x80) != 0);
-                let r = (v << 1) | carry;
-                self.bus_write(a, r);
-                self.cpu.a &= r;
-                self.set_zn(self.cpu.a);
-                c
+                self.rmw_op(a, |s, v| {
+                    let carry = if (s.cpu.p & FLAG_C) != 0 { 1 } else { 0 };
+                    s.set_flag(FLAG_C, (v & 0x80) != 0);
+                    let r = (v << 1) | carry;
+                    s.cpu.a &= r;
+                    s.set_zn(s.cpu.a);
+                    r
+                });
             }
             0x47 | 0x57 | 0x4F | 0x5F | 0x5B | 0x43 | 0x53 => {
-                let (a, c) = match op {
-                    0x47 => (self.addr_zp(), 5),
-                    0x57 => (self.addr_zpx(), 6),
-                    0x4F => (self.addr_abs(), 6),
-                    0x5F => (self.addr_abx().0, 7),
-                    0x5B => (self.addr_aby().0, 7),
-                    0x43 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+                // SRE
+                let a = match op {
+                    0x47 => self.addr_zp(),
+                    0x57 => self.addr_zpx(),
+                    0x4F => self.addr_abs(),
+                    0x5F => self.addr_abx_write().0,
+                    0x5B => self.addr_aby_write().0,
+                    0x43 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
                 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 1) != 0);
-                let r = v >> 1;
-                self.bus_write(a, r);
-                self.cpu.a ^= r;
-                self.set_zn(self.cpu.a);
-                c
+                self.rmw_op(a, |s, v| {
+                    s.set_flag(FLAG_C, (v & 1) != 0);
+                    let r = v >> 1;
+                    s.cpu.a ^= r;
+                    s.set_zn(s.cpu.a);
+                    r
+                });
             }
             0x67 | 0x77 | 0x6F | 0x7F | 0x7B | 0x63 | 0x73 => {
-                let (a, c) = match op {
-                    0x67 => (self.addr_zp(), 5),
-                    0x77 => (self.addr_zpx(), 6),
-                    0x6F => (self.addr_abs(), 6),
-                    0x7F => (self.addr_abx().0, 7),
-                    0x7B => (self.addr_aby().0, 7),
-                    0x63 => (self.addr_izx(), 8),
-                    _ => (self.addr_izy().0, 8),
+                // RRA
+                let a = match op {
+                    0x67 => self.addr_zp(),
+                    0x77 => self.addr_zpx(),
+                    0x6F => self.addr_abs(),
+                    0x7F => self.addr_abx_write().0,
+                    0x7B => self.addr_aby_write().0,
+                    0x63 => self.addr_izx(),
+                    _ => self.addr_izy_write().0,
                 };
-                let carry = if (self.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
-                let v = self.bus_read(a);
-                self.set_flag(FLAG_C, (v & 1) != 0);
-                let r = (v >> 1) | carry;
-                self.bus_write(a, r);
-                self.adc(r);
-                c
+                self.rmw_op(a, |s, v| {
+                    let carry = if (s.cpu.p & FLAG_C) != 0 { 0x80 } else { 0 };
+                    s.set_flag(FLAG_C, (v & 1) != 0);
+                    let r = (v >> 1) | carry;
+                    s.adc(r);
+                    r
+                });
             }
-            // Official 6502 hardware JAM/KIL opcodes (commonly hit when pulling a cartridge live!)
+
+            // Hardware JAM/KIL opcodes (commonly hit when pulling a cartridge live!)
             0x02 | 0x12 | 0x22 | 0x32 | 0x42 | 0x52 | 0x62 | 0x72 | 0x92 | 0xB2 | 0xD2 | 0xF2 => {
                 self.cpu_jammed = true;
-                2
+                self.tick_peripherals(1);
             }
-            _ => 2,
-        };
-        self.tick_peripherals(cycles);
+        }
     }
 }

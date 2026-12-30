@@ -543,4 +543,104 @@ mod tests {
         assert!(state_path_for_slot(rom_p, 3).ends_with("super_mario_bros.state3"));
         assert!(state_path_for_slot(rom_p, 9).ends_with("super_mario_bros.state9"));
     }
+
+    #[test]
+    #[ignore]
+    fn accuracy_coin_report() {
+        let rom_path = std::env::var("ACCURACY_COIN_ROM").expect("set ACCURACY_COIN_ROM");
+        let asm_path = std::env::var("ACCURACY_COIN_ASM").ok();
+        let rom = std::fs::read(&rom_path).expect("read AccuracyCoin.nes");
+        let mut nes = Nes::from_ines(&rom, 48000.0).expect("load AccuracyCoin");
+        // Wait until AccuracyCoin reaches the main menu (Debug_EC == 0x0A)
+        for _ in 0..300 {
+            let _ = nes.step_frame();
+            let _ = nes.take_audio_stereo();
+            if nes.ram_byte(0x00EC) == 0x0A {
+                break;
+            }
+        }
+        for _ in 0..10 {
+            let _ = nes.step_frame();
+            let _ = nes.take_audio_stereo();
+        }
+        // Press START for 4 frames to trigger AutomaticallyRunEveryTestInROM
+        nes.pad1_state = NES_BTN_START;
+        for _ in 0..4 {
+            let _ = nes.step_frame();
+            let _ = nes.take_audio_stereo();
+        }
+        nes.pad1_state = 0;
+
+        let mut started = false;
+        let mut idle_frames = 0usize;
+        let mut frames = 0usize;
+        while frames < 8000 {
+            let _ = nes.step_frame();
+            let _ = nes.take_audio_stereo();
+            frames += 1;
+            let running = nes.ram_byte(0x0035);
+            if running != 0 {
+                started = true;
+                idle_frames = 0;
+            } else if started {
+                idle_frames += 1;
+                if idle_frames >= 30 && nes.ram_byte(0x0038) > 0 {
+                    break;
+                }
+            }
+        }
+        eprintln!(
+            "AccuracyCoin finished={started} in {frames} frames (ROM tally={}/{}, Debug_EC={:#04X}, PC={:#06X}, jammed={})",
+            nes.ram_byte(0x0038),
+            nes.ram_byte(0x0037),
+            nes.ram_byte(0x00EC),
+            nes.cpu.pc,
+            nes.cpu_jammed
+        );
+
+        let mut names = std::collections::BTreeMap::<u16, String>::new();
+        if let Some(p) = asm_path {
+            if let Ok(txt) = std::fs::read_to_string(p) {
+                for line in txt.lines() {
+                    let t = line.trim();
+                    if let Some(rest) = t.strip_prefix("result_") {
+                        if let Some((n, rhs)) = rest.split_once('=') {
+                            let rhs = rhs.split(';').next().unwrap_or("").trim();
+                            if let Some(hex) = rhs.strip_prefix('$') {
+                                if let Ok(addr) = u16::from_str_radix(hex.trim(), 16) {
+                                    if (0x0401..=0x04FF).contains(&addr) {
+                                        names.insert(addr, n.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut pass = 0usize;
+        let mut fail = 0usize;
+        let mut skip = 0usize;
+        let mut not_run = 0usize;
+        for (addr, name) in &names {
+            let val = nes.ram_byte(*addr);
+            match val & 3 {
+                1 => pass += 1,
+                2 => {
+                    fail += 1;
+                    eprintln!("FAIL  ${addr:04X}  {name:<32}  err={}", val >> 2);
+                }
+                3 => {
+                    skip += 1;
+                    eprintln!("SKIP  ${addr:04X}  {name:<32}  raw={val:#04X}");
+                }
+                _ => {
+                    not_run += 1;
+                    eprintln!("UNRUN ${addr:04X}  {name:<32}");
+                }
+            }
+        }
+        eprintln!("=== SUMMARY: PASS={pass}  FAIL={fail}  SKIP={skip}  UNRUN={not_run}  TOTAL={} ===", names.len());
+    }
 }
